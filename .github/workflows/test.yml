@@ -1,0 +1,27 @@
+name: Lua, protocol and release checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pure Lua test tools
+        run: sudo apt-get update && sudo apt-get install -y luajit lua-filesystem lua-check
+      - name: Fetch fixed KOReader modules
+        run: |
+          mkdir -p "$RUNNER_TEMP/koreader"
+          curl --fail --location --output "$RUNNER_TEMP/koreader.tar.xz" https://github.com/koreader/koreader/releases/download/v2026.07.1/koreader-linux-x86_64-v2026.07.1.tar.xz
+          echo "299aadb28147a25e9432ced1214ea444a4184393b5ae97cf42402c8a61b1a1b0  $RUNNER_TEMP/koreader.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/koreader.tar.xz" -C "$RUNNER_TEMP/koreader"
+          echo "KOREADER_DIR=$RUNNER_TEMP/koreader/lib/koreader" >> "$GITHUB_ENV"
+      - run: luacheck main.lua _meta.lua esjzone
+      - run: bash scripts/test-unit.sh
+      - run: bash scripts/test-contract.sh
+      - run: python3 spec/unit/reading_epub_test.py
+      - run: python3 scripts/package.py --version 1.0.0 --source-archive
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esjreader-package
+          path: dist/*

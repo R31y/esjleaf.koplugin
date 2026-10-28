@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "origin": "https://www.esjzone.cc",
+  "recorded_at": "2026-10-27",
+  "source": "esjzone-koreader-plan/PROTOCOL.md and research/authenticated-summary.json; inherited research, not current-device acceptance",
+  "history_read": "yes",
+  "history_write": "unknown",
+  "remote_precision": "chapter",
+  "paragraph_progress_api": "unknown",
+  "chapter_fetch_side_effect": "unknown",
+  "anonymous_fetch": "unknown",
+  "favorite_write": "source_only",
+  "password_chapter": "source_only",
+  "history_pagination": "unknown",
+  "session_context_bound": true,
+  "live_experiments": {
+    "E01": "NOT_RUN_IN_THIS_IMPLEMENTATION_SESSION",
+    "E02": "BLOCKED_CREDENTIALS_AND_DEDICATED_TEST_BOOK_REQUIRED",
+    "E03": "NOT_RUN",
+    "E04": "NOT_RUN",
+    "E05": "BLOCKED_CREDENTIALS_AND_DEDICATED_TEST_BOOK_REQUIRED",
+    "E06": "NOT_RUN",
+    "E07": "NOT_RUN_LIVE",
+    "E08": "NOT_RUN_LIVE",
+    "E09": "BLOCKED_INDEPENDENT_BROWSER_CONFIRMATION_REQUIRED",
+    "E10": "NOT_RUN_NO_MUTATION_PERFORMED"
+  },
+  "kindle_http_tls": "NOT_RUN_DEVICE_UNAVAILABLE",
+  "pc_koreader_http_tls": "PASS_2026_10_27_ANONYMOUS_LOGIN_HTTP200_AND_WRONG_HOST_TLS_VERIFY_FAILED",
+  "kindle_bidirectional_sync": "NOT_RUN_DEVICE_UNAVAILABLE",
+  "runtime_gate": {
+    "real_history_write_enabled": false,
+    "real_favorite_write_enabled": false,
+    "authenticated_background_chapter_fetch_enabled": false,
+    "anonymous_chapter_fetch_implemented": true,
+    "anonymous_history_safety_live_verified": false,
+    "paragraph_sync_claimed": false
+  },
+  "mock_results_are_not_live_evidence": true
+}

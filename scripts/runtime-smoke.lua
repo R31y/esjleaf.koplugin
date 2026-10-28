@@ -1,0 +1,6 @@
+require("setupkoenv")
+local jit = require("jit")
+print("LuaJIT", jit.version)
+print("HTML parser", type(require("htmlparser").parse))
+print("Filesystem", type(require("libs/libkoreader-lfs")))
+print("LuaSec", require("ssl")._VERSION)

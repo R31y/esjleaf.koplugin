@@ -1,0 +1,125 @@
+-- Shared e-ink primitives: monochrome hierarchy by weight, size and whitespace.
+local Blitbuffer = require("ffi/blitbuffer")
+local CenterContainer = require("ui/widget/container/centercontainer")
+local Device = require("device")
+local Font = require("ui/font")
+local FrameContainer = require("ui/widget/container/framecontainer")
+local Geom = require("ui/geometry")
+local GestureRange = require("ui/gesturerange")
+local HorizontalSpan = require("ui/widget/horizontalspan")
+local ImageWidget = require("ui/widget/imagewidget")
+local InputContainer = require("ui/widget/container/inputcontainer")
+local LineWidget = require("ui/widget/linewidget")
+local OverlapGroup = require("ui/widget/overlapgroup")
+local TextBoxWidget = require("ui/widget/textboxwidget")
+local TextWidget = require("ui/widget/textwidget")
+local VerticalGroup = require("ui/widget/verticalgroup")
+local VerticalSpan = require("ui/widget/verticalspan")
+local Screen = Device.screen
+
+local K = {
+    BLACK=Blitbuffer.COLOR_BLACK, WHITE=Blitbuffer.COLOR_WHITE, MUTED=Blitbuffer.COLOR_DARK_GRAY,
+    RULE=Blitbuffer.COLOR_LIGHT_GRAY, PAPER=Blitbuffer.COLOR_GRAY_E, SHADOW=Blitbuffer.COLOR_GRAY_9,
+}
+function K.px(n) return Screen:scaleBySize(n) end
+function K.face(size, title) return Font:getFace(title and "tfont" or "cfont", size) end
+
+function K.text(value, o)
+    o = o or {}
+    return TextWidget:new{text=value or "", face=K.face(o.size or 16, o.title), bold=o.bold,
+        max_width=o.width, fgcolor=o.color or K.BLACK}
+end
+-- Wrapped text bounded to a number of lines; truncation ends with an ellipsis.
+function K.box(value, o)
+    local face = K.face(o.size or 16, o.title)
+    return TextBoxWidget:new{text=value or "", face=face, bold=o.bold, width=o.width,
+        alignment=o.align or "left", fgcolor=o.color or K.BLACK, bgcolor=o.bg,
+        height=o.lines and math.ceil(face.size * 1.35) * o.lines or nil,
+        height_adjust=not o.fixed, height_overflow_show_ellipsis=true}
+end
+function K.rule(width, o)
+    o = o or {}
+    return LineWidget:new{dimen=Geom:new{w=width, h=o.h or K.px(1)}, background=o.color or K.RULE}
+end
+function K.vspace(h) return VerticalSpan:new{width=math.max(0, h)} end
+function K.hspace(w) return HorizontalSpan:new{width=math.max(0, w)} end
+
+-- A tappable region; focus inverts it so keyboard/page-key devices stay usable.
+local Tap = InputContainer:extend{}
+function Tap:init()
+    self.frame = FrameContainer:new{padding=0, margin=0, bordersize=0, self.child}
+    self[1] = self.frame
+    self.dimen = Geom:new{w=self.frame:getSize().w, h=self.frame:getSize().h}
+    self.ges_events = {TapItem={GestureRange:new{ges="tap", range=function() return self.dimen end}},
+        HoldItem={GestureRange:new{ges="hold", range=function() return self.dimen end}}}
+end
+function Tap:onTapItem() if self.callback then self.callback() end; return true end
+function Tap:onHoldItem() (self.hold_callback or self.callback or function() end)(); return true end
+Tap.onPress = Tap.onTapItem
+function Tap:onFocus() self.frame.invert = true; return true end
+function Tap:onUnfocus() self.frame.invert = false; return true end
+K.Tap = Tap
+function K.tap(child, callback, hold) return Tap:new{child=child, callback=callback, hold_callback=hold} end
+
+-- Pill filter: the active state is inverted, readable without colour.
+function K.chip(label, active, callback, size)
+    local inner = K.text(label, {size=size or 15, bold=active, color=active and K.WHITE or K.BLACK})
+    local frame = FrameContainer:new{padding_left=K.px(10), padding_right=K.px(10), padding_top=K.px(1),
+        padding_bottom=K.px(1), margin=0, bordersize=K.px(1), color=active and K.BLACK or K.SHADOW,
+        radius=K.px(12), background=active and K.BLACK or K.WHITE, inner}
+    return K.tap(frame, callback)
+end
+-- Square checkbox: an inverted box with a check mark when selected.
+function K.checkbox(checked, size)
+    local side = K.px(size or 22)
+    return FrameContainer:new{width=side, height=side, padding=0, margin=0, bordersize=K.px(2),
+        color=K.BLACK, background=checked and K.BLACK or K.WHITE,
+        CenterContainer:new{dimen=Geom:new{w=side - 2 * K.px(2), h=side - 2 * K.px(2)},
+            K.text(checked=="partial" and "−" or checked and "\u{2713}" or "", {size=size and size - 6 or 16, bold=true, color=K.WHITE})}}
+end
+function K.badge(label)
+    return FrameContainer:new{padding_left=K.px(5), padding_right=K.px(5), padding_top=0, padding_bottom=0,
+        margin=0, bordersize=0, background=K.BLACK, K.text(label, {size=11, bold=true, color=K.WHITE})}
+end
+
+-- ImageWidget silently substitutes a checkerboard for undecodable files, so
+-- decode here and fall back to a typographic jacket instead.
+local function valid_image(path, w, h)
+    if type(path) ~= "string" or path == "" then return nil end
+    local ok, bb = pcall(require("ui/renderimage").renderImageFile, require("ui/renderimage"), path, false)
+    if not ok or not bb then return nil end
+    return ImageWidget:new{image=bb, image_disposable=true, width=w, height=h, scale_factor=0, alpha=false}
+end
+-- Book cover with an offset shadow. Without an image, a typographic jacket.
+function K.cover(o)
+    local w, h, depth = o.width, o.height, math.max(2, K.px(3))
+    local inner_w, inner_h = w - depth - 2, h - depth - 2
+    local content = valid_image(o.path, inner_w, inner_h)
+    if not content then
+        local title = (o.title or "未命名作品"):gsub("[\r\n]+", " ")
+        local area = Geom:new{w=inner_w, h=inner_h}
+        content = OverlapGroup:new{dimen=area, allow_mirroring=false,
+            FrameContainer:new{width=inner_w, height=inner_h, padding=0, margin=0, bordersize=0,
+                background=K.PAPER, K.vspace(0)},
+            CenterContainer:new{dimen=area, VerticalGroup:new{align="center",
+                K.rule(math.floor(inner_w * 0.3), {color=K.BLACK, h=K.px(2)}),
+                K.vspace(K.px(8)),
+                K.box(title, {width=inner_w - K.px(14), size=o.small and 12 or 15, bold=true, lines=o.small and 3 or 4, align="center", bg=K.PAPER}),
+                K.vspace(K.px(8)),
+                K.rule(math.floor(inner_w * 0.3), {color=K.BLACK, h=K.px(2)}),
+            }}}
+    end
+    local jacket = FrameContainer:new{width=inner_w + 2, height=inner_h + 2, padding=0, margin=0, bordersize=1,
+        color=K.BLACK, background=K.WHITE,
+        CenterContainer:new{dimen=Geom:new{w=inner_w, h=inner_h}, content}}
+    local shadow = FrameContainer:new{width=inner_w + 2, height=inner_h + 2, padding=0, margin=0, bordersize=0,
+        background=K.SHADOW, overlap_offset={depth, depth}, K.vspace(0)}
+    local group = OverlapGroup:new{dimen=Geom:new{w=w, h=h}, allow_mirroring=false, shadow, jacket}
+    if o.badge then
+        local badge = K.badge(o.badge)
+        badge.overlap_offset = {inner_w + 2 - badge:getSize().w, 0}
+        group[#group+1] = badge
+    end
+    return group
+end
+return K

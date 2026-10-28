@@ -1,0 +1,58 @@
+name: Fixed KOReader integration and EPUBCheck
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['main.lua', 'esjzone/**', 'spec/koreader/**', 'scripts/test-*.sh', '.github/workflows/koreader.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap fixed runtime
+        run: bash scripts/bootstrap-wsl.sh "$RUNNER_TEMP/esjzone-dev"
+      - name: Set runtime
+        run: echo "KOREADER_DIR=$RUNNER_TEMP/esjzone-dev/koreader-v2026.07.1/lib/koreader" >> "$GITHUB_ENV"
+      - name: Fetch fixed WeRead for co-install acceptance
+        run: |
+          curl --fail --location --output "$RUNNER_TEMP/weread.zip" https://github.com/finlater/weread.koplugin/archive/c82e23cbb6440409916b856bd2998a583cd4e083.zip
+          echo "eb000740888b8aedbb16c8442d23c3b1a247b93a1af951ae47fb07157891bdc1  $RUNNER_TEMP/weread.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/weread.zip" -d "$RUNNER_TEMP/weread"
+          echo "WEREAD_DIR=$RUNNER_TEMP/weread/weread.koplugin-c82e23cbb6440409916b856bd2998a583cd4e083" >> "$GITHUB_ENV"
+      - name: Real PluginLoader, ReaderUI and subprocess tests
+        run: bash scripts/test-koreader.sh
+      - name: Native chapter navigation and preload regression
+        run: bash scripts/test-koreader.sh navigation
+      - name: Native cached navigation and download selection
+        run: bash scripts/test-koreader.sh cache-management
+      - name: Native library and book detail with synthetic covers at two screen sizes
+        run: bash scripts/test-library.sh
+      - name: Real plugin chain against the synthetic local site
+        run: python3 scripts/test-roundtrip.py
+      - name: Load the install ZIP in a clean native profile
+        run: |
+          python3 scripts/package.py --version 1.0.0
+          python3 scripts/test-installed-package.py dist/ESJReader-1.0.0.zip
+      - name: Install fixed EPUBCheck
+        run: |
+          sudo apt-get install -y default-jre-headless
+          curl --fail --location --output "$RUNNER_TEMP/epubcheck.zip" https://github.com/w3c/epubcheck/releases/download/v5.2.1/epubcheck-5.2.1.zip
+          echo "0532f6291faa2bb729dd253f958868a2a57dbd2c32f881a97c7c980c5940309e  $RUNNER_TEMP/epubcheck.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/epubcheck.zip" -d "$RUNNER_TEMP/epubcheck"
+      - name: Validate synthetic EPUB
+        run: python3 scripts/test-epub.py --jar "$RUNNER_TEMP/epubcheck/epubcheck-5.2.1/epubcheck.jar" .work
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-rendering-evidence
+          path: |
+            .work/koreader-integration-*/*.png
+            .work/koreader-integration-*/*.log
+            .work/library-synthetic-*/*/*.png
+            .work/library-synthetic-*/*/*.log
+            .work/installed-package-*/*.png
+            .work/installed-package-*/*.log
+            .work/roundtrip-*/*.png
+            .work/roundtrip-*/*.log
+          include-hidden-files: true

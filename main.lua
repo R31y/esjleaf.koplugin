@@ -1,0 +1,614 @@
+local WidgetContainer=require("ui/widget/container/widgetcontainer")
+local UIManager=require("ui/uimanager")
+local DataStorage=require("datastorage")
+local App=require("esjzone.services.application")
+local Client=require("esjzone.adapters.esj.client")
+local Http=require("esjzone.infra.http")
+local Worker=require("esjzone.koreader.worker")
+local Screens=require("esjzone.ui.screens")
+local shared_app
+local function chapterIndex(entries,key)
+    for i,entry in ipairs(entries) do if entry.chapter_key==key then return i end end
+end
+local function neighbor(entries,from,step)
+    local i=from and from+step
+    while i and entries[i] do
+        if entries[i].kind=="chapter" then return entries[i],i end
+        i=i+step
+    end
+end
+local ESJ=WidgetContainer:extend{name="esjzone",is_doc_only=false,version="0.2.0-dev"}
+function ESJ:init()
+    if not shared_app then
+        local test_mode=os.getenv("ESJ_TEST_MODE")=="1"
+        local origin=test_mode and os.getenv("ESJ_TEST_ORIGIN") or "https://www.esjzone.cc"
+        local http=Http.new{origin=origin or "https://www.esjzone.cc",test_mode=test_mode}
+        shared_app=App.new{root=DataStorage:getDataDir().."/esjzone",client=Client.new{http=http},worker=Worker}
+    end
+    self.app=shared_app
+    self.screens=Screens.new{app=self.app,plugin=self}
+    self:bindScreens()
+    self.ui.menu:registerToMainMenu(self)
+end
+function ESJ:addToMainMenu(items)
+    items.esjzone={text="ESJReader",sorting_hint="more_tools",callback=function() self:launch() end}
+    if self.ui and self.ui.document and self:readingContext() then
+        items.esjzone_reader={text="ESJReader",sorting_hint="main",sub_item_table={
+            {text="返回作品详情",callback=function() self:backToDetail() end},
+            {text="上一章",callback=function() self:openNeighbor(-1) end},
+            {text="下一章",callback=function() self:openNeighbor(1) end},
+            {text="本章评论",callback=function()
+                local context=self:readingContext(); if not context then return end
+                local entry=context.book.entries[self:currentIndex(context) or context.last]
+                if entry then self.screens:comments(entry.title,entry.chapter_key) end
+            end},
+        }}
+    end
+end
+-- The open ESJ publication and its position in the cached catalog; nil for other books.
+function ESJ:readingContext()
+    local document=self.ui and self.ui.document
+    local port=document and self:readerPort()
+    local publication=port and port:findPublication(document.file)
+    if not publication or type(publication.entries)~="table" or #publication.entries==0 then return nil end
+    local store=self.app:accountStore()
+    local cached=store and store:get(self.app:cacheKey("detail",publication.book_id))
+    local book=cached and cached.value
+    if not book or type(book.entries)~="table" then return nil end
+    return {book=book,publication=publication,
+        first=chapterIndex(book.entries,publication.entries[1].chapter_key),
+        last=chapterIndex(book.entries,publication.entries[#publication.entries].chapter_key)}
+end
+-- Catalog index of the chapter on screen; publication bounds when unknown.
+function ESJ:currentIndex(context)
+    local port=self.port
+    local xp=port and port.publication and port:_xpointer(self.ui)
+    local position=xp and port:_position(self.ui,xp)
+    return position and chapterIndex(context.book.entries,position.chapter_key)
+end
+function ESJ:openNeighbor(step,from_boundary)
+    if self.switching then return true end
+    local context=self:readingContext(); if not context then return false end
+    local from=not from_boundary and self:currentIndex(context) or (step>0 and context.last or context.first)
+    local entry=neighbor(context.book.entries,from,step)
+    if not entry then self.screens:info(step>0 and "已是最后一章" or "已是第一章"); return true end
+    self.switching=true
+    self.screens:read(context.book,{entry},true,{neighbor=true,start_at_beginning=step>0,
+        start_at_end=step<0 and from_boundary==true,
+        on_complete=function() self.switching=nil end})
+    return true
+end
+function ESJ:backToDetail()
+    local context=self:readingContext()
+    local ui=self.ui
+    local file=ui.document.file
+    ui:onClose(); ui:showFileManager(file)
+    if not context then return end
+    UIManager:nextTick(function()
+        local FileManager=require("apps/filemanager/filemanager")
+        local host=FileManager.instance and FileManager.instance.esjzone or self
+        host.screens:showDetail(context.book)
+    end)
+end
+-- Prepare complete publications on both sides. Commit each result before starting
+-- the next job so a page turn can reuse completed work even if it cancels a fetch.
+function ESJ:schedulePreload()
+    if self.preloaded or self.preload_timer or self.preloading or self.switching or self.suspended then return end
+    self.preload_timer=function()
+        self.preload_timer=nil
+        if self.suspended or self.preloaded or not (self.ui and self.ui.document) then return end
+        local context=self:readingContext(); if not context then return end
+        local count=tonumber(self.screens:preferences().preload) or 1
+        local pending,bounds={},{context.last,context.first}
+        for _=1,count do
+            for direction,step in ipairs({1,-1}) do
+                local entry,index=neighbor(context.book.entries,bounds[direction],step)
+                if entry then pending[#pending+1]=entry; bounds[direction]=index end
+            end
+        end
+        if #pending==0 then self.preloaded=true; return end
+        if Worker.busy then self:schedulePreload(); return end
+        self.preloading=true
+        self.screens:task(function()
+            local services=self:services(); if not services then return end
+            local complete=true
+            for _,entry in ipairs(pending) do
+                if self.suspended or self.switching or not self.ui.document then return end
+                if services.reading:ready(context.book,{entry}) then goto continue end
+                local publication,e=self.app:run("预加载",function()
+                    return services.reading:prepare(context.book,{entry},{defer_commit=true,skip_cover_fetch=true})
+                end,{quiet=true})
+                if not self:guardContext(services.context) then return end
+                if publication then
+                    if not services.reading:commit(publication) then complete=false end
+                else
+                    complete=false
+                    if e and (e.code=="CANCELLED" or e.code=="BUSY") then return end
+                    -- A locked/unavailable next chapter must not prevent the previous one.
+                end
+                ::continue::
+            end
+            self.preloaded=complete
+        end,function() self.preloading=nil end)
+    end
+    UIManager:scheduleIn(0.5,self.preload_timer)
+end
+function ESJ:hookReader()
+    local ui=self.ui
+    if ui._esj_hooked then return end
+    ui._esj_hooked=true
+    -- Ahead of ReaderStatus so the end-of-document dialog never appears for ESJ chapters.
+    local listener=WidgetContainer:new{}
+    listener.onEndOfBook=function() return self:openNeighbor(1,true) end
+    table.insert(ui,2,listener)
+    -- CREngine has no BeginningOfBook event. Both taps and swipes reach this
+    -- instance method after core has resolved the configured reading direction.
+    local rolling=ui.rolling
+    if rolling then
+        local original=rolling.onGotoViewRel
+        rolling.onGotoViewRel=function(reader,diff,...)
+            local at_start=reader.view.view_mode=="page" and reader.current_page==1
+                or reader.view.view_mode=="scroll" and reader.current_pos==0
+            if diff<0 and at_start and self:openNeighbor(-1,true) then return true end
+            return original(reader,diff,...)
+        end
+    end
+    local item=ui.menu and ui.menu.menu_items and ui.menu.menu_items.filemanager
+    if item then item.callback=function() if ui.menu.onTapCloseMenu then ui.menu:onTapCloseMenu() end; self:backToDetail() end end
+end
+function ESJ:launch() self.screens:home() end
+function ESJ:services()
+    local store,e=self.app:accountStore(); if not store then return nil,e end
+    local snapshot=self.app.client:snapshot()
+    local Reading=require("esjzone.services.reading")
+    local Download=require("esjzone.services.download")
+    local reading=Reading.new{store=store,client=self.app.client,root=store.root,
+        cover=function(book,options) return self:coverFor(book,options) end}
+    local download=Download.new{store=store,reading=reading,account_key=snapshot.account.account_key}
+    return {store=store,reading=reading,download=download,
+        context={account_key=snapshot.account.account_key,generation=snapshot.generation}}
+end
+-- Cover thumbnail for EPUB packaging; runs inside worker tasks, failures leave no cover.
+function ESJ:coverFor(book,options)
+    if self.screens:preferences().covers==false then return nil end
+    local covers=self.screens:coverService()
+    book.cover_url=book.cover_url or self.screens:coverURLs()[book.book_id]
+    if not book.cover_url then return nil end
+    local path=covers:cached(book)
+    if not path and not (options and options.skip_cover_fetch) then covers:fetch{book}; path=covers:cached(book) end
+    return path
+end
+function ESJ:guardContext(context)
+    local current=self.app.client:snapshot()
+    if not current.account or current.account.account_key~=context.account_key or current.generation~=context.generation then
+        return nil,{code="ACCOUNT_CHANGED",message="账号已切换，请重新打开"}
+    end
+    return true
+end
+function ESJ:readerPort()
+    local store=self.app:accountStore()
+    if not store then if self.port then self.port:suspend(); self.port=nil end; return nil end
+    local snapshot=self.app.client:snapshot()
+    if not self.port or self.port_root~=store.root or self.port_generation~=snapshot.generation then
+        if self.port then self.port:suspend() end
+        self.port_root=store.root
+        self.port_generation=snapshot.generation
+        local expected_account,expected_generation=snapshot.account.account_key,snapshot.generation
+        self.port=require("esjzone.koreader.reader_port").new{store=store,on_intent=function(position)
+            self:onReadingIntent(position,expected_account,expected_generation)
+        end}
+    end
+    return self.port
+end
+function ESJ:syncService()
+    local store,e=self.app:accountStore(); if not store then return nil,e end
+    local snapshot=self.app.client:snapshot()
+    return require("esjzone.services.sync").new{store=store,client=self.app.client,
+        account_key=snapshot.account.account_key,generation=snapshot.generation}
+end
+function ESJ:onReadingIntent(position,expected_account,expected_generation)
+    local snapshot=self.app.client:snapshot()
+    expected_account=expected_account or (snapshot.account and snapshot.account.account_key)
+    expected_generation=expected_generation or snapshot.generation
+    if expected_account and (not snapshot.account or snapshot.account.account_key~=expected_account or snapshot.generation~=expected_generation) then
+        return nil,{code="CANCELLED",message="账号已切换"}
+    end
+    local sync,e=self:syncService(); if not sync then return nil,e end
+    local ok,observation_error=sync:observe(position)
+    if not ok then self.screens:error(observation_error); return end
+    -- New reading is a new intent; an older failed attempt must not delay it.
+    if self.app.sync_failures then self.app.sync_failures[tostring(position.book_id)]=nil end
+    local NetworkMgr=require("ui/network/manager")
+    if not self.suspended and NetworkMgr:isConnected() then
+        UIManager:scheduleIn(0,function()
+            if self.suspended then return end
+            local current=self.app.client:snapshot()
+            if not current.account or current.account.account_key~=expected_account or current.generation~=expected_generation then return end
+            self.screens:task(function()
+                local result,err=self.app:run("同步中…",function() return sync:syncBook(position.book_id) end,{quiet=true})
+                self.last_sync_status=result and result.state or (err and err.code or "pending")
+                self:rememberSyncStatus(result,err,position.book_id)
+            end)
+        end)
+    end
+end
+function ESJ:bindScreens()
+    local screens=self.screens
+    screens.read=function(_,book,entries,user_initiated,options)
+        options=options or {}
+        screens:task(function()
+            local services,e=self:services(); if not services then return screens:error(e) end
+            -- A prepared neighbor has no network, cover lookup, or rebuild on the
+            -- page-turn path. Remote reconciliation runs after reading begins.
+            local ready=not options.password and not options.refresh and services.reading:ready(book,entries)
+            if ready then
+                local ok,oe=self:readerPort():open(ready,{user_initiated=user_initiated==true,
+                    start_at_beginning=options.start_at_beginning,start_at_end=options.start_at_end})
+                if not ok then screens:error(oe) end
+                return
+            end
+            -- Local reading is authoritative; opening/preloading needs no extra
+            -- website-history request just to establish a conflict baseline.
+            local read_options={defer_commit=true,skip_cover_fetch=true,password=options.password,refresh=options.refresh}
+            local publication,err=self.app:run("加载中…",function()
+                return services.reading:prepare(book,entries,read_options)
+            end)
+            read_options.password=nil
+            if not publication then
+                if err and (err.code=="PASSWORD_REQUIRED" or err.code=="PASSWORD_REJECTED") then
+                    return screens:input("章节密码","",function(password)
+                        screens:read(book,entries,user_initiated,{password=password,neighbor=options.neighbor,
+                            start_at_beginning=options.start_at_beginning,start_at_end=options.start_at_end}); password=nil -- luacheck: ignore 311
+                    end,true)
+                end
+                return screens:error(err)
+            end
+            local current,context_error=self:guardContext(services.context); if not current then return screens:error(context_error) end
+            local committed,ce=services.reading:commit(publication); if not committed then return screens:error(ce) end
+            local port=self:readerPort()
+            local ok,oe=port:open(publication,{user_initiated=user_initiated==true,
+                start_at_beginning=options.start_at_beginning,start_at_end=options.start_at_end})
+            if not ok then screens:error(oe) end
+        end,options.on_complete)
+    end
+    screens.download=function(_,book,entries,options)
+        local services,e=self:services(); if not services then return screens:error(e) end
+        local selected={}
+        for _,entry in ipairs(entries or {}) do if entry.kind~="volume" then selected[#selected+1]=entry end end
+        options=options or {}
+        local job,err=services.download:enqueue({book=book,entries=selected,catalog_revision=book.catalog_revision},options)
+        if not job then return screens:error(err) end
+        self:runDownload(job)
+    end
+    screens.localLibrary=function()
+        local services,e=self:services(); if not services then return screens:error(e) end
+        local pubs,err=services.store:get("publications/index",{}); if not pubs then return screens:error(err) end
+        local books,by_id={},{}
+        for _,pub in ipairs(pubs) do
+            local id=tostring(pub.book_id)
+            local book=by_id[id]
+            if not book then
+                book={book_id=id,title=pub.book_title or (#(pub.entries or {})==1 and pub.title and pub.title:match("^(.-) · ")) or pub.title or id,
+                    author=pub.author,publications={},chapters=0,seen={}}
+                by_id[id]=book; books[#books+1]=book
+            end
+            book.publications[#book.publications+1]=pub
+            for _,entry in ipairs(pub.entries or {}) do
+                if not book.seen[entry.chapter_key] then book.seen[entry.chapter_key]=true; book.chapters=book.chapters+1 end
+            end
+        end
+        for _,book in ipairs(books) do book.meta="已下载 "..book.chapters.." 章"; book.seen=nil end
+        screens:libraryView{tab="local",books=books,
+            empty_title="还没有下载小说",empty_text="在作品详情中下载章节，即可在这里离线阅读。",
+            on_select=function(book) screens:detail(book,function() screens:downloadedChapters(book) end) end}
+    end
+    screens.downloadedChapters=function(_,book)
+        local items,seen={},{}
+        for _,pub in ipairs(book.publications) do
+            for index,entry in ipairs(pub.entries or {}) do
+                if not seen[entry.chapter_key] then
+                    seen[entry.chapter_key]=true
+                    local target,position=pub,index
+                    items[#items+1]={key=tonumber(entry.chapter_key:match("(%d+)%.html$")) or 0,text=entry.title,callback=function()
+                        local active,ae=self:guardContext(self:services().context); if not active then return screens:error(ae) end
+                        local ok,oe=self:readerPort():open(target,{user_initiated=true,chapter_index=#(target.entries or {})>1 and position or nil})
+                        if not ok then screens:error(oe) end
+                    end}
+                end
+            end
+        end
+        table.sort(items,function(x,y) return x.key<y.key end)
+        screens:menu(book.title,items,{caption="已下载 "..#items.." 章"})
+    end
+    local function removeJobs(services,keep)
+        local kept={}
+        for _,job in ipairs(services.download:list() or {}) do if keep(job) then kept[#kept+1]=job end end
+        return services.store:put("jobs/index",kept)
+    end
+    screens.manageDownloads=function(_,books)
+        local services,e=self:services(); if not services then return screens:error(e) end
+        screens:pickDownloads(books,function(selected,count,view)
+            UIManager:show(require("ui/widget/confirmbox"):new{text="删除选中的 "..count.." 章下载？未选章节和阅读进度会保留。",
+                ok_text="删除",ok_callback=function()
+                    screens:task(function()
+                        local active,ae=self:guardContext(services.context); if not active then return screens:error(ae) end
+                        local plan,pe=self.app:run("整理下载…",function() return services.download:prepareRemoval(selected) end)
+                        if not plan then if pe and pe.code=="CANCELLED" then return end; return screens:error(pe) end
+                        active,ae=self:guardContext(services.context); if not active then return screens:error(ae) end
+                        local ok,ce=services.download:commitRemoval(plan); if not ok then return screens:error(ce) end
+                        view:close(); screens:localLibrary()
+                    end)
+                end})
+        end)
+    end
+    local STATE={READY="已完成",QUEUED="等待中",FETCH_CHAPTERS="下载中",BUILD="生成中",PAUSED="已暂停",WAITING_PASSWORD="需要密码",
+        FAILED="失败",BLOCKED="失败",RETRY_WAIT="稍后重试",CANCELLED_RESUMABLE="已取消"}
+    local function count(map) local n=0; for _ in pairs(map or {}) do n=n+1 end; return n end
+    local function guarded(services,fn)
+        return function()
+            local active,ae=self:guardContext(services.context); if not active then return screens:error(ae) end
+            fn()
+        end
+    end
+    screens.jobDetail=function(_,job)
+        local services,e=self:services(); if not services then return screens:error(e) end
+        local title=job.book and job.book.title or job.book_id or job.job_id
+        local total,done=#(job.selected_chapters or {}),count(job.completed)
+        local rows={
+            {section=true,text="状态"},
+            {text=STATE[job.state] or job.state,bold=true,value=done.." / "..total.." 章"},
+        }
+        if job.last_error and job.state~="READY" then rows[#rows+1]={text="原因",value=job.last_error} end
+        if job.publication and job.publication.epub_path then
+            rows[#rows+1]={section=true,text="保存位置"}
+            rows[#rows+1]={text=job.publication.epub_path:match("[^/]+$"),subtitle=job.publication.epub_path:match("^(.*)/[^/]+$")}
+        end
+        rows[#rows+1]={section=true,text="章节"}
+        for _,entry in ipairs(job.selected_chapters or {}) do
+            local key=entry.chapter_key
+            rows[#rows+1]={text=entry.title or key,value=job.completed and job.completed[key] and "已下载"
+                or job.failed and job.failed[key] and "失败" or "等待"}
+        end
+        local view
+        local footer
+        if job.state=="READY" then
+            footer={text="阅读",callback=guarded(services,function()
+                view:close()
+                local ok,oe=self:readerPort():open(job.publication,{user_initiated=true}); if not ok then screens:error(oe) end
+            end)}
+        elseif job.state=="QUEUED" or job.state=="FETCH_CHAPTERS" or job.state=="BUILD" or job.state=="RETRY_WAIT" then
+            footer={text="暂停",callback=guarded(services,function()
+                local ok,pe=services.download:pause(job); if not ok then return screens:error(pe) end
+                view:close(); screens:jobs()
+            end)}
+        else
+            footer={text="继续下载",callback=guarded(services,function()
+                local ok,re=services.download:resume(job); if not ok then return screens:error(re) end
+                view:close(); self:runDownload(job)
+            end)}
+        end
+        view=require("esjzone.ui.rows"):new{title=title,caption="下载任务",back=true,rows=rows,footer=footer,
+            actions={{text="删除任务",callback=guarded(services,function()
+                local ok,re=removeJobs(services,function(j) return j.job_id~=job.job_id end); if not ok then return screens:error(re) end
+                view:close(); screens:jobs()
+            end)}}}
+        UIManager:show(view)
+    end
+    screens.jobs=function()
+        local services,e=self:services(); if not services then return screens:error(e) end
+        local jobs,err=services.download:list(); if not jobs then return screens:error(err) end
+        local rows,finished={},0
+        for _,job in ipairs(jobs) do
+            local current=job
+            if job.state=="READY" then finished=finished+1 end
+            rows[#rows+1]={text=job.book and job.book.title or job.book_id or job.job_id,
+                subtitle=count(job.completed).." / "..#(job.selected_chapters or {}).." 章",
+                value=STATE[job.state] or job.state,callback=function() screens:jobDetail(current) end}
+        end
+        if screens.jobs_view and not screens.jobs_view.closed then screens.jobs_view:close() end
+        local view=require("esjzone.ui.rows"):new{title="下载任务",back=true,rows=rows,empty_text="没有下载任务",
+            actions=finished>0 and {{text="清除已完成",callback=guarded(services,function()
+                local ok,re=removeJobs(services,function(j) return j.state~="READY" end); if not ok then return screens:error(re) end
+                screens:jobs()
+            end)}} or nil}
+        screens.jobs_view=view
+        UIManager:show(view)
+    end
+    screens.continueRemote=function(_,book)
+        screens:task(function()
+            local sync,e=self:syncService(); if not sync then return screens:error(e) end
+            local remote,re=self.app:run("加载中…",function() return sync:remoteHistory(book.book_id) end)
+            if not remote then return screens:error(re) end
+            local target=remote.chapter_key or remote.source_url
+            if not target then return screens:error{code="REMOTE_UNKNOWN",message="网站没有这本书的阅读记录"} end
+            for _,entry in ipairs(book.entries or {}) do
+                if entry.chapter_key==target or entry.source_url==target then
+                    local ok,ae=sync:acceptRemote(tostring(book.book_id),remote)
+                    if not ok then return screens:error(ae) end
+                    return screens:read(book,{entry},false)
+                end
+            end
+            screens:error{code="NOT_FOUND",message="章节已不存在"}
+        end)
+    end
+    screens.syncStatus=function(_,book)
+        screens:task(function()
+            local sync,e=self:syncService(); if not sync then return screens:error(e) end
+            local state,re=self.app:run("加载中…",function() return sync:reconcile(book.book_id) end)
+            if not state then return screens:error(re) end
+            local items={
+                {text="状态："..(({idle="已同步",confirmed="已同步",synced="已同步",upload="待同步",pending="待同步",pending_confirmation="待网站确认",
+                    remote_changed="网站记录不同，本机断点保留"})[state.state] or state.state),subtitle="同步以本机实际阅读位置为准"},
+                {text="用本机进度覆盖网站",button=true,callback=function() self:overwriteLocalProgress(book.book_id) end},
+                {text="以网站进度为准",callback=function() screens:continueRemote(book) end},
+            }
+            if state.intent then
+                items[#items+1]={text="本机进度："..state.intent.chapter_key}
+            end
+            screens:menu("阅读进度",items)
+        end)
+    end
+end
+function ESJ:runDownload(job,options)
+    self.screens:task(function()
+        local services,e=self:services(); if not services then return self.screens:error(e) end
+        if job.account_key~=services.context.account_key then return self.screens:error{code="ACCOUNT_CHANGED",message="该任务属于其他账号"} end
+        local current=job
+        -- Each chapter is a cancellable subprocess transaction; completed cache survives cancellation.
+        while current and current.state~="READY" do
+            local active,ae=self:guardContext(services.context); if not active then return self.screens:error(ae) end
+            local step_options=options or {}
+            local updated,err=self.app:run("下载中…",function() return services.download:step(current,step_options) end)
+            if not updated then return self.screens:error(err) end
+            local ok,ce=services.download:commitStep(updated); if not ok then return self.screens:error(ce) end
+            current=updated
+            if current.state=="WAITING_PASSWORD" then
+                return self.screens:input("章节密码","",function(password)
+                    local active_context,ace=self:guardContext(services.context); if not active_context then return self.screens:error(ace) end
+                    local resumed,re=services.download:resume(current)
+                    if resumed then self:runDownload(current,{password=password}) else self.screens:error(re) end
+                    password=nil -- luacheck: ignore 311
+                end,true)
+            end
+            if current.state=="PAUSED" or current.state=="WAITING_PASSWORD" or current.state=="FAILED" or current.state=="BLOCKED" or current.state=="RETRY_WAIT" or current.state=="CANCELLED_RESUMABLE" then
+                return self.screens:info("下载已暂停")
+            end
+        end
+        self.screens:info("下载完成")
+    end)
+end
+function ESJ:canAutoSync(id)
+    local failure=self.app.sync_failures and self.app.sync_failures[tostring(id)]
+    if not failure then return true end
+    local snapshot=self.app.client:snapshot()
+    return not snapshot.account or failure.account_key~=snapshot.account.account_key
+        or failure.generation~=snapshot.generation or os.time()>=failure.retry_at
+end
+function ESJ:rememberSyncStatus(result,e,id)
+    if e and (e.code=="BUSY" or e.code=="CANCELLED") then return end
+    local snapshot=self.app.client:snapshot()
+    local account=snapshot.account
+    self.app.sync_status={account_key=account and account.account_key,state=result and result.state or (e and e.code or "pending")}
+    if id then
+        self.app.sync_failures=self.app.sync_failures or {}
+        self.app.sync_failures[tostring(id)]=(e or result and result.state=="pending_confirmation") and
+            {account_key=account and account.account_key,generation=snapshot.generation,retry_at=os.time()+60} or nil
+    end
+end
+function ESJ:overwriteLocalProgress(book_id) return self:flushPending(true,true,book_id) end
+function ESJ:flushPending(explicit,overwrite_local,book_id)
+    if self.suspended then return end
+    if self.sync_flushing then if explicit then self.screens:info("正在同步，请稍候") end; return end
+    local snapshot=self.app.client:snapshot()
+    if not snapshot.account then if explicit then self.screens:error{code="AUTH_REQUIRED",message="请先登录"} end; return end
+    if snapshot.account.auth_state=="EXPIRED" then if explicit then self.screens:error{code="AUTH_REQUIRED",message="登录已过期，请重新登录"} end; return end
+    if not require("ui/network/manager"):isConnected() then
+        if explicit then self.screens:info("未联网") end
+        return
+    end
+    if self.app.client.capabilities.history_write~="visit_chapter" then
+        if explicit then self.screens:error{code="SYNC_UNVERIFIED",message="暂不支持同步到网站"} end
+        return
+    end
+    local services,e=self:services(); if not services then if explicit then self.screens:error(e) end; return end
+    local publications,pe=services.store:get("publications/index",{})
+    if not publications then if explicit then self.screens:error(pe) end; return end
+    local ids,seen={},{}
+    local function add(id)
+        id=tostring(id)
+        if id:match("^%d+$") and not seen[id] and (not book_id or id==tostring(book_id)) then ids[#ids+1]=id; seen[id]=true end
+    end
+    for _,publication in ipairs(publications) do
+        add(publication.book_id)
+    end
+    -- Reading records outlive deleted downloads. Include their durable files,
+    -- including a recoverable backup left by an interrupted atomic write.
+    for _,kind in ipairs(overwrite_local and {"progress","outbox"} or {"outbox"}) do
+        local store=services.store
+        local directory=store.root and store.root.."/"..kind
+        if directory and store.fs.attributes(directory,"mode")=="directory" then
+            for name in store.fs.dir(directory) do
+                local id=name:match("^(%d+)%.json$") or name:match("^(%d+)%.json%.bak$")
+                if id then add(id) end
+            end
+        end
+    end
+    if book_id then add(book_id) end
+    table.sort(ids)
+    local pending={}
+    for _,id in ipairs(ids) do
+        local intent,ie=services.store:get((overwrite_local and "progress/" or "outbox/")..id)
+        if ie then if explicit then self.screens:error(ie) end; return end
+        if intent and (explicit or self:canAutoSync(id)) then pending[#pending+1]=id end
+    end
+    if #pending==0 then
+        if explicit then self:rememberSyncStatus({state="idle"}); self.screens:info(overwrite_local and "还没有本机阅读记录" or "没有需要同步的进度") end
+        return
+    end
+    self.sync_flushing=true
+    UIManager:scheduleIn(0,function()
+        if self.suspended or not self:guardContext(services.context) then self.sync_flushing=nil; return end
+        self.screens:task(function()
+            local still_pending=false
+            for _,id in ipairs(pending) do
+                if self.suspended or not self:guardContext(services.context) then return end
+                local sync=self:syncService()
+                local result,se=self.app:run(overwrite_local and "正在用本机进度覆盖网站…" or "同步中…",function()
+                    if overwrite_local then return sync:resolveLocal(id) end
+                    return sync:syncBook(id)
+                end,{quiet=not explicit})
+                self:rememberSyncStatus(result,se,id)
+                if result and (result.state=="pending" or result.state=="pending_confirmation") then still_pending=result.state end
+                if not result then
+                    -- Background retries preserve intent without interrupting every
+                    -- chapter close/resume. Explicit sync still explains failures.
+                    if explicit then self.screens:error(se) end
+                    return
+                end
+            end
+            if still_pending then self:rememberSyncStatus({state=still_pending}) end
+            if explicit then self.screens:info(still_pending and "已尝试写入，但网站记录尚未更新；本机进度已保留，可再次点击重试。"
+                or overwrite_local and "已用本机进度覆盖网站" or "同步完成") end
+        end,function() self.sync_flushing=nil end)
+    end)
+end
+function ESJ:onNetworkConnected() self:flushPending(false) end
+function ESJ:onReaderReady()
+    local port=self:readerPort()
+    if port and self.ui.document then
+        local file=self.ui.document.file
+        local pub=port:findPublication(file)
+        if pub then
+            port:attach(self.ui,pub)
+            if self:readingContext() then self:hookReader(); self:schedulePreload() end
+        end
+    end
+end
+function ESJ:observeReader(event)
+    local port=self:readerPort()
+    if not port then return end
+    if not port.publication and self.ui.document then
+        local publication=port:findPublication(self.ui.document.file)
+        if publication then port:attach(self.ui,publication) end
+    end
+    port:observe(self.ui,event)
+end
+function ESJ:onPageUpdate() self:observeReader("PageUpdate"); if self.ui._esj_hooked then self:schedulePreload() end end
+function ESJ:onPosUpdate() self:observeReader("PosUpdate"); if self.ui._esj_hooked then self:schedulePreload() end end
+function ESJ:onCloseDocument()
+    if self.preload_timer then UIManager:unschedule(self.preload_timer); self.preload_timer=nil end
+    if self.port then self.port:observe(self.ui,"CloseDocument") end
+    self:flushPending(false)
+end
+function ESJ:onSuspend()
+    self.suspended=true
+    if self.port then self.port:save(self.ui); self.port:suspend() end
+    if Worker.cancel then Worker.cancel() end
+end
+function ESJ:onResume()
+    self.suspended=false
+    if self.port then self.port:observe(self.ui,"Resume") end
+    self:flushPending(false)
+    if self.ui and self.ui._esj_hooked then self:schedulePreload() end
+end
+return ESJ

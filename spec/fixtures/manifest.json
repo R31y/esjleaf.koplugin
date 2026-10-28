@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-10-27",
+  "origin": "synthetic loopback mock or injected transports only",
+  "contains_real_account_pages": false,
+  "contains_real_novel_text": false,
+  "fixtures": [
+    {"source": "tools/mock_esj.py", "kind": "dynamic deterministic HTML/JSON", "account": "fake@example.invalid", "coverage": "login/profile/home/three-page favorites/history/catalog/chapter/password/context-token/faults"},
+    {"source": "spec/unit/protocol_spec.lua", "kind": "inline invented HTML and HTTP responses", "coverage": "parsers/security/session/sync"},
+    {"source": "spec/unit/reading_spec.lua", "kind": "invented XHTML and generated GIF", "coverage": "epub/offline/update/restore/jobs/budgets"},
+    {"source": "spec/koreader/roundtrip.lua", "kind": "mock publications", "coverage": "real native reader forward and remote-continue paths"}
+  ],
+  "htmlparser_commit": "5ce9a775a345cf458c0388d7288e246bb1b82bff",
+  "secrets_policy": "only explicitly invented fixture passwords/tokens; no live credentials, cookies, account HTML or private URLs"
+}

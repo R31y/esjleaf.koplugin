@@ -1,0 +1,21 @@
+{
+  "date": "2026-10-27",
+  "release": "0.1.0-dev",
+  "overall_acceptance": "BLOCKED_LIVE_CREDENTIALS_AND_TARGET_KINDLE",
+  "koreader_commit": "9192014d8bd82a91dc1012473be0f238dedfdb54",
+  "lua_unit": {"passed": 35, "failed": 0, "command": "KOREADER_DIR=<fixed-runtime> bash scripts/test-unit.sh"},
+  "python_contract": {"passed": 12, "failed": 0},
+  "python_probe_safety": {"passed": 2, "failed": 0},
+  "lua_http_contract": {"status": "PASS", "evidence": ".work/protocol-1793129809-513/protocol.log"},
+  "runtime_lint": {"files": 22, "warnings": 0, "errors": 0},
+  "native_integration": {"status": "PASS", "evidence": ".work/koreader-integration-20261027-153645-303/integration.log"},
+  "actual_install_zip_native_load": {"status": "PASS", "evidence": ".work/installed-package-1793130015034859916/installed-package.log", "is_usb_kindle_acceptance": false},
+  "mock_bidirectional_native_reader": {"status": "PASS", "evidence": ".work/roundtrip-1793129821-579", "final_mock_chapter": "3", "is_live_site_proof": false},
+  "epubcheck": {"version": "5.2.1", "samples": 5, "fatal": 0, "errors": 0, "warnings": 0},
+  "live_anonymous_tls": {"status": "PASS", "credentials_sent": false, "positive_status": 200, "negative_error": "TLS_VERIFY_FAILED", "is_kindle_proof": false},
+  "live_authenticated": "BLOCKED",
+  "E02_E05_E09": "BLOCKED",
+  "target_kindle": "NOT_RUN",
+  "cloud_ci": "NOT_RUN",
+  "source_build": "NOT_RUN"
+}

@@ -1,0 +1,8 @@
+.work/
+dist/
+*.tmp
+__pycache__/
+*.pyc
+.env
+session*.json
+credentials*

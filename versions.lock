@@ -1,0 +1,15 @@
+{
+  "koreader_tag": "v2026.07.1",
+  "koreader_commit": "9192014d8bd82a91dc1012473be0f238dedfdb54",
+  "koreader_base_commit": "6e4bc81af4e04f78d81677a323a780a71b29702a",
+  "linux_runtime_url": "https://github.com/koreader/koreader/releases/download/v2026.07.1/koreader-linux-x86_64-v2026.07.1.tar.xz",
+  "linux_runtime_sha256": "299aadb28147a25e9432ced1214ea444a4184393b5ae97cf42402c8a61b1a1b0",
+  "htmlparser_commit": "5ce9a775a345cf458c0388d7288e246bb1b82bff",
+  "epubcheck_version": "5.2.1",
+  "epubcheck_url": "https://github.com/w3c/epubcheck/releases/download/v5.2.1/epubcheck-5.2.1.zip",
+  "epubcheck_sha256": "0532f6291faa2bb729dd253f958868a2a57dbd2c32f881a97c7c980c5940309e",
+  "weread_commit": "c82e23cbb6440409916b856bd2998a583cd4e083",
+  "weread_archive_sha256": "eb000740888b8aedbb16c8442d23c3b1a247b93a1af951ae47fb07157891bdc1",
+  "runtime_language": "Lua 5.1 / LuaJIT 2.1",
+  "distribution": "Ubuntu 24.04 LTS"
+}
