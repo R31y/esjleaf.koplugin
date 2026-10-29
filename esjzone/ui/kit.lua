@@ -91,7 +91,7 @@ local function valid_image(path, w, h)
     return ImageWidget:new{image=bb, image_disposable=true, width=w, height=h, scale_factor=0, alpha=false}
 end
 -- Book cover with an offset shadow. Without an image, a typographic jacket.
-function K.cover(o)
+local function cover_widget(o)
     local w, h, depth = o.width, o.height, math.max(2, K.px(3))
     local inner_w, inner_h = w - depth - 2, h - depth - 2
     local content = valid_image(o.path, inner_w, inner_h)
@@ -121,5 +121,21 @@ function K.cover(o)
         group[#group+1] = badge
     end
     return group
+end
+-- Keep a fixed-size cover slot so an arriving image cannot rebuild its row,
+-- replace tap targets or alter focus. Each slot owns and frees its own image.
+function K.cover(o)
+    local slot=FrameContainer:new{width=o.width,height=o.height,padding=0,margin=0,bordersize=0,cover_widget(o)}
+    slot.cover_path=o.path
+    function slot:setCoverPath(path)
+        if self.cover_path==path then return false end
+        local previous=self[1]
+        o.path=path
+        self[1]=cover_widget(o)
+        self.cover_path=path
+        previous:free()
+        return true
+    end
+    return slot
 end
 return K

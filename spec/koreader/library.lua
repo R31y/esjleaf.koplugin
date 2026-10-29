@@ -16,6 +16,20 @@ local Geom = require("ui/geometry")
 local Library = require("esjzone.ui.library")
 local Detail = require("esjzone.ui.book_detail")
 local books, selected, load_batches, load_views = {}, {}, {}, {}
+local replacement_paths={}
+local cover_dir=evidence.."/covers"
+require("libs/libkoreader-lfs").mkdir(cover_dir)
+local BB=require("ffi/blitbuffer")
+local sample=BB.new(60,90,BB.TYPE_BB8)
+sample:fill(BB.COLOR_BLACK); sample:writePNG(cover_dir.."/repaint.png"); sample:free()
+sample=BB.new(60,90,BB.TYPE_BB8); sample:fill(BB.COLOR_WHITE)
+for n=1,14 do
+    local path=cover_dir.."/synthetic-"..n..".png"
+    if not require("libs/libkoreader-lfs").attributes(path) then sample:writePNG(path) end
+end
+sample:free()
+local broken_cover=assert(io.open(cover_dir.."/broken.png","wb"))
+broken_cover:write("invalid image fixture"); broken_cover:close()
 local tab_taps, filter_taps, toolbar_taps, close_calls = 0, 0, 0, 0
 local long_title = "这是必须显示成两行并在边界内截断的合成中文长书名：勇者与夏日图书馆的八个故事"
 for n = 1, 14 do
@@ -88,6 +102,32 @@ local function verify_inside(widget)
         string.format("detail control %s falls outside the screen: x=%d y=%d w=%d h=%d screen=%dx%d",
             widget.text or "?",rect.x,rect.y,rect.w,rect.h,Device.screen:getWidth(),Device.screen:getHeight()))
 end
+local function verify_cover_repaint(widget,id)
+    local root_widget,cells,generation,focus=widget[1],widget.cells,widget.render_generation,widget.selected
+    local render=require("ui/renderimage")
+    local original,decoded=render.renderImageFile,0
+    render.renderImageFile=function(...) decoded=decoded+1; return original(...) end
+    local dirty,regions=UIManager.setDirty,{}
+    UIManager.setDirty=function(manager,target,mode,region,...)
+        regions[#regions+1]=region
+        return dirty(manager,target,mode,region,...)
+    end
+    replacement_paths[id]=cover_dir.."/repaint.png"
+    widget:refreshCovers({[id]=true,["offscreen-book"]=true})
+    assert(decoded==1,"cover completion decoded unrelated images")
+    assert(#regions==1 and regions[1].w<Device.screen:getWidth(),"cover redraw was not bounded")
+    widget:refreshCovers({[id]=true})
+    assert(decoded==1 and #regions==1,"unchanged image repainted")
+    UIManager.setDirty=dirty
+    render.renderImageFile=original
+    assert(widget[1]==root_widget and widget.cells==cells and widget.render_generation==generation,"cover rebuilt page layout")
+    assert(widget.selected==focus,"cover changed keyboard focus")
+    UIManager:forceRePaint()
+    replacement_paths[id]=nil
+    widget:refreshCovers({[id]=true})
+    UIManager:forceRePaint()
+    print("PASS native partial cover repaint: one decode, bounded dirty area, stable page/focus/tap targets")
+end
 local function test_details()
     local counts={catalog=0,read=0,download=0,actions=0,summary=0,cover=0,closed=0}
     local function count(name) return function() counts[name]=counts[name]+1 end end
@@ -145,7 +185,7 @@ function test_feed()
             {key="shelf", text="书架", callback=function() end}, {key="discover", text="首页", callback=function() end},
             {key="browse", text="分类", callback=function() end}, {key="me", text="我的", callback=function() end}}},
         actions={{text="搜索", callback=function() end}},
-        cover_path=function(book) return evidence .. "/covers/" .. book.book_id .. ".png" end,
+        cover_path=function(book) return replacement_paths[book.book_id] or evidence .. "/covers/" .. book.book_id .. ".png" end,
         on_select=function(book) picked[#picked+1]=book.book_id end,
         sections={
             {title="热门推荐", items=books, on_more=function() end},
@@ -158,6 +198,7 @@ function test_feed()
         shot("synthetic-feed-page-1")
         assert(feed:pageCount() >= 2, "feed did not paginate its blocks")
         assert(#feed.cells > 0, "feed has no tappable books")
+        verify_cover_repaint(feed,feed.cover_widgets[1].book.book_id)
         for _, cell in ipairs(feed.cells) do verify_inside(cell) end
         tap(feed.cells[1])
         assert(picked[1] == feed.cells[1].book.book_id, "feed tap selected the wrong book")
@@ -216,6 +257,7 @@ view = Library:new{
         {text="搜索", callback=function() toolbar_taps=toolbar_taps+1 end},
     },
     cover_path = function(book)
+        if replacement_paths[book.book_id] then return replacement_paths[book.book_id] end
         if book.book_id == "synthetic-3" then return evidence .. "/covers/missing.png" end
         if book.book_id == "synthetic-4" then return evidence .. "/covers/broken.png" end
         if book.book_id == "synthetic-5" then return nil end
@@ -239,6 +281,7 @@ later(0.25, function()
     assert(#view:visibleBooks() == 12, "first page must contain twelve books")
     shot("synthetic-library-page-1")
     verify_cells(12)
+    verify_cover_repaint(view,"synthetic-5")
     verify_batch({"synthetic-1","synthetic-2","synthetic-3","synthetic-4","synthetic-5","synthetic-6","synthetic-7","synthetic-8","synthetic-9","synthetic-10","synthetic-11","synthetic-12"})
     local caption=assert(find_text(view.cells[1],long_title), "long title caption is missing")
     assert(caption:getVisLineCount() == 2, "long Chinese title is not bounded to two visible lines")

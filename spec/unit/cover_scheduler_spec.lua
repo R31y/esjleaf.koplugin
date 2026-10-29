@@ -1,4 +1,13 @@
 return function(t)
+    local function fake_cache(impl)
+        impl.peek=impl.cached
+        impl.verification=function(self,book)
+            local path=self:cached(book)
+            return path and {path=path}
+        end
+        impl.accept=function(_,_,receipt) return receipt and receipt.path end
+        return impl
+    end
     local function run_test(fn)
         local names={"ui/uimanager","ui/widget/inputdialog","ui/widget/infomessage","ui/widget/confirmbox","ui/trapper","ffi/util"}
         local old,jobs,writes={}, {},{}
@@ -14,13 +23,40 @@ return function(t)
         for _,name in ipairs(names) do package.loaded[name]=old[name] end
         assert(ok,e)
     end
+    t.test("Warm cover scheduling performs no disk validation or worker work",function()
+        run_test(function(Screens,_,started)
+            local s=Screens.new{app={client={}}}
+            s.preferences=function() return {} end
+            s.coverURLs=function() return {} end
+            s.coverService=function() return {peek=function() return "verified.png" end,
+                cached=function() error("scheduler must not read cached files") end} end
+            local books={}
+            for i=1,36 do books[i]={book_id=tostring(i),cover_url="https://covers.invalid/"..i..".png"} end
+            s:loadCovers(books,{page=1,refresh=function() error("no repaint needed") end})
+            t.eq(started(),0)
+        end)
+    end)
+    t.test("Cover completions update only completed IDs instead of rebuilding the view",function()
+        run_test(function(Screens)
+            local ready,changed={},nil
+            local s=Screens.new{app={client={},store={put=function() return true end}}}
+            s.preferences=function() return {} end
+            s.coverURLs=function() return {} end
+            s.coverService=function() return fake_cache{cached=function(_,book) return ready[book.book_id] end,
+                fetch=function(_,books) ready[books[1].book_id]="cover.png" end} end
+            s:loadCovers({{book_id="1",cover_url="https://covers.invalid/1.png"}},
+                {refresh=function() error("cover completion rebuilt the whole page") end,
+                    refreshCovers=function(_,ids) changed=ids end})
+            s:pollCovers(); t.ok(changed["1"]); t.eq(changed["2"],nil)
+        end)
+    end)
     t.test("Cover failure retries without restarting the application",function()
         run_test(function(Screens,_,started)
             local attempts,ready,urls=0,{},{}
             local s=Screens.new{app={client={},store={put=function() return true end}}}
             s.preferences=function() return {cover_concurrency=2} end
             s.coverURLs=function() return urls end
-            s.coverService=function() return {
+            s.coverService=function() return fake_cache{
                 cached=function(_,book) return ready[book.book_id] end,
                 fetch=function(_,books) attempts=attempts+1; if attempts>1 then ready[books[1].book_id]="cover.png" end end,
             } end
@@ -37,7 +73,7 @@ return function(t)
             local s=Screens.new{app={client={},store={put=function() return true end}}}
             s.preferences=function() return {cover_concurrency=2} end
             s.coverURLs=function() return {} end
-            s.coverService=function() return {cached=function(_,book) return ready[book.book_id] end,
+            s.coverService=function() return fake_cache{cached=function(_,book) return ready[book.book_id] end,
                 fetch=function(_,books) ready[books[1].book_id]="cover.png" end} end
             local books={}
             for i=1,3 do books[i]={book_id=tostring(i),cover_url="https://covers.invalid/"..i..".png"} end
@@ -52,7 +88,7 @@ return function(t)
             local s=Screens.new{app={client={},store={put=function() return true end}}}
             s.preferences=function() return {cover_concurrency=4} end
             s.coverURLs=function() return {} end
-            s.coverService=function() return {cached=function(_,book) return ready[book.book_id] end,
+            s.coverService=function() return fake_cache{cached=function(_,book) return ready[book.book_id] end,
                 fetch=function(_,books) local id=books[1].book_id; order[#order+1]=id; ready[id]="cover.png" end} end
             local books,priorities={},{}
             for i=1,6 do books[i]={book_id=tostring(i),cover_url="https://covers.invalid/"..i..".png"}; priorities[tostring(i)]=math.ceil(i/2) end
@@ -69,7 +105,7 @@ return function(t)
             local s=Screens.new{app={client={},store={put=function() return true end}}}
             s.preferences=function() return {cover_concurrency=2} end
             s.coverURLs=function() return {} end
-            s.coverService=function() return {cached=function(_,book) return ready[book.book_id] end,
+            s.coverService=function() return fake_cache{cached=function(_,book) return ready[book.book_id] end,
                 fetch=function(_,books) if books[1].book_id~="broken" then ready[books[1].book_id]="cover.png" end end} end
             local a={book_id="old",cover_url="https://covers.invalid/a.png"}
             local b={book_id="new",cover_url="https://covers.invalid/b.png"}

@@ -65,6 +65,7 @@ function Library:_empty(width, height)
 end
 function Library:renderBody(width, height)
     self.cells = {}
+    self.cover_widgets = {}
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     local visible = self:visibleBooks()
     if #visible == 0 then return self:_empty(width, height) end
@@ -84,9 +85,10 @@ function Library:renderBody(width, height)
             local book = visible[(row - 1) * cols + col]
             if book then
                 local path = self.cover_path and self.cover_path(book)
-                local content = VerticalGroup:new{align="center",
-                    K.cover{path=path, title=book.title, width=cover_w, height=cover_h,
-                        badge=book.has_update and "更新" or nil},
+                local cover=K.cover{path=path, title=book.title, width=cover_w, height=cover_h,
+                    badge=book.has_update and "更新" or nil}
+                self.cover_widgets[#self.cover_widgets+1]={book=book,widget=cover}
+                local content = VerticalGroup:new{align="center",cover,
                     K.vspace(K.px(7)),
                     K.box(book.title or "未命名作品", {width=text_w, size=13, bold=true, lines=2, fixed=true}),
                     not self.hide_meta and K.text(meta_line(book), {width=text_w, size=11, color=K.MUTED}) or nil,

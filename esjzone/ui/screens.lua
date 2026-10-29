@@ -5,6 +5,7 @@ local InputDialog=require("ui/widget/inputdialog")
 local InfoMessage=require("ui/widget/infomessage")
 local ConfirmBox=require("ui/widget/confirmbox")
 local Trapper=require("ui/trapper")
+local Codec=require("esjzone.infra.codec")
 local Screens={}; Screens.__index=Screens
 local CACHE_MAX_AGE=12*60*60
 function Screens.new(opts) return setmetatable(opts,Screens) end
@@ -148,7 +149,7 @@ function Screens:loadCovers(books,view,on_done,priorities)
         book.cover_url=book.cover_url or urls[id] or nil
         if id then
             needed[id]=(self.cover_failed[id] or 0)<3 and
-                (book.cover_url and not covers:cached(book) or not book.cover_url and urls[id]==nil)
+                (book.cover_url and not covers:peek(book) or not book.cover_url and urls[id]==nil)
             if needed[id] or self.cover_jobs[id] then
                 active_priority=math.min(active_priority or math.huge,priorities[id] or 1)
             end
@@ -165,8 +166,13 @@ function Screens:loadCovers(books,view,on_done,priorities)
                     url=detail and detail.cover_url
                     if not detail then status="!" end
                 end
-                if url then covers:fetch{{book_id=id,cover_url=url}} end
-                ffiutil.writeToFD(write_fd,status or url or "",true)
+                local receipt
+                if url then
+                    local cover={book_id=id,cover_url=url}
+                    covers:fetch{cover}
+                    receipt=covers:verification(cover)
+                end
+                ffiutil.writeToFD(write_fd,Codec.encode{url=status or url or "",verified=receipt},true)
             end,true)
             if pid then self.cover_jobs[id]={pid=pid,fd=fd}; running=running+1 end
         end
@@ -179,17 +185,21 @@ end
 function Screens:pollCovers()
     local ffiutil=require("ffi/util")
     local covers,urls,changed=self:coverService(),nil,false
+    local ready={}
     for id,job in pairs(self.cover_jobs) do
         if ffiutil.isSubProcessDone(job.pid) then
-            local url=ffiutil.readAllFromFD(job.fd) or ""
+            local ok,packet=pcall(Codec.decode,ffiutil.readAllFromFD(job.fd) or "")
+            local url=ok and type(packet)=="table" and type(packet.url)=="string" and packet.url or "!"
             self.cover_jobs[id]=nil
             urls=urls or self:coverURLs()
             -- "!" means the lookup itself failed, so it remains eligible for a bounded retry.
             if url=="!" then self.cover_failed[id]=(self.cover_failed[id] or 0)+1; changed=changed or true; goto continue end
             if urls[id]~=(url~="" and url or false) then urls[id]=url~="" and url or false; changed="urls" end
-            if url~="" and not covers:cached{book_id=id,cover_url=url} then
+            local book={book_id=id,cover_url=url}
+            local path=url~="" and covers:accept(book,packet.verified)
+            if url~="" and not path then
                 self.cover_failed[id]=(self.cover_failed[id] or 0)+1
-            else self.cover_failed[id]=nil end
+            else self.cover_failed[id]=nil; if url~="" then ready[id]=true end end
             changed=changed or true
         end
         ::continue::
@@ -199,7 +209,10 @@ function Screens:pollCovers()
     if changed and target and not target.view.closed then
         urls=self:coverURLs()
         for _,book in ipairs(target.books) do book.cover_url=book.cover_url or urls[book.book_id] or nil end
-        if target.on_done then target.on_done() else target.view:refresh() end
+        if target.on_done then target.on_done()
+        elseif next(ready) then
+            if target.view.refreshCovers then target.view:refreshCovers(ready) else target.view:refresh() end
+        end
     end
     -- Refill free slots immediately instead of waiting for the slowest image in
     -- the whole batch. A failed image gets two more attempts, not a session ban.
@@ -267,17 +280,13 @@ function Screens:libraryView(options)
         if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false end
     end
     local show_covers=self:preferences().covers~=false
-    local urls,covers,paths=self:coverURLs(),self:coverService(),{}
+    local urls,covers=self:coverURLs(),self:coverService()
     options.cover_path=function(book)
         if not show_covers then return nil end
         book.cover_url=book.cover_url or urls[book.book_id]
         local url=book.cover_url
         if not url then return nil end
-        local path=paths[url]
-        if path and require("esjzone.infra.epub").exists(path) then return path end
-        path=covers:cached(book)
-        paths[url]=path
-        return path
+        return covers:cached(book,true)
     end
     options.on_load_covers=function(books,view)
         -- Finish the visible screen before spending slots on either following
@@ -486,7 +495,7 @@ function Screens:discovery()
         actions={self:searchAction()},
         cover_path=function(book)
             if self:preferences().covers==false then return nil end
-            return (self:coverService():cached(book))
+            return (self:coverService():cached(book,true))
         end,
         on_load_covers=function(books,v)
             local all,priorities={},{}
@@ -636,7 +645,7 @@ function Screens:showDetail(book)
     local show_covers=self:preferences().covers~=false
     local entry,progress=self:localProgress(book)
     local view
-    view=Detail:new{book=book,cover_path=show_covers and (covers:cached(book)) or nil,
+    view=Detail:new{book=book,cover_path=show_covers and (covers:cached(book,true)) or nil,
         read_label=entry and ("继续阅读 · "..entry.title) or progress and "继续阅读" or "开始阅读",
         on_catalog=function() self:catalog(book) end,
         on_read=function() self:continueLocal(book) end,
@@ -649,7 +658,7 @@ function Screens:showDetail(book)
         end}
     UIManager:show(view)
     if show_covers and book.cover_url and not view.cover_path then
-        self:loadCovers({book},view,function() view:setCover((covers:cached(book))) end)
+        self:loadCovers({book},view,function() view:setCover((covers:cached(book,true))) end)
     end
     return view
 end

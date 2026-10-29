@@ -50,14 +50,15 @@ function Feed:_covers(section, width)
     for n = 1, math.min(cols, #section.items) do
         local book = section.items[n]
         books[#books+1] = book
-        local content = VerticalGroup:new{align="center",
-            K.cover{path=self.cover_path and self.cover_path(book), title=book.title, width=cover_w, height=cover_h, small=true},
+        local cover=K.cover{path=self.cover_path and self.cover_path(book), title=book.title, width=cover_w, height=cover_h, small=true}
+        local content = VerticalGroup:new{align="center",cover,
             K.vspace(K.px(5)),
             K.box(book.title or "", {width=cell_w - K.px(14), size=13, bold=true, lines=2, fixed=true}),
         }
         local cell = K.tap(CenterContainer:new{dimen=Geom:new{w=cell_w, h=content:getSize().h}, content},
             function() self:_select(book) end)
         cell.book = book
+        cell.cover_widget=cover
         row[#row+1] = cell; focus[#focus+1] = cell
     end
     return FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0, row}, {focus}, books
@@ -101,6 +102,7 @@ function Feed:_block(section, width)
 end
 function Feed:renderBody(width, height)
     self.cells = {}
+    self.cover_widgets = {}
     if #self.sections == 0 then
         self.pages = {}
         return CenterContainer:new{dimen=Geom:new{w=width, h=height}, VerticalGroup:new{align="center",
@@ -127,7 +129,10 @@ function Feed:renderBody(width, height)
         group[#group+1] = block.widget
         for _, focus in ipairs(block.focus) do
             self.layout[#self.layout+1] = focus
-            for _, cell in ipairs(focus) do if cell.book then self.cells[#self.cells+1] = cell end end
+            for _, cell in ipairs(focus) do
+                if cell.book then self.cells[#self.cells+1] = cell end
+                if cell.cover_widget then self.cover_widgets[#self.cover_widgets+1]={book=cell.book,widget=cell.cover_widget} end
+            end
         end
         for _, book in ipairs(block.books) do self.visible[#self.visible+1] = book end
     end

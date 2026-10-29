@@ -1,5 +1,5 @@
--- Anonymous, bounded bookshelf covers. fetch() belongs in the application's
--- serial subprocess runner; cached() only reads local files and never fetches.
+-- Anonymous, bounded bookshelf covers. Downloads/decoding run in subprocesses.
+-- cached() verifies bytes; UI callers may reuse a verified, unchanged file pair.
 local Codec = require("esjzone.infra.codec")
 local Hash = require("esjzone.adapters.esj.sha256")
 local Covers = {}; Covers.__index = Covers
@@ -110,7 +110,8 @@ function Covers.new(opts)
     local budget=opts.max_bytes or 64*1024*1024
     assert(integer(budget,1,128*1024*1024),"Cover cache budget must be 1..128 MiB")
     return setmetatable({root=opts.root:gsub("[/\\]+$",""),http=opts.http,
-        fs=opts.fs or filesystem(),render=opts.render or native_render,max_bytes=budget},Covers)
+        fs=opts.fs or filesystem(),render=opts.render or native_render,max_bytes=budget,
+        verified={},verify_sequence=0,clock=opts.clock or os.time},Covers)
 end
 function Covers:_attr(path)
     return (self.fs.symlinkattributes or self.fs.attributes)(path)
@@ -138,9 +139,61 @@ function Covers:_identity(book)
     end
     return Hash(url)
 end
-function Covers:_cached(key)
+local function signature(attr)
+    if not attr then return nil end
+    return table.concat({attr.mode or "",attr.dev or "",attr.ino or "",attr.size or "",
+        attr.modification or "",attr.change or ""},":")
+end
+function Covers:_remember(key,path,meta_signature,image_signature)
+    self.verify_sequence=self.verify_sequence+1
+    self.verified[key]={path=path,meta=meta_signature,image=image_signature,
+        time=self.clock(),sequence=self.verify_sequence}
+    -- Metadata only, bounded independently from the disk thumbnail allowance.
+    local count,oldest,sequence=0,nil,math.huge
+    for id,item in pairs(self.verified) do
+        count=count+1
+        if item.sequence<sequence then oldest,sequence=id,item.sequence end
+    end
+    if count>256 then self.verified[oldest]=nil end
+end
+function Covers:_recent(key)
+    local item=self.verified[key]
+    local age=item and self.clock()-item.time
+    if age and age>=0 and age<60 then return item end
+end
+-- Scheduling hint only: visible rendering checks file attributes again. Unknown
+-- or expired entries are checked by the cover worker, without blocking input.
+function Covers:peek(book)
+    local key=self:_identity(book)
+    local item=key and self:_recent(key)
+    return item and item.path
+end
+-- Only the plugin's own cover subprocess supplies this small verification
+-- receipt. Paths are reconstructed locally, never accepted from IPC data.
+function Covers:verification(book)
+    local key=self:_identity(book)
+    local item=key and self:_recent(key)
+    if item then return {key=key,meta=item.meta,image=item.image} end
+end
+function Covers:accept(book,receipt)
+    local key=self:_identity(book)
+    if not key or type(receipt)~="table" or receipt.key~=key
+        or type(receipt.meta)~="string" or #receipt.meta>1024
+        or type(receipt.image)~="string" or #receipt.image>1024 then return nil end
+    local path=self.root.."/"..key..".png"
+    self:_remember(key,path,receipt.meta,receipt.image)
+    return path
+end
+function Covers:_cached(key,fast)
     local prefix=self.root.."/"..key
+    local previous=fast and self:_recent(key)
+    -- A cold UI lookup must not read/hash image data. The scheduler will verify
+    -- it in a child and return a receipt, including when the disk cache is warm.
+    if fast and not previous then self.verified[key]=nil; return nil end
     local meta_attr, image_attr=self:_attr(prefix..".json"),self:_attr(prefix..".png")
+    if previous and previous.meta==signature(meta_attr) and previous.image==signature(image_attr) then return previous.path end
+    self.verified[key]=nil
+    if fast then return nil end
     if not meta_attr and not image_attr then return nil end
     if not meta_attr or not image_attr or meta_attr.mode~="file" or image_attr.mode~="file"
         or meta_attr.size>2048 or image_attr.size>THUMB_LIMIT then return failure("COVER_CACHE_CORRUPT") end
@@ -154,12 +207,13 @@ function Covers:_cached(key)
     if not image or #image~=meta.bytes or Hash(image)~=meta.digest then return failure("COVER_CACHE_CORRUPT") end
     local w,h=dimensions(image,"image/png")
     if w~=meta.width or h~=meta.height then return failure("COVER_CACHE_CORRUPT") end
+    self:_remember(key,prefix..".png",signature(meta_attr),signature(image_attr))
     return prefix..".png"
 end
-function Covers:cached(book)
+function Covers:cached(book,fast)
     local key,e=self:_identity(book); if not key then return nil,e end
-    local ok,path,err=pcall(self._cached,self,key)
-    if not ok then return failure("COVER_CACHE_CORRUPT") end
+    local ok,path,err=pcall(self._cached,self,key,fast)
+    if not ok then self.verified[key]=nil; return failure("COVER_CACHE_CORRUPT") end
     return path,err
 end
 -- Only these exact, cache-owned names may be removed. Unrelated files count
@@ -233,6 +287,7 @@ function Covers:_fetch(book,key,protect)
         -- Serialize eviction and the PNG/metadata pair with decode, so another
         -- cover worker cannot evict or reject a half-published pair.
         if not os.rename(target,prefix..".png") or not os.rename(metadata,prefix..".json") then return failure("COVER_STORAGE") end
+        self:_remember(key,prefix..".png",signature(self:_attr(prefix..".json")),signature(self:_attr(prefix..".png")))
         return prefix..".png"
     end)
     cleanup()

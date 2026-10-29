@@ -115,6 +115,52 @@ return function(t)
         write(prefix..".png",png(meta.width,meta.height,"corrupted"))
         path,e=cache:cached(b); t.eq(path,nil); t.eq(e.code,"COVER_CACHE_CORRUPT"); t.eq(calls.network,2)
     end)
+    t.test("UI cover reuse avoids content reads while strict consumers still verify every byte",function()
+        local now=100
+        local cache=setup{clock=function() return now end}
+        local b=book(1); assert(cache:fetch{b})
+        local path=assert(cache:cached(b,true))
+        local original,reads=io.open,0
+        io.open=function(p,mode) -- luacheck: ignore 122
+            if mode=="rb" then reads=reads+1 end
+            return original(p,mode)
+        end
+        local ok,e=pcall(function()
+            t.eq(cache:cached(b,true),path); t.eq(cache:peek(b),path); t.eq(reads,0)
+            t.eq(cache:cached(b),path); t.eq(reads,2)
+            now=161
+            t.eq(cache:peek(b),nil)
+            t.eq(cache:cached(b,true),nil); t.eq(reads,2)
+            t.eq(cache:cached(b),path); t.eq(reads,4)
+        end)
+        io.open=original -- luacheck: ignore 122
+        assert(ok,e)
+    end)
+    t.test("UI cover reuse invalidates replaced or removed files and never hides corrupt bytes from strict readers",function()
+        local cache=setup(); local b=book(1); assert(cache:fetch{b})
+        local path=assert(cache:cached(b,true))
+        write(path..".replace",png(300,450,"corrupted"))
+        assert(os.rename(path..".replace",path))
+        local found,e=cache:cached(b,true)
+        t.eq(found,nil); t.eq(e,nil); t.eq(cache:peek(b),nil)
+        assert(cache:fetch{b}); assert(cache:cached(b,true))
+        write(path,png(300,450,"corrupted"))
+        found,e=cache:cached(b)
+        t.eq(found,nil); t.eq(e.code,"COVER_CACHE_CORRUPT"); t.eq(cache:peek(b),nil)
+        assert(cache:fetch{b}); assert(cache:cached(b,true)); assert(os.remove(path))
+        t.eq(cache:cached(b,true),nil); t.eq(cache:peek(b),nil)
+    end)
+    t.test("Cold UI lookups use worker receipts without reading image bytes or trusting paths",function()
+        local cache=setup(); local b=book(1); assert(cache:fetch{b})
+        local receipt=assert(cache:verification(b))
+        local parent=Covers.new{root=cache.root}
+        t.eq(parent:cached(b,true),nil); t.eq(parent:peek(b),nil)
+        receipt.path="/outside/not-a-cover.png"
+        local path=assert(parent:accept(b,receipt))
+        t.eq(path,cache:cached(b)); t.eq(parent:cached(b,true),path)
+        t.eq(parent:accept(book(2),receipt),nil)
+        t.eq(parent:accept(b,{key=receipt.key}),nil)
+    end)
     t.test("Failed native rendering cleans temporary files and cannot publish a cover",function()
         local cache=setup{render=function(_,target) write(target,"partial"); error("decode failure") end}
         local r=assert(cache:fetch{book(1)}); t.eq(r.failed,1); t.eq(r.errors[1].code,"COVER_DECODE")

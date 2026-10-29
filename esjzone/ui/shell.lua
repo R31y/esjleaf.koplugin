@@ -195,6 +195,17 @@ function Shell:refresh()
     if self.closed then return end
     self:rebuild(); UIManager:setDirty(self, "ui")
 end
+function Shell:refreshCovers(changed)
+    if self.closed or not self.cover_path then return end
+    for _,entry in ipairs(self.cover_widgets or {}) do
+        if changed[entry.book.book_id] then
+            local widget=entry.widget
+            if widget:setCoverPath(self.cover_path(entry.book)) then
+                UIManager:setDirty(self,"ui",widget.dimen)
+            end
+        end
+    end
+end
 function Shell:onPageChanged() end
 function Shell:onNextPage()
     if self.closed then return true end
