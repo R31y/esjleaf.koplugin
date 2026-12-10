@@ -2,6 +2,7 @@ local Epub = require("esjzone.infra.epub")
 local ReaderPort = {}
 ReaderPort.__index = ReaderPort
 local pending_open = {}
+local pending_open_seq = 0
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
 local function safe(value)
     return (tostring(value):gsub("[^%w_-]", function(c) return string.format("_%02x", c:byte()) end))
@@ -61,21 +62,30 @@ function ReaderPort.open(_, publication, options)
     if not publication or not publication.epub_path or not Epub.exists(publication.epub_path) then
         return failure("NOT_FOUND", "Offline publication is unavailable")
     end
-    pending_open[publication.epub_path] = {user_initiated=options.user_initiated == true,
+    pending_open_seq = pending_open_seq + 1
+    local open_id = pending_open_seq
+    pending_open[publication.epub_path] = {open_id = open_id, user_initiated=options.user_initiated == true,
         chapter_index=options.chapter_index,start_at_beginning=options.start_at_beginning,start_at_end=options.start_at_end}
     local ReaderUI = require("apps/reader/readerui")
     if ReaderUI.instance then
         -- Defer so a chapter switch never tears down the document inside a page-turn event chain.
         local original=ReaderUI.instance
         ui_manager():nextTick(function()
-            if ReaderUI.instance~=original then pending_open[publication.epub_path]=nil; return end
+            if ReaderUI.instance~=original then
+                if pending_open[publication.epub_path] and pending_open[publication.epub_path].open_id == open_id then
+                    pending_open[publication.epub_path] = nil
+                end
+                return
+            end
             local release=holdReaderPage(original)
             local ok=pcall(original.switchDocument,original,publication.epub_path,true,function(reader)
                 positionAtBoundary(reader,options)
                 ui_manager():nextTick(release)
             end)
             if not ok then
-                pending_open[publication.epub_path]=nil
+                if pending_open[publication.epub_path] and pending_open[publication.epub_path].open_id == open_id then
+                    pending_open[publication.epub_path] = nil
+                end
                 release()
                 ui_manager():show(require("ui/widget/infomessage"):new{text="章节打开失败，请重试。"})
             end
@@ -92,25 +102,29 @@ function ReaderPort:_cancelTimers()
     if self.dwell_timer then self.unschedule(self.dwell_timer); self.dwell_timer = nil end
     if self.save_timer then self.unschedule(self.save_timer); self.save_timer = nil end
 end
-function ReaderPort:attach(ui, publication)
-    self:_cancelTimers()
-    self.generation = self.generation + 1
-    self.ui = ui
-    self.publication = publication or self:findPublication(ui and ui.document and ui.document.file)
-    self.last_xpointer, self.candidate, self.last_intent_chapter = nil, nil, nil
-    self.suspended, self.suppressed = false, true
-    if not self.publication then return false end
+function ReaderPort.clearPending(path)
+    if path then pending_open[path] = nil else pending_open = {} end
+end
+function ReaderPort:_scheduleInitialCapture(ui)
     local generation = self.generation
+    self.capture_pending = true
+    self.suppressed = true
     self.capture_timer = function()
         self.capture_timer = nil
-        if generation ~= self.generation or not ui.document then return end
-        local pending = pending_open[self.publication.epub_path]
-        if not positionAtBoundary(ui,pending) and not (pending and pending.chapter_index) then
+        if generation ~= self.generation or not ui or not ui.document or self.suspended then return end
+        local raw_pending = self.publication and pending_open[self.publication.epub_path]
+        -- Only apply or clear pending_open when its open_id strictly matches THIS attach!
+        local pending = (raw_pending and self.attached_open_id ~= nil and raw_pending.open_id == self.attached_open_id)
+            and raw_pending or nil
+        if not positionAtBoundary(ui, pending) and not (pending and pending.chapter_index) then
             self:_restoreProgress(ui)
         end
         self.last_xpointer = self:_xpointer(ui)
+        self.capture_pending = false
         self.suppressed = false
-        pending_open[self.publication.epub_path] = nil
+        if self.publication and pending then
+            pending_open[self.publication.epub_path] = nil
+        end
         if pending and pending.chapter_index and ui.toc and ui.rolling then
             ui.toc:fillToc()
             local item = ui.toc.toc and ui.toc.toc[pending.chapter_index]
@@ -120,6 +134,18 @@ function ReaderPort:attach(ui, publication)
     end
     -- ReaderRolling initializes its stable XPointer during ReaderReady.
     self.schedule(0.15, self.capture_timer)
+end
+function ReaderPort:attach(ui, publication)
+    self:_cancelTimers()
+    self.generation = self.generation + 1
+    self.ui = ui
+    self.publication = publication or self:findPublication(ui and ui.document and ui.document.file)
+    self.last_xpointer, self.candidate, self.last_intent_chapter = nil, nil, nil
+    self.suspended, self.suppressed, self.capture_pending = false, true, false
+    local pending = self.publication and pending_open[self.publication.epub_path]
+    self.attached_open_id = pending and pending.open_id or nil
+    if not self.publication then return false end
+    self:_scheduleInitialCapture(ui)
     return true
 end
 function ReaderPort._xpointer(_, ui)
@@ -237,11 +263,30 @@ function ReaderPort:_queueCandidate(ui, xp)
 end
 function ReaderPort:observe(ui, event)
     if event == "ReaderReady" then return self:attach(ui) end
-    if event == "CloseDocument" then self:save(ui); self:suspend(); self.publication = nil; return true end
+    if event == "CloseDocument" then
+        if self.publication then
+            local pending = pending_open[self.publication.epub_path]
+            -- Only clear pending_open belonging to THIS attached open; never erase a replacement open for the same EPUB.
+            if pending and self.attached_open_id ~= nil and pending.open_id == self.attached_open_id then
+                pending_open[self.publication.epub_path] = nil
+            end
+        end
+        self:save(ui)
+        self:suspend()
+        self.publication = nil
+        self.attached_open_id = nil
+        self.capture_pending = false
+        return true
+    end
     if event == "Suspend" then self:save(ui); self:suspend(); return true end
     if event == "Resume" then
         self.suspended = false
-        self.last_xpointer = self:_xpointer(ui)
+        if self.publication and self.capture_pending then
+            -- Re-arm initial capture if device suspended before the 0.15s ReaderReady timer fired.
+            self:_scheduleInitialCapture(ui or self.ui)
+        else
+            self.last_xpointer = self:_xpointer(ui)
+        end
         return true
     end
     if not self.publication or self.suspended or self.suppressed then return false end
@@ -265,6 +310,8 @@ function ReaderPort:observe(ui, event)
     return true
 end
 function ReaderPort:save(ui)
+    -- Never overwrite prior-revision progress while initial capture/restoration is still pending!
+    if self.capture_pending then return false end
     ui = ui or self.ui
     local position = self:_position(ui, self:_xpointer(ui))
     if not position then return false end
@@ -285,6 +332,7 @@ function ReaderPort:suppressAutomaticNavigation(callback)
     self.generation = self.generation + 1
     local ok, result = pcall(callback)
     self.last_xpointer = self:_xpointer(self.ui)
+    self.capture_pending = false
     self.suppressed = false
     if not ok then return failure("POSITION_UNAVAILABLE", "Cannot navigate to the requested position") end
     return result

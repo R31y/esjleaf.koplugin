@@ -1,4 +1,6 @@
 local Jar=require("esjzone.infra.cookiejar")
+local Http11=require("esjzone.infra.http11")
+local Telemetry=require("esjzone.infra.telemetry")
 local Http={}; Http.__index=Http
 local REQUEST_TIMEOUT=30
 local function err(code,message,retryable) return nil,{code=code,message=message,retryable=retryable or false} end
@@ -19,13 +21,24 @@ end
 function Http.new(opts)
     opts=opts or {}; local origin=opts.origin or "https://www.esjzone.cc"
     assert(origin=="https://www.esjzone.cc" or (opts.test_mode and origin:match("^http://127%.0%.0%.1:%d+$")),"Origin not allowed")
+    local keep_alive = opts.keep_alive == true
+    local use_http11 = opts.use_http11 == true or keep_alive or opts.allow_gzip == true or opts.on_wait ~= nil
     return setmetatable({origin=origin,jar=opts.jar or Jar.new(),test_mode=opts.test_mode,
         user_agent=opts.user_agent or "KOReader ESJZone/0.1",max_bytes=opts.max_bytes or 4194304,
-        transport=opts.transport,cafile=opts.cafile,min_interval=opts.min_interval or 1.05},Http)
+        transport=opts.transport,cafile=opts.cafile,min_interval=opts.min_interval or 1.05,
+        keep_alive=keep_alive,allow_gzip=opts.allow_gzip==true,use_http11=use_http11,
+        pool=opts.pool or (keep_alive and Http11.newPool() or nil),
+        clock=opts.clock,is_cancelled=opts.is_cancelled,on_wait=opts.on_wait},Http)
+end
+function Http:closeConnections(lane)
+    if not self.pool then return end
+    if lane then self.pool:closeLane(lane) else self.pool:closeAll() end
 end
 function Http:anonymousClone()
     local copy=Http.new{origin=self.origin,test_mode=self.test_mode,user_agent=self.user_agent,max_bytes=self.max_bytes,
-        transport=self.transport,cafile=self.cafile,min_interval=self.min_interval}
+        transport=self.transport,cafile=self.cafile,min_interval=self.min_interval,
+        keep_alive=self.keep_alive,allow_gzip=self.allow_gzip,use_http11=self.use_http11,pool=self.pool,
+        clock=self.clock,is_cancelled=self.is_cancelled,on_wait=self.on_wait}
     copy.last_request=self.last_request
     copy.retry_until=self.retry_until
     return copy
@@ -38,6 +51,32 @@ local function ca_file(configured)
 end
 function Http:_send(options)
     if self.transport then return self.transport(options) end
+    if self.use_http11 then
+        -- Cooperative non-blocking HTTP/1.1 transport with unified monotonic pacing clock.
+        local clock = self.clock or Telemetry.monotonicNow or Telemetry.now
+        if options.url:sub(1,#self.origin+1)==self.origin.."/" then
+            local now=clock()
+            if self.last_request and now-self.last_request<self.min_interval then
+                local wait_s = self.min_interval - (now - self.last_request)
+                if self.on_wait then
+                    local ok_w, ew = self.on_wait(nil, false, false, now + wait_s)
+                    if not ok_w then return nil, ew or {code="CANCELLED",message="請求已取消",retryable=false} end
+                else
+                    require("socket").sleep(wait_s)
+                end
+            end
+            self.last_request=clock()
+        end
+        return Http11.request{
+            url=options.url,method=options.method,headers=options.headers,body=options.body,
+            cafile=self.cafile,connect_ip=options.connect_ip,
+            keep_alive=self.keep_alive,allow_gzip=self.allow_gzip,
+            pool=self.pool,lane=options.lane or "anon",
+            max_bytes=self.max_bytes,timeout=REQUEST_TIMEOUT,
+            clock=clock,
+            is_cancelled=self.is_cancelled,on_wait=self.on_wait,
+        }
+    end
     local http=require("socket.http"); local socket=require("socket"); local ltn12=require("ltn12")
     if http.PROXY then return err("UNSUPPORTED_PROXY","尚未實作驗證目標的 TLS 代理連線，未發送憑據") end
     local socketutil=require("socketutil")
@@ -124,19 +163,36 @@ function Http:request(opts)
         return nil,rate_error
     end
     if type(path)~="string" or path:sub(1,1)~="/" or path:sub(1,2)=="//" or path:find("[%z\r\n\\]") then return err("INVALID_URL","無效的站內路徑") end
-    local headers={["User-Agent"]=self.user_agent,["Accept-Encoding"]="identity",["Connection"]="close"}
+    local headers={["User-Agent"]=self.user_agent}
+    if not self.allow_gzip then headers["Accept-Encoding"]="identity" end
+    if not self.keep_alive then headers["Connection"]="close" end
+    local body=opts.body
+    local body_len=type(body)=="string" and #body or 0
     for k,v in pairs(opts.headers or {}) do
-        if tostring(k):find("[\r\n]") or tostring(v):find("[\r\n]") then return err("INVALID_HEADER","無效請求標頭") end
-        if k:lower()~="cookie" and k:lower()~="host" then headers[k]=v end
+        local ks,vs=tostring(k),tostring(v)
+        if ks:find("[\r\n]") or vs:find("[\r\n]") then return err("INVALID_HEADER","無效請求標頭") end
+        local lk=ks:lower()
+        if lk=="transfer-encoding" or lk=="upgrade" then
+            return err("INVALID_HEADER","不允許手動指定傳輸控制標頭："..ks)
+        elseif lk=="content-length" then
+            local trimmed=(vs:gsub("^%s+",""):gsub("%s+$",""))
+            local n=tonumber(trimmed)
+            if not trimmed:match("^%d+$") or not n or n~=body_len then
+                return err("INVALID_HEADER","Content-Length 與實際主體長度不一致")
+            end
+        elseif lk~="cookie" and lk~="host" then
+            headers[k]=v
+        end
     end
     local host=self.origin:match("^https?://([^:/]+)")
     local jar=opts.anonymous and Jar.new() or self.jar
-    local method,body=opts.method or "GET",opts.body
+    local lane=opts.anonymous and "anon" or "auth"
+    local method=opts.method or "GET"
     for redirect=0,4 do
         local cookie=jar:header(host,path,self.origin:match("^https:")~=nil)
         headers.Cookie=cookie~="" and cookie or nil
         if body then headers["Content-Length"]=tostring(#body) end
-        local response,e=self:_send{url=self.origin..path,method=method,body=body,headers=headers}
+        local response,e=self:_send{url=self.origin..path,method=method,body=body,headers=headers,lane=lane}
         if not response then return nil,e end
         jar:receive(response.headers or {},host,path)
         local status=response.status
@@ -207,8 +263,10 @@ function Http:fetchAsset(url,opts)
         if not addresses or #addresses==0 then return err("NETWORK_OFFLINE","無法解析插圖主機",true) end
         for _,address in ipairs(addresses) do if not Http.isPublicAddress(address.addr) then return err("UNSAFE_ASSET_URL","插圖主機解析至非公開位址") end end
         local old_max=self.max_bytes; self.max_bytes=requested_max
+        local asset_headers={["User-Agent"]=self.user_agent,["Accept-Encoding"]="identity"}
+        if not self.keep_alive then asset_headers.Connection="close" end
         local r,e=self:_send{url="https://"..host..path,method="GET",connect_ip=addresses[1].addr,
-            headers={["User-Agent"]=self.user_agent,["Accept-Encoding"]="identity",Connection="close"}}
+            lane="asset",headers=asset_headers}
         self.max_bytes=old_max
         if not r then return nil,e end
         if r.status==301 or r.status==302 or r.status==303 or r.status==307 or r.status==308 then

@@ -5,8 +5,9 @@ local App=require("esjzone.services.application")
 local Client=require("esjzone.adapters.esj.client")
 local Http=require("esjzone.infra.http")
 local Worker=require("esjzone.koreader.worker")
+local WorkerBus=require("esjzone.worker.bus")
 local Screens=require("esjzone.ui.screens")
-local shared_app
+local shared_app, shared_bus
 local function chapterIndex(entries,key)
     for i,entry in ipairs(entries) do if entry.chapter_key==key then return i end end
 end
@@ -23,9 +24,15 @@ function ESJ:init()
         local test_mode=os.getenv("ESJ_TEST_MODE")=="1"
         local origin=test_mode and os.getenv("ESJ_TEST_ORIGIN") or "https://www.esjzone.cc"
         local http=Http.new{origin=origin or "https://www.esjzone.cc",test_mode=test_mode}
-        shared_app=App.new{root=DataStorage:getDataDir().."/esjzone",client=Client.new{http=http},worker=Worker}
+        local data_root=DataStorage:getDataDir().."/esjzone"
+        shared_app=App.new{root=data_root,client=Client.new{http=http},worker=Worker}
+        shared_bus=WorkerBus.new{
+            staging_dir=data_root.."/staging",
+            config={origin=origin or "https://www.esjzone.cc",test_mode=test_mode,keep_alive=true,allow_gzip=false},
+        }
     end
     self.app=shared_app
+    self.worker_bus=shared_bus
     self.screens=Screens.new{app=self.app,plugin=self}
     self:bindScreens()
     self.ui.menu:registerToMainMenu(self)
@@ -576,7 +583,20 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
         end,function() self.sync_flushing=nil end)
     end)
 end
-function ESJ:onNetworkConnected() self:flushPending(false) end
+function ESJ:onNetworkConnected()
+    if self.worker_bus then self.worker_bus:onNetworkConnected() end
+    self:flushPending(false)
+end
+function ESJ:onNetworkDisconnecting()
+    if self.preload_timer then UIManager:unschedule(self.preload_timer); self.preload_timer=nil end
+    if self.worker_bus then self.worker_bus:onNetworkDisconnecting() end
+    if Worker.cancel then Worker.cancel() end
+end
+function ESJ:onNetworkDisconnected()
+    if self.preload_timer then UIManager:unschedule(self.preload_timer); self.preload_timer=nil end
+    if self.worker_bus then self.worker_bus:onNetworkDisconnected() end
+    if Worker.cancel then Worker.cancel() end
+end
 function ESJ:onReaderReady()
     local port=self:readerPort()
     if port and self.ui.document then
@@ -606,11 +626,14 @@ function ESJ:onCloseDocument()
 end
 function ESJ:onSuspend()
     self.suspended=true
+    if self.preload_timer then UIManager:unschedule(self.preload_timer); self.preload_timer=nil end
     if self.port then self.port:save(self.ui); self.port:suspend() end
+    if self.worker_bus then self.worker_bus:onSuspend() end
     if Worker.cancel then Worker.cancel() end
 end
 function ESJ:onResume()
     self.suspended=false
+    if self.worker_bus then self.worker_bus:onResume() end
     if self.port then self.port:observe(self.ui,"Resume") end
     self:flushPending(false)
     if self.ui and self.ui._esj_hooked then self:schedulePreload() end
