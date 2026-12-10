@@ -1,0 +1,66 @@
+-- Real independent tap targets and durable per-account deletion, without network.
+-- luacheck: globals G_defaults G_reader_settings
+require("setupkoenv")
+local root=assert(os.getenv("ESJ_SOURCE_DIR"))
+local evidence=assert(os.getenv("ESJ_EVIDENCE_DIR"))
+package.path=root.."/?.lua;"..package.path
+G_defaults=require("luadefaults"):open()
+G_reader_settings=require("luasettings"):open(evidence.."/settings.reader.lua")
+local Device=require("device")
+require("document/canvascontext"):init(Device)
+require("ui/bidi").setup("zh_CN")
+local UIManager=require("ui/uimanager")
+local Event=require("ui/event")
+local Geom=require("ui/geometry")
+local Store=require("esjzone.infra.store")
+local store=Store.new{root=evidence.."/account-alpha",sync=false}
+local other=Store.new{root=evidence.."/account-beta",sync=false}
+local active=store
+local app={store=Store.new{root=evidence.."/guest",sync=false}}
+function app:accountStore() return active end
+local screens=require("esjzone.ui.screens").new{app=app}
+local searched={}
+function screens:task() searched[#searched+1]=true end
+local view
+local function paint() UIManager:forceRePaint() end
+local function tap(key)
+    paint()
+    local target
+    for _,row in ipairs(view.layout) do for _,widget in ipairs(row) do
+        if widget.action_key==key then target=widget end
+    end end
+    local r=assert(target,"missing search history target: "..key).dimen
+    assert(r.x>=0 and r.y>=0 and r.x+r.w<=Device.screen:getWidth() and r.y+r.h<=Device.screen:getHeight())
+    UIManager:handleInputEvent(Event:new("Gesture",{ges="tap",pos=Geom:new{x=r.x+r.w/2,y=r.y+r.h/2}}))
+    paint()
+end
+local complete=false
+UIManager:show(require("ui/widget/container/widgetcontainer"):new{dimen=Device.screen:getSize():copy()})
+UIManager:scheduleIn(0.1,function()
+    local ok,e=xpcall(function()
+        assert(store:put("search/recent",{"历史关键词","要删除的记录","很长的搜索关键词也只在右侧显示一个独立的删除按钮"}))
+        view=screens:search(); paint(); Device.screen:shot(evidence.."/search-history.png")
+        local windows=#UIManager._window_stack
+        tap("delete-history:要删除的记录")
+        assert(#searched==0 and #store:get("search/recent")==2 and #UIManager._window_stack==windows)
+        view:close(); view=screens:search(); paint()
+        assert(#Store.new{root=store.root,sync=false}:get("search/recent")==2)
+        tap("history:历史关键词")
+        assert(#searched==1 and view.closed and store:get("search/recent")[1]=="历史关键词")
+        view=screens:search()
+        tap("delete-history:历史关键词")
+        tap("delete-history:很长的搜索关键词也只在右侧显示一个独立的删除按钮")
+        assert(#store:get("search/recent")==0 and #searched==1 and not view.closed)
+        Device.screen:shot(evidence.."/search-history-empty.png")
+        view:close()
+        assert(other:put("search/recent",{"另一个账号的记录"})); active=other
+        view=screens:search(); tap("delete-history:另一个账号的记录")
+        assert(#other:get("search/recent")==0 and #store:get("search/recent")==0)
+        view:close(); complete=true
+        print("PASS ESJ search history: separate tap/delete, persisted deletion, no query on delete, no stacked menu, empty state and account stores")
+        UIManager:quit(0)
+    end,debug.traceback)
+    if not ok then io.stderr:write(tostring(e).."\n"); UIManager:quit(1) end
+end)
+UIManager:run()
+assert(complete,"ESJ search history regression did not finish")

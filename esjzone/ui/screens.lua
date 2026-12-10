@@ -9,8 +9,61 @@ local Codec=require("esjzone.infra.codec")
 local Screens={}; Screens.__index=Screens
 local CACHE_MAX_AGE=12*60*60
 function Screens.new(opts) return setmetatable(opts,Screens) end
+function Screens:showHostMenu(ges,swipe)
+    local menu=self.plugin and self.plugin.ui and self.plugin.ui.menu
+    if not menu or not menu.onShowMenu then return false end
+    if swipe and (menu.activation_menu=="tap" or ges.direction~="south")
+        or not swipe and menu.activation_menu=="swipe" then return false end
+    menu:onShowMenu(menu._getTabIndexFromLocation and menu:_getTabIndexFromLocation(ges))
+    return true
+end
+function Screens:showWindow(view)
+    if self.exiting then
+        if view.free then view:free() end
+        return nil
+    end
+    self.windows=self.windows or setmetatable({}, {__mode="k"})
+    self.windows[view]=true
+    if view._menuZones then
+        view.show_menu=function(ges,swipe) return self:showHostMenu(ges,swipe) end
+        view:_menuZones()
+    end
+    UIManager:show(view)
+    return view
+end
+function Screens:hasOpenWindows()
+    for _, entry in ipairs(UIManager._window_stack or {}) do
+        if self.windows and self.windows[entry.widget] then return true end
+    end
+    return false
+end
+function Screens:exit()
+    if self.exiting then return end
+    self.exiting=true
+    self.cover_target=nil
+    self.extending,self.extending_quiet=nil,nil
+    local open={}
+    for i=#(UIManager._window_stack or {}),1,-1 do
+        local view=UIManager._window_stack[i].widget
+        if self.windows and self.windows[view] then open[#open+1]=view end
+    end
+    for _,view in ipairs(open) do
+        if view.close then view:close() else UIManager:close(view) end
+        self.windows[view]=nil
+    end
+    self.library=nil
+end
+function Screens:closeAction()
+    return {text="×",key="close",size=24,callback=function() self:exit() end}
+end
+function Screens:rootActions(actions)
+    local result={}
+    for _,action in ipairs(actions or {}) do result[#result+1]=action end
+    result[#result+1]=self:closeAction()
+    return result
+end
 function Screens:info(text)
-    UIManager:show(InfoMessage:new{text=text})
+    self:showWindow(InfoMessage:new{text=text})
 end
 function Screens:error(err)
     err=err or {code="UNKNOWN",message="操作失败"}
@@ -36,6 +89,7 @@ function Screens:cachedView(kind,key,operation,render,options)
     local expected_account=self.app:account()
     expected_account=expected_account and expected_account.account_key
     local function load(background)
+        if self.exiting then return end
         local account=self.app:account()
         if expected_account~=(account and account.account_key) then return end
         if view and view.closed or self.library~=expected_root then return end
@@ -44,7 +98,7 @@ function Screens:cachedView(kind,key,operation,render,options)
         end
         self:task(function()
             local value,e=self.app:cached(kind,key,operation,{quiet=background or options.quiet})
-            if view and view.closed or self.library~=expected_root then return end
+            if self.exiting or view and view.closed or self.library~=expected_root then return end
             if not value then
                 if target then target.advance_pending=nil end
                 if background or options.quiet or (e and e.code=="CANCELLED") then return end
@@ -73,7 +127,7 @@ function Screens:menu(title,items,options)
     options=options or {}
     local view=require("esjzone.ui.rows"):new{title=title,caption=options.caption,back=true,rows=items,
         empty_text=options.empty_text}
-    UIManager:show(view)
+    self:showWindow(view)
     return view
 end
 function Screens:input(title,hint,submit,password,initial,english,multiline)
@@ -90,7 +144,8 @@ function Screens:input(title,hint,submit,password,initial,english,multiline)
             end},
         }},
     }
-    UIManager:show(dialog); dialog:onShowKeyboard()
+    if not self:showWindow(dialog) then return nil end
+    dialog:onShowKeyboard()
     if english or password then
         local keyboard=dialog._input_widget and dialog._input_widget.keyboard
         if keyboard then
@@ -232,9 +287,10 @@ function Screens:nav(active)
     }}
 end
 function Screens:showRoot(view)
+    if self.exiting then view:free(); return nil end
     local old=self.library
     self.library=view
-    UIManager:show(view)
+    self:showWindow(view)
     if old and old~=view then old:close() end
     return view
 end
@@ -273,6 +329,7 @@ function Screens:libraryView(options)
     else
         options.back=true
     end
+    if options.nav and options.nav.active=="discover" then options.actions=self:rootActions(options.actions) end
     if not shelf then options.caption=options.caption or options.subtitle end
     options.on_select=options.on_select or function(book) self:detail(book) end
     local seen=self.app.store:get("ui/seen-updates",{}) or {}
@@ -312,12 +369,12 @@ function Screens:libraryView(options)
     end
     view=Library:new(options)
     if options.nav then return self:showRoot(view) end
-    UIManager:show(view)
+    self:showWindow(view)
     return view
 end
 function Screens:home()
     if self.app:account() then return self:bookList("favorites") end
-    return self:libraryView{nav_key="discover",title="ESJReader",caption="轻小说首页",books={},
+    return self:libraryView{nav_key="discover",title="首页",books={},
         empty_title="你的下一本故事",
         empty_text="登录 ESJ Zone，浏览推荐、收藏与观看记录。\n已下载的小说可以离线继续阅读。",
         empty_action={text="登录 ESJ Zone",callback=function() self:login() end}}
@@ -387,7 +444,7 @@ function Screens:account()
             end)
         end},
         {text="退出登录",callback=function()
-            UIManager:show(ConfirmBox:new{text="确定退出登录？",ok_callback=function()
+            self:showWindow(ConfirmBox:new{text="确定退出登录？",ok_callback=function()
                 local ok,e=self.app:logout(); if ok then self:info("已退出") else self:error(e) end
             end})
         end},
@@ -492,7 +549,7 @@ function Screens:discovery()
     local view
     view=require("esjzone.ui.feed"):new{title="首页",caption="正在读取…",nav=self:nav("discover"),
         restore_page=(self:rootState("home") or {}).page or 1,
-        actions={self:searchAction()},
+        actions=self:rootActions{self:searchAction()},
         cover_path=function(book)
             if self:preferences().covers==false then return nil end
             return (self:coverService():cached(book,true))
@@ -555,13 +612,33 @@ end
 function Screens:search(query,opts,cursor,previous_books,initial_page)
     if not query then
         local store=self.app:accountStore() or self.app.store
-        local recent=store:get("search/recent",{})
-        local items={{text="输入关键词搜索",bold=true,callback=function()
-            self:input("搜索","书名或关键词",function(q) if #q>0 then self:search(q) end end)
-        end}}
-        if recent and #recent>0 then items[#items+1]={section=true,text="最近搜索"} end
-        for _,q in ipairs(recent or {}) do local keyword=q; items[#items+1]={text=keyword,callback=function() self:search(keyword) end} end
-        return self:menu("搜索",items)
+        local view
+        local function rows()
+            local recent=store:get("search/recent",{}) or {}
+            local items={{text="输入关键词搜索",bold=true,callback=function()
+                self:input("搜索","书名或关键词",function(q)
+                    q=q:match("^%s*(.-)%s*$")
+                    if q~="" then view:close(); self:search(q) end
+                end)
+            end}}
+            if #recent>0 then items[#items+1]={section=true,text="最近搜索"} end
+            for _,q in ipairs(recent) do
+                local keyword=q
+                items[#items+1]={text=keyword,callback=function() view:close(); self:search(keyword) end,
+                    remove_callback=function()
+                        local remaining={}
+                        for _,saved in ipairs(store:get("search/recent",{}) or {}) do
+                            if saved~=keyword then remaining[#remaining+1]=saved end
+                        end
+                        local ok,e=store:put("search/recent",remaining)
+                        if not ok then self:error(e); return end
+                        if not view.closed then view.rows=rows(); view:refresh() end
+                    end}
+            end
+            return items
+        end
+        view=self:menu("搜索",rows())
+        return view
     end
     local store=self.app:accountStore() or self.app.store
     local recent=store:get("search/recent",{}) or {}; local next_recent={query}
@@ -654,9 +731,9 @@ function Screens:showDetail(book)
         on_actions=function() self:detailActions(book) end,
         on_summary=function()
             local TextViewer=require("ui/widget/textviewer")
-            UIManager:show(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
+            self:showWindow(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
         end}
-    UIManager:show(view)
+    self:showWindow(view)
     if show_covers and book.cover_url and not view.cover_path then
         self:loadCovers({book},view,function() view:setCover((covers:cached(book,true))) end)
     end
@@ -758,7 +835,7 @@ function Screens:showComments(title,path,page)
         empty_text="还没有评论",
         actions={{text="刷新",callback=function() view:close(); self:comments(title,path) end}},
         footer={text="写评论",callback=function() self:writeComment(title,path,nil,view) end}}
-    UIManager:show(view)
+    self:showWindow(view)
     return view
 end
 function Screens:writeComment(title,path,reply_to,view)
@@ -822,7 +899,7 @@ function Screens:pickDownloads(books,on_confirm)
         end}
     end
     view=require("esjzone.ui.rows"):new{title="管理已下载",back=true,rows={},footer={text="请选择章节"}}
-    update(); view:refresh(); UIManager:show(view)
+    update(); view:refresh(); self:showWindow(view)
     return view
 end
 function Screens:pick(title,items,label,on_confirm)
@@ -859,7 +936,7 @@ function Screens:pick(title,items,label,on_confirm)
     end
     view=require("esjzone.ui.rows"):new{title=title,back=true,rows={},footer={text="",callback=function() end}}
     update(); view:refresh()
-    UIManager:show(view)
+    self:showWindow(view)
     return view
 end
 function Screens:pickChapters(book)

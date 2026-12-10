@@ -31,7 +31,11 @@ function ESJ:init()
     self.ui.menu:registerToMainMenu(self)
 end
 function ESJ:addToMainMenu(items)
-    items.esjzone={text="ESJReader",sorting_hint="more_tools",callback=function() self:launch() end}
+    items.esjzone={text_func=function()
+        return self.screens:hasOpenWindows() and "退出 ESJReader" or "ESJReader"
+    end,sorting_hint="more_tools",callback=function()
+        if self.screens:hasOpenWindows() then self.screens:exit() else self:launch() end
+    end}
     if self.ui and self.ui.document and self:readingContext() then
         items.esjzone_reader={text="ESJReader",sorting_hint="main",sub_item_table={
             {text="返回作品详情",callback=function() self:backToDetail() end},
@@ -156,7 +160,7 @@ function ESJ:hookReader()
     local item=ui.menu and ui.menu.menu_items and ui.menu.menu_items.filemanager
     if item then item.callback=function() if ui.menu.onTapCloseMenu then ui.menu:onTapCloseMenu() end; self:backToDetail() end end
 end
-function ESJ:launch() self.screens:home() end
+function ESJ:launch() self.screens.exiting=false; self.screens:home() end
 function ESJ:services()
     local store,e=self.app:accountStore(); if not store then return nil,e end
     local snapshot=self.app.client:snapshot()

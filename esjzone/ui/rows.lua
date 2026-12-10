@@ -30,6 +30,7 @@ function Rows:_row(item, inner)
         end}
     end
     if item.expand_callback then return self:_expandableRow(item,inner) end
+    if item.remove_callback then return self:_removableRow(item,inner) end
     if item.body then return self:_bodyRow(item, inner) end
     local value_w = item.value and math.min(K.px(170), math.floor(inner * 0.4)) or 0
     local box = item.check ~= nil and K.checkbox(item.check) or nil
@@ -50,6 +51,20 @@ function Rows:_row(item, inner)
     local cell = VerticalGroup:new{align="left", row, K.rule(inner)}
     if not item.callback then return cell end
     return K.tap(cell, function() if not self.closed then item.callback() end end)
+end
+-- Search and delete have distinct hit regions, including keyboard focus.
+function Rows:_removableRow(item,inner)
+    local side,height=K.px(46),K.px(46)
+    local keyword=K.tap(LeftContainer:new{dimen=Geom:new{w=inner-side,h=height},
+        K.text(item.text,{size=17,width=inner-side-K.px(12)})},function()
+        if not self.closed then item.callback() end
+    end)
+    keyword.action_key="history:"..item.text
+    local remove=self:_button("×",side,height,item.remove_callback,{size=20})
+    remove.action_key="delete-history:"..item.text
+    local row=VerticalGroup:new{align="left",HorizontalGroup:new{align="center",keyword,remove},K.rule(inner)}
+    row.focus_widgets={keyword,remove}
+    return row
 end
 -- Separate hit targets: checkbox selects chapters, title/triangle expands them.
 function Rows:_expandableRow(item,inner)

@@ -1,6 +1,7 @@
 -- Full-screen page frame: header, filter chips, paginated body, pager, bottom
 -- navigation. Subclasses implement renderBody(width, height) and pageCount().
 -- Rendering never performs network work.
+-- luacheck: globals G_defaults
 local Button = require("ui/widget/button")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
@@ -39,8 +40,10 @@ function Shell:_header(width)
     local actions = HorizontalGroup:new{}
     local focus = {}
     for _, action in ipairs(self.actions or {}) do
-        local label_w = K.text(action.text, {size=16}):getSize().w
-        local button = self:_button(action.text, math.max(K.px(56), label_w + K.px(20)), K.px(40), action.callback, {size=16})
+        local size = action.size or 16
+        local label_w = K.text(action.text, {size=size}):getSize().w
+        local button = self:_button(action.text, math.max(K.px(56), label_w + K.px(20)), K.px(40), action.callback, {size=size})
+        button.action_key = action.key
         actions[#actions+1] = button; focus[#focus+1] = button
     end
     local back
@@ -185,11 +188,27 @@ function Shell:rebuild()
     self[1] = FrameContainer:new{width=width, height=height, padding=0, margin=0, bordersize=0,
         background=K.WHITE, page}
     self.ges_events = {ShellSwipe={GestureRange:new{ges="swipe", range=self.dimen}}}
+    if self.show_menu then self:_menuZones() end
     self.key_events.Close = {{Device.input.group.Back}}
     self.key_events.NextPage = {{Device.input.group.PgFwd}}
     self.key_events.PrevPage = {{Device.input.group.PgBack}}
     if previous then previous:free() end
     self:refocusWidget()
+end
+-- KOReader sends input only to the top window. Mirror its configurable menu zones
+-- so an unhandled top tap or downward swipe can reach the host menu.
+function Shell:_menuZones()
+    local zones = {}
+    for _, def in ipairs({{"esjzone_menu", "DTAP_ZONE_MENU"}, {"esjzone_menu_ext", "DTAP_ZONE_MENU_EXT"}}) do
+        local area = G_defaults:readSetting(def[2])
+        local screen_zone = {ratio_x=area.x, ratio_y=area.y, ratio_w=area.w, ratio_h=area.h}
+        local ext = def[1] == "esjzone_menu_ext"
+        zones[#zones+1] = {id=def[1].."_tap", ges="tap", screen_zone=screen_zone,
+            overrides=ext and {"esjzone_menu_tap"} or nil, handler=function(ges) return self.show_menu(ges) end}
+        zones[#zones+1] = {id=def[1].."_swipe", ges="swipe", screen_zone=screen_zone,
+            overrides=ext and {"esjzone_menu_swipe"} or nil, handler=function(ges) return self.show_menu(ges, true) end}
+    end
+    self:registerTouchZones(zones)
 end
 function Shell:refresh()
     if self.closed then return end
