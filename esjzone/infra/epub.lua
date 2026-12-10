@@ -1,42 +1,21 @@
 -- Deterministic EPUB 3 writer. ZIP entries are streamed and stored (no shell tools).
+local Zlib = require("esjzone.infra.zlib_stream")
 local Epub = {}
 local floor, char = math.floor, string.char
-local ok_bit, bit = pcall(require, "bit")
-local function bxor(a, b)
-    if ok_bit then return bit.bxor(a, b) % 4294967296 end
-    local value, power = 0, 1
-    for _ = 1, 32 do
-        if a % 2 ~= b % 2 then value = value + power end
-        a, b, power = floor(a / 2), floor(b / 2), power * 2
-    end
-    return value
-end
-local crc_table = {}
-for i = 0, 255 do
-    local c = i
-    for _ = 1, 8 do c = c % 2 == 1 and bxor(floor(c / 2), 3988292384) or floor(c / 2) end
-    crc_table[i] = c
-end
-local function crc_update(crc, bytes)
-    for i = 1, #bytes do
-        crc = bxor(floor(crc / 256), crc_table[bxor(crc % 256, bytes:byte(i))])
-    end
-    return crc
-end
 function Epub.digest(bytes)
-    return string.format("%08x-%x", bxor(crc_update(4294967295, bytes), 4294967295), #bytes)
+    return string.format("%08x-%x", Zlib.crc32(0, bytes), #bytes)
 end
 function Epub.fileDigest(path)
     local file = io.open(path, "rb")
     if not file then return nil end
-    local crc, size = 4294967295, 0
+    local crc, size = 0, 0
     while true do
         local bytes = file:read(65536)
         if not bytes then break end
-        crc, size = crc_update(crc, bytes), size + #bytes
+        crc, size = Zlib.crc32(crc, bytes), size + #bytes
     end
     file:close()
-    return string.format("%08x-%x", bxor(crc, 4294967295), size)
+    return string.format("%08x-%x", crc, size)
 end
 local function u16(n) return char(n % 256, floor(n / 256) % 256) end
 local function u32(n) return u16(n % 65536) .. u16(floor(n / 65536)) end
@@ -122,20 +101,19 @@ local function write_zip(path, entries)
         for _, entry in ipairs(entries) do
             if not valid_name(entry.name) or used[entry.name] then error("entry", 0) end
             used[entry.name] = true
-            local crc, size = 4294967295, 0
-            chunks(entry, function(bytes) crc = crc_update(crc, bytes); size = size + #bytes end)
-            crc = bxor(crc, 4294967295)
+            local crc, size = 0, 0
+            chunks(entry, function(bytes) crc = Zlib.crc32(crc, bytes); size = size + #bytes end)
             if size > 4294967295 then error("zip64", 0) end
             local start = offset
             -- UTF-8 flag, STORE, fixed DOS date 1980-01-01 for reproducibility.
             write("PK\3\4" .. u16(20) .. u16(2048) .. u16(0) .. u16(0) .. u16(33)
                 .. u32(crc) .. u32(size) .. u32(size) .. u16(#entry.name) .. u16(0) .. entry.name)
-            local copied_crc, copied_size = 4294967295, 0
+            local copied_crc, copied_size = 0, 0
             chunks(entry, function(bytes)
-                copied_crc, copied_size = crc_update(copied_crc, bytes), copied_size + #bytes
+                copied_crc, copied_size = Zlib.crc32(copied_crc, bytes), copied_size + #bytes
                 write(bytes)
             end)
-            if copied_size ~= size or bxor(copied_crc, 4294967295) ~= crc then error("changed", 0) end
+            if copied_size ~= size or copied_crc ~= crc then error("changed", 0) end
             directory[#directory + 1] = "PK\1\2" .. u16(20) .. u16(20) .. u16(2048) .. u16(0)
                 .. u16(0) .. u16(33) .. u32(crc) .. u32(size) .. u32(size)
                 .. u16(#entry.name) .. u16(0) .. u16(0) .. u16(0) .. u16(0)

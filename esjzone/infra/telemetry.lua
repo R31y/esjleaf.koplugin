@@ -7,11 +7,44 @@ local timings = {}
 
 local ok_time, ko_time = pcall(require, "ui/time")
 local ok_socket, socket = pcall(require, "socket")
+local ok_ffi, ffi = pcall(require, "ffi")
 
-function Telemetry.now()
+local ffi_monotonic
+if ok_ffi and ffi and ffi.os == "Linux" then
+    local ok_cdef = pcall(ffi.cdef, [[
+        typedef long esj_time_t;
+        struct esj_timespec { esj_time_t tv_sec; long tv_nsec; };
+        int clock_gettime(int clk_id, struct esj_timespec *tp);
+    ]])
+    if ok_cdef then
+        local ts = ffi.new("struct esj_timespec[1]")
+        local CLOCK_MONOTONIC = 1
+        local ok_call, rc = pcall(function() return ffi.C.clock_gettime(CLOCK_MONOTONIC, ts) end)
+        if ok_call and rc == 0 then
+            ffi_monotonic = function()
+                if ffi.C.clock_gettime(CLOCK_MONOTONIC, ts) == 0 then
+                    return tonumber(ts[0].tv_sec) + tonumber(ts[0].tv_nsec) * 1e-9
+                end
+                return nil
+            end
+        end
+    end
+end
+
+function Telemetry.monotonicNow()
     if ok_time and ko_time and type(ko_time.monotonic) == "function" and type(ko_time.to_s) == "function" then
         return ko_time.to_s(ko_time.monotonic())
     end
+    if ffi_monotonic then
+        local t = ffi_monotonic()
+        if t then return t end
+    end
+    return nil
+end
+
+function Telemetry.now()
+    local m = Telemetry.monotonicNow()
+    if m then return m end
     if ok_socket and socket and type(socket.gettime) == "function" then
         return socket.gettime()
     end

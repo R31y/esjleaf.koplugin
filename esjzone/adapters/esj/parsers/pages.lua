@@ -1,6 +1,7 @@
 local H=require("esjzone.adapters.esj.parsers.html")
 local Routes=require("esjzone.adapters.esj.routes")
 local sha256=require("esjzone.adapters.esj.sha256")
+local LpegExtract=require("esjzone.adapters.esj.parsers.lpeg_extract")
 local P={}
 local function error_changed(message) return nil,{code="PARSE_CHANGED",message=message or "網站結構已改變，無法可靠解析"} end
 local function strip_label(text,label)
@@ -191,7 +192,7 @@ function P.home(source)
     end
     return {sections=sections}
 end
-function P.detail(source,id)
+function P.detailDom(source,id)
     local root,e=H.parse(source); if not root then return nil,e end
     local catalog=H.first(root,"#chapterList")
     local title=H.first(root,".book-detail h2") or H.first(root,"h2") or H.first(root,"h1")
@@ -233,6 +234,10 @@ function P.detail(source,id)
     end
     result.catalog_revision=H.digest(catalog:getcontent())
     return result
+end
+function P.detail(source,id)
+    if LpegExtract.available() then return LpegExtract.detail(source,id) end
+    return P.detailDom(source,id)
 end
 -- Book and chapter pages embed every comment; client-side paging only hides them.
 function P.comments(source)
@@ -306,7 +311,7 @@ local function serialize(node,refs,depth,base_url)
     if void[tag] then return "<"..tag..attrs.." />" end
     return "<"..tag..attrs..">"..inner.."</"..tag..">"
 end
-function P.chapter(source,entry)
+function P.chapterDom(source,entry)
     if H.loggedOut(source) then return nil,{code="AUTH_REQUIRED",message="此章節需要登入"} end
     local root,e=H.parse(source); if not root then return nil,e end
     local content=H.first(root,".forum-content")
@@ -318,5 +323,9 @@ function P.chapter(source,entry)
     if xhtml:gsub("<[^>]*>",""):match("^%s*$") and #refs==0 then return nil,{code="EMPTY_CONTENT",message="章節正文為空"} end
     return {chapter_key=entry.chapter_key,title=H.text(H.first(root,"h2"))~="" and H.text(H.first(root,"h2")) or entry.title,
         xhtml=xhtml,content_revision=H.digest(xhtml),asset_refs=refs,completeness=#refs>0 and "pending_assets" or "complete"}
+end
+function P.chapter(source,entry)
+    if LpegExtract.available() then return LpegExtract.chapter(source,entry) end
+    return P.chapterDom(source,entry)
 end
 return P
