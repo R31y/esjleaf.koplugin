@@ -136,6 +136,21 @@ return function(t)
         local snap=client:snapshot(); t.eq(snap.password,nil); t.eq(snap.remember,true)
         t.ok(client:logout()); t.eq(#client.http.jar:snapshot(),0); t.eq(client.account,nil)
     end)
+    t.test("DataSource session login normalizes remember to a strict boolean",function()
+        local EsjDataSource=require("esjzone.adapters.esj.data_source")
+        for _,case in ipairs({{opts={remember=true},want=true},{opts={remember=false},want=false},{opts=true,want=true},{opts=nil,want=false}}) do
+            local login_body
+            local http=Http.new{transport=function(o)
+                if o.url:match("/my/profile.html$") then return {status=200,body=profile,headers={}} end
+                if o.url:match("/inc/mem_login.php$") then login_body=o.body; return {status=200,body='{"status":200}',headers={["set-cookie"]="auth=fake; Secure; Path=/"}} end
+                return {status=200,body=o.body and "<JinJing>synthetic-token</JinJing>" or "login",headers={}}
+            end}
+            local ds=EsjDataSource.new{client=Client.new{http=http}}
+            assert(ds.session:login("fake@example.invalid","synthetic-secret",case.opts))
+            t.eq(login_body:find("remember_me=on",1,true)~=nil,case.want)
+            t.eq(ds.session:snapshot().remember,case.want)
+        end
+    end)
     t.test("Chapter fetches stay blocked until the side effect is accepted",function()
         local called=false; local client=Client.new{http=Http.new{transport=function() called=true end}}
         client.capabilities.chapter_fetch_side_effect="unknown"

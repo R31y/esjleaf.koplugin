@@ -2,16 +2,37 @@
 local Sync={}; Sync.__index=Sync
 local function err(code,message) return nil,{code=code,message=message,retryable=false} end
 function Sync.new(opts)
-    assert(opts.store and opts.client and opts.account_key,"Sync ports/account required")
-    return setmetatable({store=opts.store,client=opts.client,account_key=opts.account_key,generation=opts.generation or 0},Sync)
+    assert(opts.store and (opts.data_source or opts.client) and opts.account_key,"Sync ports/account required")
+    return setmetatable({store=opts.store,data_source=opts.data_source,client=opts.client,account_key=opts.account_key,generation=opts.generation or 0},Sync)
 end
 function Sync._key(_,kind,id) return kind.."/"..tostring(id) end
+-- Returns snapshot, or (nil, true) when no identity source exists at all (pure legacy fakes).
+-- A configured DataSource is authoritative: its snapshot is required and never bypassed.
+function Sync:_snapshot()
+    if self.data_source then return self.data_source.session:snapshot(), false end
+    if self.client and type(self.client.snapshot)=="function" then return self.client:snapshot(), false end
+    return nil, true
+end
+function Sync:_history(cursor)
+    if self.data_source then return self.data_source.progress:listHistory(cursor) end
+    return self.client:history(cursor)
+end
+-- Common write boundary: a configured port's capability is authoritative for EVERY write path
+-- (flushes and reading-triggered syncs alike). Denial leaves the local outbox intact.
+function Sync:_writeProgress(intent)
+    if self.data_source then
+        local caps=self.data_source:capabilities()
+        if not (type(caps)=="table" and type(caps.progress)=="table" and caps.progress.can_write==true) then
+            return nil,{code="SYNC_UNVERIFIED",message="此資料來源不允許寫回網站進度",retryable=false,denied=true}
+        end
+        return self.data_source.progress:writeProgress(intent)
+    end
+    return self.client:visitChapter(intent)
+end
 function Sync:_checkAccount(allow_expired)
-    -- A Sync instance can outlive a menu while its Client is reused by a new
-    -- account. Check the live binding before every read/write, not just intent.
-    -- Pure domain fakes have no session snapshot; runtime Client always does.
-    if type(self.client.snapshot)~="function" then return true end
-    local snapshot=self.client:snapshot()
+    local snapshot,no_identity_source=self:_snapshot()
+    if no_identity_source then return true end
+    if type(snapshot)~="table" then return err("ACCOUNT_CHANGED","無法確認目前帳號；請重新登入") end
     if not snapshot.account or snapshot.account.account_key~=self.account_key or snapshot.generation~=self.generation then
         return err("ACCOUNT_CHANGED","帳號或會話已改變；請重新開啟此操作")
     end
@@ -38,7 +59,7 @@ function Sync:_remote(id)
     local bound,binding_error=self:_checkAccount(); if not bound then return nil,binding_error end
     local cursor,seen=nil,{}
     repeat
-        local page,e=self.client:history(cursor); if not page then return nil,e end
+        local page,e=self:_history(cursor); if not page then return nil,e end
         for _,record in ipairs(page.items) do if record.book_id==id then return record end end
         cursor=page.next_cursor
         if cursor and seen[cursor] then return err("PARSE_CHANGED","網站記錄分頁形成循環") end
@@ -79,7 +100,9 @@ function Sync:syncBook(id)
         if not pending or pending.local_seq~=intent.local_seq or pending.chapter_key~=intent.chapter_key then
             return {state="pending",remote=state.remote}
         end
-        local wrote,we=self.client:visitChapter{chapter_key=intent.chapter_key,source_url=intent.source_url or intent.chapter_key,book_id=id,title=""}
+        local wrote,we=self:_writeProgress({chapter_key=intent.chapter_key,source_url=intent.source_url or intent.chapter_key,book_id=id,title=""})
+        -- A capability denial means NO write was attempted: never read back, never clear the outbox.
+        if not wrote and we and we.denied then return nil,we end
         -- Writes with an uncertain response still require a readback before a
         -- retry. Never infer success from an HTTP status or local state.
         local remote,re=self:_remote(id)

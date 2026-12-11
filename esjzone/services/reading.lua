@@ -62,8 +62,8 @@ local function image_dimensions(bytes, extension)
     end
 end
 function Reading.new(options)
-    assert(options.store and options.client and options.root, "Reading needs store, client and account root")
-    return setmetatable({store=options.store, client=options.client, root=options.root:gsub("/+$", ""),
+    assert(options.store and (options.data_source or options.client) and options.root, "Reading needs store, content port/client and account root")
+    return setmetatable({store=options.store, data_source=options.data_source, client=options.client, root=options.root:gsub("/+$", ""),
         epub=options.epub or Epub, reader=options.reader, cover=options.cover, max_image_bytes=8*1024*1024,
         max_image_pixels=40000000}, Reading)
 end
@@ -82,10 +82,15 @@ function Reading:cached(book_id, chapter_key)
     end
 end
 function Reading:_asset(ref)
-    if type(self.client.asset) ~= "function" then
-        return failure("ASSET_UNSUPPORTED", "This chapter has illustrations; safe image transport is unavailable")
+    local image, e
+    if self.data_source then
+        image, e = self.data_source.content:fetchAsset(ref.url, {max_bytes=self.max_image_bytes})
+    else
+        if type(self.client.asset) ~= "function" then
+            return failure("ASSET_UNSUPPORTED", "This chapter has illustrations; safe image transport is unavailable")
+        end
+        image, e = self.client:asset(ref.url, {max_bytes=self.max_image_bytes})
     end
-    local image, e = self.client:asset(ref.url, {max_bytes=self.max_image_bytes})
     if not image then return nil, e end
     local bytes = type(image) == "string" and image or image.body or image.bytes
     if type(bytes) ~= "string" or #bytes == 0 or #bytes > self.max_image_bytes then
@@ -114,7 +119,13 @@ function Reading:fetch(book, entry, options)
     end
     if options.offline then return failure("NOT_CACHED", "Chapter is not available offline") end
     if entry.kind and entry.kind ~= "chapter" then return failure("EXTERNAL_SOURCE", "Only supported chapter entries can be downloaded") end
-    local content, e = self.client:chapter(entry, {password=options.password})
+    local fetch_opts = {password=options.password}
+    local content, e
+    if self.data_source then
+        content, e = self.data_source.content:fetchChapter(entry, fetch_opts)
+    else
+        content, e = self.client:chapter(entry, fetch_opts)
+    end
     if not content then return nil, e end
     if type(content.xhtml) ~= "string" or content.xhtml == "" then return failure("EMPTY_CHAPTER", "Chapter has no usable content") end
     if #content.xhtml > 4*1024*1024 then return failure("CHAPTER_TOO_LARGE", "Chapter exceeds the 4 MiB HTML budget") end

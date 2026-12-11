@@ -65,11 +65,19 @@ local function lua_sha256(source)
 end
 
 -- Probe native libcrypto SHA256 (KOReader LibreSSL libcrypto.so.57).
-local sha256_impl, sha256_backend
+local sha256_impl, sha256_backend, libcrypto_evp
 do
     local libcrypto = load_shared("crypto", "57")
     if libcrypto then
         pcall(ffi.cdef, "unsigned char *SHA256(const unsigned char *data, size_t len, unsigned char *out);")
+        pcall(ffi.cdef, "typedef struct evp_md_ctx_st EVP_MD_CTX;")
+        pcall(ffi.cdef, "typedef struct evp_md_st EVP_MD;")
+        pcall(ffi.cdef, "EVP_MD_CTX *EVP_MD_CTX_new(void);")
+        pcall(ffi.cdef, "void EVP_MD_CTX_free(EVP_MD_CTX *ctx);")
+        pcall(ffi.cdef, "const EVP_MD *EVP_sha256(void);")
+        pcall(ffi.cdef, "int EVP_DigestInit_ex(EVP_MD_CTX *ctx, const EVP_MD *type, void *impl);")
+        pcall(ffi.cdef, "int EVP_DigestUpdate(EVP_MD_CTX *ctx, const void *d, size_t cnt);")
+        pcall(ffi.cdef, "int EVP_DigestFinal_ex(EVP_MD_CTX *ctx, unsigned char *md, unsigned int *s);")
         local out_buf = ffi.new("unsigned char[32]")
         local ok_probe, ptr = pcall(function() return libcrypto.SHA256("", 0, out_buf) end)
         if ok_probe and ptr ~= nil then
@@ -84,6 +92,11 @@ do
                 return table.concat(parts)
             end
             sha256_backend = "libcrypto"
+            local ok_evp, ctx_test = pcall(function() return libcrypto.EVP_MD_CTX_new() end)
+            if ok_evp and ctx_test ~= nil then
+                libcrypto.EVP_MD_CTX_free(ctx_test)
+                libcrypto_evp = {lib = libcrypto, hex = hex}
+            end
         end
     end
     if not sha256_impl then
@@ -131,6 +144,91 @@ do
         end
         xxh3_backend = "sha256-trunc"
     end
+end
+
+-- Streaming SHA-256 hasher (constant O(1) memory via libcrypto EVP_MD_CTX when available).
+function Hash.newSha256()
+    if libcrypto_evp then
+        local c = libcrypto_evp.lib
+        local hex = libcrypto_evp.hex
+        local ctx = c.EVP_MD_CTX_new()
+        if ctx ~= nil then
+            ffi.gc(ctx, c.EVP_MD_CTX_free)
+            if c.EVP_DigestInit_ex(ctx, c.EVP_sha256(), nil) == 1 then
+                local finalized = false
+                return {
+                    update = function(_, chunk)
+                        assert(not finalized, "hasher already finalized")
+                        if type(chunk) == "string" and #chunk > 0 then
+                            assert(c.EVP_DigestUpdate(ctx, chunk, #chunk) == 1, "EVP_DigestUpdate failed")
+                        end
+                    end,
+                    finish = function(_)
+                        assert(not finalized, "hasher already finalized")
+                        finalized = true
+                        local out = ffi.new("unsigned char[32]")
+                        local olen = ffi.new("unsigned int[1]")
+                        assert(c.EVP_DigestFinal_ex(ctx, out, olen) == 1, "EVP_DigestFinal_ex failed")
+                        ffi.gc(ctx, nil)
+                        c.EVP_MD_CTX_free(ctx)
+                        local parts = {}
+                        for i = 0, 31 do parts[i + 1] = hex[out[i]] end
+                        return table.concat(parts)
+                    end,
+                }
+            else
+                ffi.gc(ctx, nil)
+                c.EVP_MD_CTX_free(ctx)
+            end
+        end
+    end
+    -- Streaming fallback (pure LuaJIT block-wise SHA-256, constant memory).
+    local h = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19}
+    local buf, total = "", 0
+    local w = {}
+    local function compress_block(data, start)
+        for i = 0, 15 do
+            local a, b, c, d = data:byte(start + i * 4, start + i * 4 + 3)
+            w[i] = tobit(((a * 256 + b) * 256 + c) * 256 + d)
+        end
+        for i = 16, 63 do
+            local x, y = w[i - 15], w[i - 2]
+            w[i] = tobit(w[i - 16] + bxor(ror(x, 7), ror(x, 18), rshift(x, 3)) + w[i - 7] + bxor(ror(y, 17), ror(y, 19), rshift(y, 10)))
+        end
+        local a, b, c, d, e, f, g, j = unpack(h)
+        for i = 0, 63 do
+            local t1 = tobit(j + bxor(ror(e, 6), ror(e, 11), ror(e, 25)) + bxor(band(e, f), band(bnot(e), g)) + K[i + 1] + w[i])
+            local t2 = tobit(bxor(ror(a, 2), ror(a, 13), ror(a, 22)) + bxor(band(a, b), band(a, c), band(b, c)))
+            j, g, f, e, d, c, b, a = g, f, e, tobit(d + t1), c, b, a, tobit(t1 + t2)
+        end
+        local v = {a, b, c, d, e, f, g, j}
+        for i = 1, 8 do h[i] = tobit(h[i] + v[i]) end
+    end
+    return {
+        update = function(_, chunk)
+            if type(chunk) ~= "string" or #chunk == 0 then return end
+            total = total + #chunk
+            buf = buf .. chunk
+            local pos = 1
+            while #buf - pos + 1 >= 64 do
+                compress_block(buf, pos)
+                pos = pos + 64
+            end
+            if pos > 1 then buf = buf:sub(pos) end
+        end,
+        finish = function(_)
+            local pad = buf .. "\128" .. string.rep("\0", (55 - total) % 64)
+                .. word(math.floor(total / 536870912)) .. word((total * 8) % 4294967296)
+            for pos = 1, #pad, 64 do compress_block(pad, pos) end
+            local result = {}
+            for i = 1, 8 do
+                local x = h[i]
+                if x < 0 then x = x + 4294967296 end
+                result[i] = string.format("%08x", x)
+            end
+            return table.concat(result)
+        end,
+    }
 end
 
 function Hash.sha256(source)

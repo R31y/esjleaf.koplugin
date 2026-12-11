@@ -3,11 +3,12 @@ local UIManager=require("ui/uimanager")
 local DataStorage=require("datastorage")
 local App=require("esjzone.services.application")
 local Client=require("esjzone.adapters.esj.client")
+local EsjDataSource=require("esjzone.adapters.esj.data_source")
 local Http=require("esjzone.infra.http")
 local Worker=require("esjzone.koreader.worker")
 local WorkerBus=require("esjzone.worker.bus")
 local Screens=require("esjzone.ui.screens")
-local shared_app, shared_bus
+local shared_app, shared_bus, shared_source
 local function chapterIndex(entries,key)
     for i,entry in ipairs(entries) do if entry.chapter_key==key then return i end end
 end
@@ -24,14 +25,17 @@ function ESJ:init()
         local test_mode=os.getenv("ESJ_TEST_MODE")=="1"
         local origin=test_mode and os.getenv("ESJ_TEST_ORIGIN") or "https://www.esjzone.cc"
         local http=Http.new{origin=origin or "https://www.esjzone.cc",test_mode=test_mode}
+        local client=Client.new{http=http}
         local data_root=DataStorage:getDataDir().."/esjzone"
-        shared_app=App.new{root=data_root,client=Client.new{http=http},worker=Worker}
+        shared_app=App.new{root=data_root,client=client,worker=Worker}
+        shared_source=EsjDataSource.new{client=client}
         shared_bus=WorkerBus.new{
             staging_dir=data_root.."/staging",
             config={origin=origin or "https://www.esjzone.cc",test_mode=test_mode,keep_alive=true,allow_gzip=false},
         }
     end
     self.app=shared_app
+    self.data_source=shared_source
     self.worker_bus=shared_bus
     self.screens=Screens.new{app=self.app,plugin=self}
     self:bindScreens()
@@ -168,12 +172,31 @@ function ESJ:hookReader()
     if item then item.callback=function() if ui.menu.onTapCloseMenu then ui.menu:onTapCloseMenu() end; self:backToDetail() end end
 end
 function ESJ:launch() self.screens.exiting=false; self.screens:home() end
+-- The account the services act for. With a configured DataSource port, its snapshot is
+-- authoritative and must name the SAME account whose store App:accountStore() opened.
+function ESJ:boundSnapshot()
+    local legacy=self.app.client:snapshot()
+    if not self.data_source then
+        if not (legacy and legacy.account and legacy.account.account_key) then
+            return nil,{code="AUTH_REQUIRED",message="请先登录",retryable=false}
+        end
+        return legacy
+    end
+    local snap=self.data_source.session:snapshot()
+    if type(snap)~="table" or type(snap.account)~="table" or not snap.account.account_key then
+        return nil,{code="ACCOUNT_CHANGED",message="無法確認目前帳號；請重新登入",retryable=false}
+    end
+    if not (legacy and legacy.account and legacy.account.account_key==snap.account.account_key) then
+        return nil,{code="ACCOUNT_CHANGED",message="帳號綁定不一致；請重新開啟此操作",retryable=false}
+    end
+    return snap
+end
 function ESJ:services()
     local store,e=self.app:accountStore(); if not store then return nil,e end
-    local snapshot=self.app.client:snapshot()
+    local snapshot,se=self:boundSnapshot(); if not snapshot then return nil,se end
     local Reading=require("esjzone.services.reading")
     local Download=require("esjzone.services.download")
-    local reading=Reading.new{store=store,client=self.app.client,root=store.root,
+    local reading=Reading.new{store=store,data_source=self.data_source,client=self.app.client,root=store.root,
         cover=function(book,options) return self:coverFor(book,options) end}
     local download=Download.new{store=store,reading=reading,account_key=snapshot.account.account_key}
     return {store=store,reading=reading,download=download,
@@ -189,9 +212,11 @@ function ESJ:coverFor(book,options)
     if not path and not (options and options.skip_cover_fetch) then covers:fetch{book}; path=covers:cached(book) end
     return path
 end
+-- Compare a captured context with the CURRENT binding from the same identity source
+-- (the configured port when present, otherwise the legacy client).
 function ESJ:guardContext(context)
-    local current=self.app.client:snapshot()
-    if not current.account or current.account.account_key~=context.account_key or current.generation~=context.generation then
+    local current=self:boundSnapshot()
+    if not current or current.account.account_key~=context.account_key or current.generation~=context.generation then
         return nil,{code="ACCOUNT_CHANGED",message="账号已切换，请重新打开"}
     end
     return true
@@ -213,8 +238,8 @@ function ESJ:readerPort()
 end
 function ESJ:syncService()
     local store,e=self.app:accountStore(); if not store then return nil,e end
-    local snapshot=self.app.client:snapshot()
-    return require("esjzone.services.sync").new{store=store,client=self.app.client,
+    local snapshot,se=self:boundSnapshot(); if not snapshot then return nil,se end
+    return require("esjzone.services.sync").new{store=store,data_source=self.data_source,client=self.app.client,
         account_key=snapshot.account.account_key,generation=snapshot.generation}
 end
 function ESJ:onReadingIntent(position,expected_account,expected_generation)
@@ -517,7 +542,17 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
         if explicit then self.screens:info("未联网") end
         return
     end
-    if self.app.client.capabilities.history_write~="visit_chapter" then
+    -- A configured DataSource port is authoritative (its denial is never overridden);
+    -- the legacy client capability applies only when no port is configured.
+    local can_write
+    if self.data_source then
+        local caps = self.data_source:capabilities()
+        can_write = type(caps) == "table" and type(caps.progress) == "table" and caps.progress.can_write == true
+    else
+        can_write = self.app.client and self.app.client.capabilities
+            and self.app.client.capabilities.history_write=="visit_chapter"
+    end
+    if not can_write then
         if explicit then self.screens:error{code="SYNC_UNVERIFIED",message="暂不支持同步到网站"} end
         return
     end
