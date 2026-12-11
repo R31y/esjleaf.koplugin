@@ -11,7 +11,8 @@ App.BUSY_TIMEOUT_MS=1500
 -- in their own files so logout deletes every copy (SQLite keeps deleted rows in free pages).
 function App.globalStore(root)
     local GlobalDB=require("esjzone.infra.global_db")
-    return SqlStore.new{root=root,secrets=Store.new{root=root},secret_prefixes={"sessions/","credentials/"},
+    return SqlStore.new{root=root,methods=GlobalDB.STORE_METHODS,secrets=Store.new{root=root},
+        secret_prefixes={"sessions/","credentials/"},
         open=function() return GlobalDB.open(root.."/esjreader.sqlite3",{busy_timeout_ms=App.BUSY_TIMEOUT_MS}) end}
 end
 -- Per-account state lives in <root>/accounts/<key>/account.sqlite3 (files such as EPUBs stay beside it).
@@ -115,7 +116,7 @@ function App:cacheKey(kind,args)
 end
 function App:readCache(kind,args)
     local store=self:accountStore() or self.store
-    local cached,e=store:get(self:cacheKey(kind,args))
+    local cached,e=store:getCacheEntry(self:cacheKey(kind,args))
     if not cached then return nil,e end
     if type(cached.value)~="table" then return nil,Errors.new("STORAGE_CORRUPT","缓存快照格式错误") end
     cached.value.cache_state="cached"; cached.value.fetched_at=tonumber(cached.fetched_at)
@@ -134,11 +135,11 @@ function App:cached(kind,args,operation,options)
         return nil,Errors.new("CANCELLED","账号已切换")
     end
     if result then
-        local ok,e=store:put(key,{value=result,fetched_at=os.time()})
+        local ok,e=store:putCacheEntry(key,kind,result,os.time())
         if not ok then return nil,e end
         return result
     end
-    local cached=store:get(key)
+    local cached=store:getCacheEntry(key)
     if cached and err and (err.code=="NETWORK_OFFLINE" or err.code=="TIMEOUT") then
         cached.value.cache_state="offline"; cached.value.fetched_at=cached.fetched_at
         return cached.value

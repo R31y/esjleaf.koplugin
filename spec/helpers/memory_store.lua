@@ -1,6 +1,6 @@
 -- In-memory stand-in for an account SqlStore in plain-LuaJIT unit tests (no SQLite there).
--- It mirrors AccountDB's typed methods, their column sets and their atomic semantics, plus the
--- generic get/put/remove/keys records that have not moved to dedicated tables yet.
+-- It mirrors AccountDB's typed methods, their column sets and their atomic semantics. Like the
+-- real store, it has no generic keyed records.
 local Util = require("esjzone.domain.util")
 
 local PROGRESS_FIELDS = {"book_id", "chapter_key", "content_revision", "rend_id", "publication_revision", "xpointer",
@@ -20,25 +20,8 @@ M.__index = M
 
 function M.new(opts)
     opts = opts or {}
-    return setmetatable({root = opts.root or "memory-root", account_key = opts.account_key, data = {},
+    return setmetatable({root = opts.root or "memory-root", account_key = opts.account_key,
         progress = {}, outbox = {}, base = {}, clock = opts.clock or os.time}, M)
-end
-
--- Generic records
-function M:get(key, default)
-    local v = self.data[key]
-    if v == nil then return default end
-    return Util.copy(v)
-end
-function M:put(key, value) self.data[key] = Util.copy(value); return true end
-function M:remove(key) self.data[key] = nil; return true end
-function M:keys(prefix)
-    local out = {}
-    for key in pairs(self.data) do
-        if key:sub(1, #prefix) == prefix then out[#out + 1] = key:sub(#prefix + 1) end
-    end
-    table.sort(out)
-    return out
 end
 
 local function sorted_ids(map)
@@ -46,6 +29,19 @@ local function sorted_ids(map)
     for id in pairs(map) do out[#out + 1] = id end
     table.sort(out)
     return out
+end
+
+-- Search history and page cache (same names on the global and account stores)
+function M:getSearchHistory() return Util.copy(self.search or {}) end
+function M:setSearchHistory(list) self.search = Util.copy(list or {}); return true end
+function M:getCacheEntry(key)
+    local entry = self.cache and self.cache[key]
+    return entry and Util.copy(entry) or nil
+end
+function M:putCacheEntry(key, _, value, fetched_at)
+    self.cache = self.cache or {}
+    self.cache[key] = {value = Util.copy(value), fetched_at = fetched_at or self.clock()}
+    return true
 end
 
 -- Progress, outbox and sync base

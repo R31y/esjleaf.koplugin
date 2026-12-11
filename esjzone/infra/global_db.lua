@@ -10,15 +10,17 @@ GlobalDB.__index = GlobalDB
 GlobalDB.APP_ID = 0x45534A47 -- "ESJG"
 GlobalDB.SCHEMA_VERSION = 1
 
+-- Typed methods callable directly on the global SqlStore (see infra/sql_store.lua).
+GlobalDB.STORE_METHODS = {
+    getPreferences = true, setPreferences = true, getAllCoverUrls = true, setCoverUrls = true,
+    getSeenUpdates = true, setSeenUpdate = true, getSearchHistory = true, setSearchHistory = true,
+    getCacheEntry = true, putCacheEntry = true,
+}
+
 local SCHEMA_SQL = [[
 CREATE TABLE IF NOT EXISTS schema_meta (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS kv (
-    key        TEXT PRIMARY KEY,
-    value_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS preferences (
     key        TEXT PRIMARY KEY,
@@ -197,12 +199,27 @@ function GlobalDB:setCoverUrl(book_id, url)
     )
 end
 
+-- book_id -> URL, or false when the book is known to have no cover (stored as "").
 function GlobalDB:getAllCoverUrls()
     local rows, err = self.db:queryAll("SELECT book_id, cover_url FROM cover_urls;", {})
     if not rows then return nil, err end
     local out = {}
-    for i = 1, #rows do out[rows[i][1]] = rows[i][2] end
+    for i = 1, #rows do
+        local url = rows[i][2]
+        out[rows[i][1]] = url ~= "" and url or false
+    end
     return out
+end
+
+-- Write several cover URLs (false = no cover) in one transaction.
+function GlobalDB:setCoverUrls(map)
+    return self.db:transaction(function()
+        for book_id, url in pairs(map or {}) do
+            local ok, e = self:setCoverUrl(book_id, url or "")
+            if not ok then return nil, e end
+        end
+        return true
+    end)
 end
 
 -- Validate metadata BEFORE creating a one-shot BLOB, and derive authoritative
@@ -370,6 +387,18 @@ function GlobalDB:getAnonSearchHistory()
     return out
 end
 
+-- Same names as AccountDB, so Screens/App use either store alike.
+function GlobalDB:getSearchHistory() return self:getAnonSearchHistory() end
+function GlobalDB:setSearchHistory(list) return self:setAnonSearchHistory(list) end
+function GlobalDB:getCacheEntry(cache_key)
+    local entry, err = self:getAnonCache(cache_key)
+    if not entry then return nil, err end
+    return {value = entry.value, fetched_at = entry.cached_at}
+end
+function GlobalDB:putCacheEntry(cache_key, kind, value, fetched_at)
+    return self:putAnonCache(cache_key, kind, value, fetched_at)
+end
+
 -- Anonymous page cache
 function GlobalDB:putAnonCache(cache_key, kind, value, cached_at)
     local raw, ee = JsonFast.encode(value)
@@ -402,40 +431,6 @@ function GlobalDB:storageStats()
         anon_cache_count = p_row and p_row[1] or 0,
         anon_cache_bytes = p_row and p_row[2] or 0,
     }
-end
-
--- Generic keyed records (JSON values) for state without a dedicated table yet.
--- With max_bytes, an oversized value is reported (TOO_LARGE) without loading it into memory.
-function GlobalDB:getKv(key, max_bytes)
-    max_bytes = math.floor(tonumber(max_bytes) or 2147483647)
-    local row, err = self.db:queryOne(
-        "SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= ? THEN value_json END FROM kv WHERE key = ?;",
-        {max_bytes, tostring(key)})
-    if err then return nil, err end
-    if not row then return nil end
-    if row[1] == nil then return nil, {code = "TOO_LARGE", message = "record exceeds " .. tostring(max_bytes) .. " bytes"} end
-    return row[1]
-end
-
-function GlobalDB:putKv(key, value_json)
-    return self.db:run(
-        "INSERT INTO kv(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;",
-        tostring(key), value_json, self.clock()
-    )
-end
-
--- Keys starting with `prefix`, sorted. substr() compares bytes, so LIKE wildcards in keys are inert.
-function GlobalDB:listKvKeys(prefix)
-    prefix = tostring(prefix or "")
-    local rows, err = self.db:queryAll("SELECT key FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key;", {#prefix, prefix})
-    if not rows then return nil, err end
-    local out = {}
-    for i = 1, #rows do out[i] = rows[i][1] end
-    return out
-end
-
-function GlobalDB:removeKv(key)
-    return self.db:run("DELETE FROM kv WHERE key = ?;", tostring(key))
 end
 
 return GlobalDB

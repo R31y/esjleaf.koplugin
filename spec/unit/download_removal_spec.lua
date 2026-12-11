@@ -8,7 +8,6 @@ return function(t)
         serial=serial+1
         local root=".work/test-removal/"..os.time().."-"..math.floor(os.clock()*1000000).."-"..serial
         local store=require("spec.helpers.memory_store").new{root=root}
-        local data=store.data
         local entries={}
         for i=1,3 do entries[i]={kind="chapter",chapter_key="/forum/1/"..i..".html",title="Chapter "..i} end
         local client={chapter=function(_,entry) return {xhtml="<p>"..entry.title.."</p>",asset_refs={},completeness="complete"} end}
@@ -22,7 +21,7 @@ return function(t)
         store:saveDownloadJob{job_id="j2",book_id="2",selected_chapters={entries[1]},completed={},failed={}}
         store:saveDownloadJob{job_id="j1",book_id="1",selected_chapters=entries,completed={},failed={}}
         client.chapter=function() error("removal must not access the network") end
-        return Download.new{store=store,reading=reading,account_key="synthetic"},data,pub,other,entries,store
+        return Download.new{store=store,reading=reading,account_key="synthetic"},nil,pub,other,entries,store
     end
     t.test("Deleting selected chapters rebuilds a multi-chapter EPUB and preserves other downloads and progress",function()
         local downloads,_,pub,other,entries,store=fixture()

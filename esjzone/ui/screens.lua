@@ -164,7 +164,7 @@ function Screens:input(title,hint,submit,password,initial,english,multiline)
 end
 -- Read-modify-write callers must not save after a failed read: that would reset every setting.
 function Screens:preferences()
-    local prefs,e=self.app.store:get("ui/preferences",{})
+    local prefs,e=self.app.store:getPreferences()
     return prefs or {},e
 end
 -- `committed` is the last persisted state: a failed save restores `prefs` from it, so an earlier
@@ -175,7 +175,7 @@ local function replaceContents(target,source)
 end
 function Screens:savePreferences(prefs,read_error,committed)
     local ok,e
-    if read_error then e=read_error else ok,e=self.app.store:put("ui/preferences",prefs) end
+    if read_error then e=read_error else ok,e=self.app.store:setPreferences(prefs) end
     if committed then
         if ok then replaceContents(committed,prefs) else replaceContents(prefs,committed) end
     end
@@ -190,18 +190,20 @@ function Screens:coverService()
 end
 -- Second value is false when the cache could not be read, so callers never write it back.
 function Screens:coverURLs()
-    local urls=self.app.store:get("cache/cover-urls",{})
+    local urls=self.app.store:getAllCoverUrls()
     return urls or {},urls~=nil
 end
 -- Remember cover URLs seen on any listing so shelves rarely need a detail lookup.
 function Screens:rememberCovers(books)
     local urls,readable=self:coverURLs()
     if not readable then return end
-    local changed=false
+    local changed=nil
     for _,book in ipairs(books or {}) do
-        if book.book_id and book.cover_url and urls[book.book_id]~=book.cover_url then urls[book.book_id]=book.cover_url; changed=true end
+        if book.book_id and book.cover_url and urls[book.book_id]~=book.cover_url then
+            urls[book.book_id]=book.cover_url; changed=changed or {}; changed[book.book_id]=book.cover_url
+        end
     end
-    if changed then self.app.store:put("cache/cover-urls",urls) end
+    if changed then self.app.store:setCoverUrls(changed) end
 end
 -- Each cover runs in its own subprocess (default 16 at once) so they download in
 -- parallel; finished covers are shown together on the next 0.3 s poll. Children
@@ -261,7 +263,7 @@ end
 function Screens:pollCovers()
     local ffiutil=require("ffi/util")
     local covers,urls,changed=self:coverService(),nil,false
-    local urls_readable=true
+    local urls_readable,url_changes=true,nil
     local ready={}
     for id,job in pairs(self.cover_jobs) do
         if ffiutil.isSubProcessDone(job.pid) then
@@ -271,7 +273,10 @@ function Screens:pollCovers()
             if not urls then urls,urls_readable=self:coverURLs() end
             -- "!" means the lookup itself failed, so it remains eligible for a bounded retry.
             if url=="!" then self.cover_failed[id]=(self.cover_failed[id] or 0)+1; changed=changed or true; goto continue end
-            if urls[id]~=(url~="" and url or false) then urls[id]=url~="" and url or false; changed="urls" end
+            if urls[id]~=(url~="" and url or false) then
+                urls[id]=url~="" and url or false; changed="urls"
+                url_changes=url_changes or {}; url_changes[id]=urls[id]
+            end
             local book={book_id=id,cover_url=url}
             local path=url~="" and covers:accept(book,packet.verified)
             if url~="" and not path then
@@ -281,7 +286,7 @@ function Screens:pollCovers()
         end
         ::continue::
     end
-    if changed=="urls" and urls_readable then self.app.store:put("cache/cover-urls",urls) end
+    if changed=="urls" and urls_readable then self.app.store:setCoverUrls(url_changes) end
     local target=self.cover_target
     if changed and target and not target.view.closed then
         urls=self:coverURLs()
@@ -354,7 +359,7 @@ function Screens:libraryView(options)
     if options.nav and options.nav.active=="discover" then options.actions=self:rootActions(options.actions) end
     if not shelf then options.caption=options.caption or options.subtitle end
     options.on_select=options.on_select or function(book) self:detail(book) end
-    local seen=self.app.store:get("ui/seen-updates",{}) or {}
+    local seen=self.app.store:getSeenUpdates() or {}
     for _,book in ipairs(options.books or {}) do
         if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false end
     end
@@ -643,7 +648,7 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
         local store=self.app:accountStore() or self.app.store
         local view
         local function rows()
-            local recent=store:get("search/recent",{}) or {}
+            local recent=store:getSearchHistory() or {}
             local items={{text="输入关键词搜索",bold=true,callback=function()
                 self:input("搜索","书名或关键词",function(q)
                     q=q:match("^%s*(.-)%s*$")
@@ -655,13 +660,13 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
                 local keyword=q
                 items[#items+1]={text=keyword,callback=function() view:close(); self:search(keyword) end,
                     remove_callback=function()
-                        local saved_list,re=store:get("search/recent",{})
+                        local saved_list,re=store:getSearchHistory()
                         if not saved_list then self:error(re); return end
                         local remaining={}
                         for _,saved in ipairs(saved_list) do
                             if saved~=keyword then remaining[#remaining+1]=saved end
                         end
-                        local ok,e=store:put("search/recent",remaining)
+                        local ok,e=store:setSearchHistory(remaining)
                         if not ok then self:error(e); return end
                         if not view.closed then view.rows=rows(); view:refresh() end
                     end}
@@ -673,11 +678,11 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
     end
     local store=self.app:accountStore() or self.app.store
     -- Unreadable history is left alone rather than replaced by this single query.
-    local recent=store:get("search/recent",{})
+    local recent=store:getSearchHistory()
     if recent then
         local next_recent={query}
         for _,q in ipairs(recent) do if q~=query and #next_recent<12 then next_recent[#next_recent+1]=q end end
-        store:put("search/recent",next_recent)
+        store:setSearchHistory(next_recent)
     end
     self:task(function()
         local page,e=self.app:cached("search",query..tostring(cursor),function(c) return c:search(query,opts or {},cursor) end,{quiet=self.extending_quiet})
@@ -727,11 +732,10 @@ end
 -- Opening a book counts as seeing its latest chapter: its shelf update badge clears.
 function Screens:markSeen(book)
     if not book.book_id or not book.latest_title then return end
-    local seen=self.app.store:get("ui/seen-updates",{})
+    local seen=self.app.store:getSeenUpdates()
     if seen and seen[book.book_id]==book.latest_title then return end
     if seen then
-        seen[book.book_id]=book.latest_title
-        self.app.store:put("ui/seen-updates",seen)
+        self.app.store:setSeenUpdate(book.book_id,book.latest_title)
     end
     if book.has_update then book.has_update=false; if self.library and not self.library.closed then self.library:refresh() end end
 end

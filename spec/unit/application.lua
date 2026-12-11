@@ -73,8 +73,8 @@ return function(t)
         app.client.state.account={account_key="a"}
         app.accountStore=function(self)
             local data=stores[self:account().account_key]
-            return {get=function(_,key) return data[key] and Util.copy(data[key]) end,
-                put=function(_,key,value) data[key]=Util.copy(value); return true end}
+            return {getCacheEntry=function(_,key) return data[key] and Util.copy(data[key]) end,
+                putCacheEntry=function(_,key,_,value,fetched_at) data[key]={value=Util.copy(value),fetched_at=fetched_at}; return true end}
         end
         local calls=0
         t.ok(app:cached("favorites","nil",function() calls=calls+1; return {items={{book_id="42"}}} end))

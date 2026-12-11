@@ -1,21 +1,18 @@
--- Keyed JSON store backed by a GlobalDB/AccountDB `kv` table, with the same get/put/remove
--- contract as infra/store.lua. Services keep their key layout while state lives in SQLite.
+-- Handle on a GlobalDB/AccountDB repository. Typed repository methods are called straight on
+-- the store: `store:getProgress(id)` runs AccountDB:getProgress. Only names listed in
+-- `opts.methods` resolve; every call goes through one boundary that opens the repository per
+-- process, refuses retired stores, and translates database errors into storage errors.
 --
 -- Fork safety: KOReader runs ESJ tasks in forked subprocesses, and those tasks read and write the
 -- store. A SQLite connection must never be used across fork, so the repository is opened lazily
 -- PER PROCESS. When a forked child first touches the store, the inherited handle is released
 -- through Db:close()'s non-owner path (pinned, never finalized) and a fresh connection is opened.
 --
--- Secrets: keys under `secret_prefixes` are delegated to a file Store, whose remove() deletes every
--- copy. SQLite would keep deleted rows in free pages, so authentication material never enters it.
---
--- Typed repository methods (getProgress, recordReading, ...) are called straight on the store:
--- `store:getProgress(id)` runs AccountDB:getProgress through the same per-process connection,
--- retirement check and error translation as get/put. Only names listed in `opts.methods` resolve.
+-- Secrets: get/put/remove serve only keys under `secret_prefixes` (the remembered session and
+-- password), delegated to a file Store whose remove() deletes every copy. SQLite would keep
+-- deleted rows in free pages, so authentication material never enters it.
 local Db = require("esjzone.infra.db")
 local Errors = require("esjzone.domain.errors")
-local Util = require("esjzone.domain.util")
-local JsonFast = require("esjzone.infra.json_fast")
 local PosixIpc = require("esjzone.worker.posix_ipc")
 
 local SqlStore = {}
@@ -28,7 +25,6 @@ SqlStore.__index = function(self, name)
     end
 end
 
-local MAX_BYTES = 4 * 1024 * 1024
 
 -- Lock contention that outlived busy_timeout stays retryable; a full device keeps DISK_FULL.
 local function storage_error(default_code, e, fallback)
@@ -58,7 +54,6 @@ function SqlStore.new(opts)
         open = opts.open,
         secrets = opts.secrets,
         secret_prefixes = opts.secret_prefixes or {},
-        max_bytes = opts.max_bytes or MAX_BYTES,
         methods = opts.methods,
         _repo = nil,
         _pid = nil,
@@ -116,59 +111,24 @@ function SqlStore:retire()
     self:close()
 end
 
-local function check_key(key)
-    if not Util.safeKey(key) then return nil, Errors.new("INVALID_PATH", "无效存储键") end
-    return true
+local function secret_store(self, key)
+    if type(key) == "string" and self.secrets and self:_isSecret(key) then return self.secrets end
+    return nil, Errors.new("INVALID_PATH", "只有会话与凭据使用键值存取：" .. tostring(key))
 end
 
 function SqlStore:get(key, default)
-    local ok, e = check_key(key); if not ok then return nil, e end
-    if self.secrets and self:_isSecret(key) then return self.secrets:get(key, default) end
-    local repo, re = self:repository(); if not repo then return nil, re end
-    local raw, ge = repo:getKv(key, self.max_bytes)
-    if ge and ge.code == "TOO_LARGE" then return nil, Errors.new("STORAGE_CORRUPT", "数据记录超出大小限制：" .. key) end
-    if ge then return storage_error("STORAGE_READ", ge, ge.code) end
-    if raw == nil then return default end
-    local value, de = JsonFast.decode(raw, {preserve_null = true, max_bytes = self.max_bytes})
-    if value == nil then
-        return nil, Errors.new("STORAGE_CORRUPT", "数据记录损坏：" .. key .. "（" .. tostring(de and de.message or de) .. "）")
-    end
-    return value
+    local secrets, e = secret_store(self, key); if not secrets then return nil, e end
+    return secrets:get(key, default)
 end
 
 function SqlStore:put(key, value)
-    local ok, e = check_key(key); if not ok then return nil, e end
-    if self.secrets and self:_isSecret(key) then return self.secrets:put(key, value) end
-    if value == nil then return nil, Errors.new("STORAGE_INVALID", "不能写入空值") end
-    local raw, ee = JsonFast.encode(value, {max_bytes = self.max_bytes})
-    if not raw then return nil, Errors.new("STORAGE_INVALID", "数据格式错误：" .. tostring(ee and ee.message or ee)) end
-    if #raw > self.max_bytes then return nil, Errors.new("STORAGE_INVALID", "数据格式或大小超限") end
-    local repo, re = self:repository(); if not repo then return nil, re end
-    local done, we = repo:putKv(key, raw)
-    if not done then return storage_error("STORAGE_WRITE", we, "写入失败") end
-    return true
+    local secrets, e = secret_store(self, key); if not secrets then return nil, e end
+    return secrets:put(key, value)
 end
 
 function SqlStore:remove(key)
-    local ok, e = check_key(key); if not ok then return nil, e end
-    if self.secrets and self:_isSecret(key) then return self.secrets:remove(key) end
-    local repo, re = self:repository(); if not repo then return nil, re end
-    local done, we = repo:removeKv(key)
-    if not done then return storage_error("STORAGE_WRITE", we, "删除失败") end
-    return true
-end
-
--- Record ids under `prefix` (e.g. "outbox/" -> {"100", "200"}), sorted. Secrets are never listed.
-function SqlStore:keys(prefix)
-    if type(prefix) ~= "string" or not prefix:match("^[%w_%-]+/$") then
-        return nil, Errors.new("INVALID_PATH", "无效存储键前缀")
-    end
-    local repo, re = self:repository(); if not repo then return nil, re end
-    local keys, ke = repo:listKvKeys(prefix)
-    if not keys then return storage_error("STORAGE_READ", ke, "读取失败") end
-    local out = {}
-    for _, key in ipairs(keys) do out[#out + 1] = key:sub(#prefix + 1) end
-    return out
+    local secrets, e = secret_store(self, key); if not secrets then return nil, e end
+    return secrets:remove(key)
 end
 
 return SqlStore

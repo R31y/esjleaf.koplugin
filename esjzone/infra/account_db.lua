@@ -22,14 +22,10 @@ AccountDB.STORE_METHODS = {
     commitPublication = true, replacePublications = true,
     saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
     applyLibraryRemoval = true,
+    getSearchHistory = true, setSearchHistory = true, getCacheEntry = true, putCacheEntry = true,
 }
 
 local SCHEMA_SQL = [[
-CREATE TABLE IF NOT EXISTS kv (
-    key        TEXT PRIMARY KEY,
-    value_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-);
 CREATE TABLE IF NOT EXISTS publications (
     pub_id         TEXT PRIMARY KEY,
     source_id      TEXT NOT NULL DEFAULT 'esj',
@@ -1044,6 +1040,15 @@ function AccountDB:getCache(cache_key)
     return {value = val, fetched_at = row[2], cached_at = row[2], kind = row[3], book_id = row[4]}
 end
 
+function AccountDB:getCacheEntry(cache_key)
+    local entry, err = self:getCache(cache_key)
+    if not entry then return nil, err end
+    return {value = entry.value, fetched_at = entry.fetched_at}
+end
+function AccountDB:putCacheEntry(cache_key, kind, value, fetched_at)
+    return self:putCache(cache_key, kind, value, nil, fetched_at)
+end
+
 function AccountDB:setSearchHistory(list)
     return self.db:transaction(function()
         local ok, de = self.db:run("DELETE FROM search_history;")
@@ -1086,40 +1091,6 @@ function AccountDB:getSeenUpdates()
     local out = {}
     for i = 1, #rows do out[rows[i][1]] = rows[i][2] end
     return out
-end
-
--- Generic keyed records (JSON values) for state without a dedicated table yet.
--- With max_bytes, an oversized value is reported (TOO_LARGE) without loading it into memory.
-function AccountDB:getKv(key, max_bytes)
-    max_bytes = math.floor(tonumber(max_bytes) or 2147483647)
-    local row, err = self.db:queryOne(
-        "SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= ? THEN value_json END FROM kv WHERE key = ?;",
-        {max_bytes, tostring(key)})
-    if err then return nil, err end
-    if not row then return nil end
-    if row[1] == nil then return nil, {code = "TOO_LARGE", message = "record exceeds " .. tostring(max_bytes) .. " bytes"} end
-    return row[1]
-end
-
-function AccountDB:putKv(key, value_json)
-    return self.db:run(
-        "INSERT INTO kv(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;",
-        tostring(key), value_json, self.clock()
-    )
-end
-
--- Keys starting with `prefix`, sorted. substr() compares bytes, so LIKE wildcards in keys are inert.
-function AccountDB:listKvKeys(prefix)
-    prefix = tostring(prefix or "")
-    local rows, err = self.db:queryAll("SELECT key FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key;", {#prefix, prefix})
-    if not rows then return nil, err end
-    local out = {}
-    for i = 1, #rows do out[i] = rows[i][1] end
-    return out
-end
-
-function AccountDB:removeKv(key)
-    return self.db:run("DELETE FROM kv WHERE key = ?;", tostring(key))
 end
 
 return AccountDB

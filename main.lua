@@ -67,7 +67,7 @@ function ESJ:readingContext()
     local publication=port and port:findPublication(document.file)
     if not publication or type(publication.entries)~="table" or #publication.entries==0 then return nil end
     local store=self.app:accountStore()
-    local cached=store and store:get(self.app:cacheKey("detail",publication.book_id))
+    local cached=store and store:getCacheEntry(self.app:cacheKey("detail",publication.book_id))
     local book=cached and cached.value
     if not book or type(book.entries)~="table" then return nil end
     return {book=book,publication=publication,

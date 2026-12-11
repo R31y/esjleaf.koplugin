@@ -30,11 +30,11 @@ host.app.client.chapter=function(_,entry)
 end
 host.app.client.history=function() return {items={}} end
 host.app.client.http.request=function() error("unexpected network") end
-assert(host.app.store:put("ui/preferences",{covers=false,preload=1}))
+assert(host.app.store:setPreferences({covers=false,preload=1}))
 local store=assert(host.app:accountStore())
 local book={book_id="123",title="Synthetic navigation",entries={}}
 for i=1,3 do book.entries[i]={kind="chapter",chapter_key="/forum/123/"..i..".html",title="Chapter "..i} end
-assert(store:put(host.app:cacheKey("detail",book.book_id),{value=book}))
+assert(store:putCacheEntry(host.app:cacheKey("detail",book.book_id),"detail",book,os.time()))
 local services=assert(host:services())
 local middle=assert(services.reading:prepare(book,{book.entries[2]}))
 local notices=0

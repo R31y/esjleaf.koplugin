@@ -12,11 +12,11 @@ require("ui/bidi").setup("zh_CN")
 local UIManager=require("ui/uimanager")
 local Event=require("ui/event")
 local Geom=require("ui/geometry")
-local Store=require("esjzone.infra.store")
-local store=Store.new{root=evidence.."/account-alpha",sync=false}
-local other=Store.new{root=evidence.."/account-beta",sync=false}
+local App=require("esjzone.services.application")
+local store=App.accountStoreFor(evidence,"acct-alpha")
+local other=App.accountStoreFor(evidence,"acct-beta")
 local active=store
-local app={store=Store.new{root=evidence.."/guest",sync=false}}
+local app={store=App.globalStore(evidence)}
 function app:accountStore() return active end
 local screens=require("esjzone.ui.screens").new{app=app}
 local searched={}
@@ -38,29 +38,31 @@ local complete=false
 UIManager:show(require("ui/widget/container/widgetcontainer"):new{dimen=Device.screen:getSize():copy()})
 UIManager:scheduleIn(0.1,function()
     local ok,e=xpcall(function()
-        assert(store:put("search/recent",{"历史关键词","要删除的记录","很长的搜索关键词也只在右侧显示一个独立的删除按钮"}))
+        assert(store:setSearchHistory({"历史关键词","要删除的记录","很长的搜索关键词也只在右侧显示一个独立的删除按钮"}))
         view=screens:search(); paint(); Device.screen:shot(evidence.."/search-history.png")
         local windows=#UIManager._window_stack
         tap("delete-history:要删除的记录")
-        assert(#searched==0 and #store:get("search/recent")==2 and #UIManager._window_stack==windows)
+        assert(#searched==0 and #store:getSearchHistory()==2 and #UIManager._window_stack==windows)
         view:close(); view=screens:search(); paint()
-        assert(#Store.new{root=store.root,sync=false}:get("search/recent")==2)
+        assert(#App.accountStoreFor(evidence,"acct-alpha"):getSearchHistory()==2)
         tap("history:历史关键词")
-        assert(#searched==1 and view.closed and store:get("search/recent")[1]=="历史关键词")
+        assert(#searched==1 and view.closed and store:getSearchHistory()[1]=="历史关键词")
         view=screens:search()
         tap("delete-history:历史关键词")
         tap("delete-history:很长的搜索关键词也只在右侧显示一个独立的删除按钮")
-        assert(#store:get("search/recent")==0 and #searched==1 and not view.closed)
+        assert(#store:getSearchHistory()==0 and #searched==1 and not view.closed)
         Device.screen:shot(evidence.."/search-history-empty.png")
         view:close()
-        assert(other:put("search/recent",{"另一个账号的记录"})); active=other
+        assert(other:setSearchHistory({"另一个账号的记录"})); active=other
         view=screens:search(); tap("delete-history:另一个账号的记录")
-        assert(#other:get("search/recent")==0 and #store:get("search/recent")==0)
+        assert(#other:getSearchHistory()==0 and #store:getSearchHistory()==0)
         view:close()
         -- A failed read is never written back: that would erase history, update badges, cover URLs or settings.
         local writes=0
-        local broken={get=function() return nil,{code="STORAGE_BUSY",retryable=true} end,
-            put=function() writes=writes+1; return true end}
+        local busy=function() return nil,{code="STORAGE_BUSY",retryable=true} end
+        local write=function() writes=writes+1; return true end
+        local broken={getSearchHistory=busy,getSeenUpdates=busy,getAllCoverUrls=busy,getPreferences=busy,
+            setSearchHistory=write,setSeenUpdate=write,setCoverUrls=write,setPreferences=write}
         active=broken; app.store=broken
         screens:search("读失败时不覆盖历史")
         screens:markSeen({book_id="9",latest_title="新章"})
@@ -71,7 +73,7 @@ UIManager:scheduleIn(0.1,function()
         assert(saved==nil and se.code=="STORAGE_BUSY")
         assert(writes==0,"failed reads must not be written back")
         -- A failed save restores the settings snapshot, so a later save cannot persist it.
-        app.store={get=function(_,_,d) return d end,put=function() return nil,{code="STORAGE_BUSY",retryable=true} end}
+        app.store={getPreferences=function() return {} end,setPreferences=busy}
         local committed,edited={covers=true},{covers=true}
         edited.covers=false
         assert(screens:savePreferences(edited,nil,committed)==nil and edited.covers==true)

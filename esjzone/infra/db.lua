@@ -38,6 +38,30 @@ local function fail_sqlite(default_code, err)
 end
 Db._failSqlite = fail_sqlite
 
+-- lua-ljsqlite3's conn:exec()/rowexec() skip stmt:close() when stepping raises (e.g. SQLITE_BUSY).
+-- The leaked statement stays active, and every later COMMIT on the connection then fails with
+-- "SQL statements in progress". Every statement run here is closed, whether it succeeds or not.
+local function exec_each(conn, sql)
+    for command in sql:gmatch("[^;]+") do
+        local cmd = command:match("^%s*(.-)%s*$")
+        if #cmd > 0 then
+            local stmt = conn:prepare(cmd)
+            local ok, err = pcall(stmt.step, stmt)
+            pcall(stmt.close, stmt)
+            if not ok then error(err, 0) end
+        end
+    end
+end
+
+local function row_value(conn, sql)
+    local stmt = conn:prepare(sql)
+    local ok, row = pcall(stmt.step, stmt)
+    pcall(stmt.close, stmt)
+    if not ok then error(row, 0) end
+    return row and row[1]
+end
+Db._execEach, Db._rowValue = exec_each, row_value
+
 -- Inside init probes, a transient SQLite error must not be mistaken for "mode unsupported".
 local function rethrow_transient(e)
     local scode = tostring(e):match("ljsqlite3%[(%a+)%]")
@@ -167,19 +191,19 @@ function Db.open(path, opts)
 
     local ok_init, init_err = pcall(function()
         conn:set_busy_timeout(tonumber(opts.busy_timeout_ms) or 250)
-        conn:exec("PRAGMA foreign_keys = ON;")
-        conn:exec("PRAGMA temp_store = MEMORY;")
+        exec_each(conn, "PRAGMA foreign_keys = ON;")
+        exec_each(conn, "PRAGMA temp_store = MEMORY;")
 
         -- Verify database identity & schema BEFORE making any writable journal_mode mutation!
         -- One read transaction, so a concurrent first initialization is seen all-or-nothing.
-        conn:exec("BEGIN;")
+        exec_each(conn, "BEGIN;")
         local ok_probe, uv, app_id, obj_count = pcall(function()
-            return tonumber(conn:rowexec("PRAGMA user_version;")) or 0,
-                tonumber(conn:rowexec("PRAGMA application_id;")) or 0,
-                tonumber(conn:rowexec("SELECT COUNT(*) FROM sqlite_master;")) or 0
+            return tonumber(row_value(conn, "PRAGMA user_version;")) or 0,
+                tonumber(row_value(conn, "PRAGMA application_id;")) or 0,
+                tonumber(row_value(conn, "SELECT COUNT(*) FROM sqlite_master;")) or 0
         end)
-        if not ok_probe then pcall(conn.exec, conn, "ROLLBACK;"); error(uv, 0) end
-        conn:exec("COMMIT;")
+        if not ok_probe then pcall(exec_each, conn, "ROLLBACK;"); error(uv, 0) end
+        exec_each(conn, "COMMIT;")
         self._initial_empty = (uv == 0 and obj_count == 0 and app_id == 0)
 
         -- ALL rejection happens here, BEFORE any persistent journal_mode change:
@@ -207,12 +231,12 @@ function Db.open(path, opts)
                 or (opts.journal_mode == nil and detect_can_use_wal())
             local actual
             if want_wal then
-                local ok_w, res = pcall(conn.rowexec, conn, "PRAGMA journal_mode = WAL;")
+                local ok_w, res = pcall(row_value, conn, "PRAGMA journal_mode = WAL;")
                 if not ok_w then rethrow_transient(res) end
                 actual = ok_w and type(res) == "string" and res:lower() or ""
             end
             if actual ~= "wal" then
-                local ok_t, res_t = pcall(conn.rowexec, conn, "PRAGMA journal_mode = TRUNCATE;")
+                local ok_t, res_t = pcall(row_value, conn, "PRAGMA journal_mode = TRUNCATE;")
                 if not ok_t then rethrow_transient(res_t) end
                 actual = ok_t and type(res_t) == "string" and res_t:lower() or ""
             end
@@ -222,9 +246,9 @@ function Db.open(path, opts)
             self.journal_mode = actual
             local sync_mode = (opts.synchronous or "FULL"):upper()
             assert(sync_mode == "FULL" or sync_mode == "NORMAL" or sync_mode == "EXTRA", "invalid synchronous pragma")
-            conn:exec("PRAGMA synchronous = " .. sync_mode .. ";")
+            exec_each(conn, "PRAGMA synchronous = " .. sync_mode .. ";")
         else
-            local cur = conn:rowexec("PRAGMA journal_mode;")
+            local cur = row_value(conn, "PRAGMA journal_mode;")
             self.journal_mode = type(cur) == "string" and cur:lower() or "unknown"
         end
     end)
@@ -265,23 +289,23 @@ end
 
 function Db:applicationId()
     self:_assertOwner()
-    return tonumber(self._conn:rowexec("PRAGMA application_id;")) or 0
+    return tonumber(row_value(self._conn, "PRAGMA application_id;")) or 0
 end
 
 function Db:userVersion()
     self:_assertOwner()
-    return tonumber(self._conn:rowexec("PRAGMA user_version;")) or 0
+    return tonumber(row_value(self._conn, "PRAGMA user_version;")) or 0
 end
 
 function Db:setSchemaMeta(app_id, version)
     self:_assertOwner()
-    if app_id then self._conn:exec("PRAGMA application_id = " .. tostring(math.floor(app_id)) .. ";") end
-    if version then self._conn:exec("PRAGMA user_version = " .. tostring(math.floor(version)) .. ";") end
+    if app_id then exec_each(self._conn, "PRAGMA application_id = " .. tostring(math.floor(app_id)) .. ";") end
+    if version then exec_each(self._conn, "PRAGMA user_version = " .. tostring(math.floor(version)) .. ";") end
 end
 
 function Db:execRaw(sql)
     self:_assertOwner()
-    local ok, err = pcall(self._conn.exec, self._conn, sql)
+    local ok, err = pcall(exec_each, self._conn, sql)
     if not ok then return fail_sqlite("DB_EXEC_FAILED", err) end
     return true
 end
@@ -443,7 +467,7 @@ function Db:transaction(fn)
     local depth = self._tx_depth
     local sp_name = depth > 0 and ("esj_sp_" .. tostring(depth)) or nil
     local begin_sql = sp_name and ("SAVEPOINT " .. sp_name .. ";") or "BEGIN IMMEDIATE;"
-    local ok_b, err_b = pcall(self._conn.exec, self._conn, begin_sql)
+    local ok_b, err_b = pcall(exec_each, self._conn, begin_sql)
     if not ok_b then return fail_sqlite("DB_TX_FAILED", err_b) end
 
     self._tx_depth = depth + 1
@@ -452,20 +476,20 @@ function Db:transaction(fn)
 
     if not ok then
         local rb_sql = sp_name and ("ROLLBACK TO SAVEPOINT " .. sp_name .. "; RELEASE SAVEPOINT " .. sp_name .. ";") or "ROLLBACK;"
-        pcall(self._conn.exec, self._conn, rb_sql)
+        pcall(exec_each, self._conn, rb_sql)
         return fail_sqlite("DB_TX_FAILED", r1)
     end
     if r1 == nil and type(r2) == "table" and r2.code then
         local rb_sql = sp_name and ("ROLLBACK TO SAVEPOINT " .. sp_name .. "; RELEASE SAVEPOINT " .. sp_name .. ";") or "ROLLBACK;"
-        pcall(self._conn.exec, self._conn, rb_sql)
+        pcall(exec_each, self._conn, rb_sql)
         return nil, r2
     end
 
     local commit_sql = sp_name and ("RELEASE SAVEPOINT " .. sp_name .. ";") or "COMMIT;"
-    local ok_c, err_c = pcall(self._conn.exec, self._conn, commit_sql)
+    local ok_c, err_c = pcall(exec_each, self._conn, commit_sql)
     if not ok_c then
         local rb_sql = sp_name and ("ROLLBACK TO SAVEPOINT " .. sp_name .. "; RELEASE SAVEPOINT " .. sp_name .. ";") or "ROLLBACK;"
-        pcall(self._conn.exec, self._conn, rb_sql)
+        pcall(exec_each, self._conn, rb_sql)
         return fail_sqlite("DB_TX_FAILED", err_c)
     end
     return r1, r2
