@@ -11,6 +11,13 @@ AccountDB.__index = AccountDB
 AccountDB.APP_ID = 0x45534A41 -- "ESJA"
 AccountDB.SCHEMA_VERSION = 1
 
+-- Typed methods callable directly on an account SqlStore (see infra/sql_store.lua).
+AccountDB.STORE_METHODS = {
+    getProgress = true, saveProgress = true, listProgressBookIds = true, recordReading = true,
+    getOutbox = true, saveOutbox = true, clearOutbox = true, listOutboxBookIds = true,
+    getSyncBase = true, saveSyncBase = true, saveSyncBaseIfIdle = true, confirmSync = true,
+}
+
 local SCHEMA_SQL = [[
 CREATE TABLE IF NOT EXISTS kv (
     key        TEXT PRIMARY KEY,
@@ -819,6 +826,75 @@ function AccountDB:getSyncBase(book_id)
     )
     if err or not row then return nil, err end
     return {book_id = row[1], fingerprint = row[2], chapter_key = row[3], precision = row[4], confirmed_at = row[5]}
+end
+
+local function id_list(rows)
+    local out = {}
+    for i = 1, #rows do out[i] = rows[i][1] end
+    return out
+end
+
+function AccountDB:listProgressBookIds()
+    local rows, err = self.db:queryAll("SELECT book_id FROM progress ORDER BY book_id;", {})
+    if not rows then return nil, err end
+    return id_list(rows)
+end
+
+function AccountDB:listOutboxBookIds()
+    local rows, err = self.db:queryAll("SELECT book_id FROM sync_outbox ORDER BY book_id;", {})
+    if not rows then return nil, err end
+    return id_list(rows)
+end
+
+-- Record one reading observation atomically: the next local_seq is derived from the stored progress
+-- and the intent from the stored sync base, inside the same write transaction, so a concurrent
+-- save cannot interleave. make_intent(progress, base) returns the outbox row (or nil for none).
+function AccountDB:recordReading(position, make_intent)
+    return self.db:transaction(function()
+        local old, oe = self:getProgress(position.book_id)
+        if oe then return nil, oe end
+        local base, be = self:getSyncBase(position.book_id)
+        if be then return nil, be end
+        local p = {}
+        for k, v in pairs(position) do p[k] = v end
+        p.local_seq = tonumber(position.local_seq) or ((old and tonumber(old.local_seq) or 0) + 1)
+        local ok, se = self:saveProgress(p, make_intent and make_intent(p, base or {}) or nil)
+        if not ok then return nil, se end
+        return p
+    end)
+end
+
+-- Adopt `base` and clear the outbox in one transaction. With `expected`, only when the pending
+-- outbox is still that exact intent (same local_seq and chapter); returns false when it changed.
+function AccountDB:confirmSync(book_id, base, expected)
+    return self.db:transaction(function()
+        if expected then
+            local cur, ce = self:getOutbox(book_id)
+            if ce then return nil, ce end
+            if not cur or cur.local_seq ~= expected.local_seq or cur.chapter_key ~= expected.chapter_key then
+                return false
+            end
+        end
+        local row = {book_id = book_id}
+        for k, v in pairs(base) do row[k] = v end
+        local ok, e = self:saveSyncBase(row)
+        if not ok then return nil, e end
+        ok, e = self:clearOutbox(book_id)
+        if not ok then return nil, e end
+        return true
+    end)
+end
+
+-- Record a common base only while nothing is pending; returns false if an outbox exists.
+function AccountDB:saveSyncBaseIfIdle(base)
+    return self.db:transaction(function()
+        local cur, ce = self:getOutbox(base.book_id)
+        if ce then return nil, ce end
+        if cur then return false end
+        local ok, e = self:saveSyncBase(base)
+        if not ok then return nil, e end
+        return true
+    end)
 end
 
 -- Page cache, search history, seen updates

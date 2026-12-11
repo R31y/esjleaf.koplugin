@@ -119,12 +119,7 @@ return function(t)
 
         -- A configured port's write denial holds on the reading-triggered syncBook path too:
         -- zero writes, and the local outbox stays intact.
-        local mem = {}
-        local mstore = {
-            get = function(_, k, d) local v = mem[k]; if v == nil then return d end; return v end,
-            put = function(_, k, v) mem[k] = v; return true end,
-            remove = function(_, k) mem[k] = nil; return true end,
-        }
+        local mstore = require("spec.helpers.memory_store").new()
         local writes, reads = 0, 0
         local denying = {
             capabilities = function() return {progress = {can_write = false}} end,
@@ -146,7 +141,7 @@ return function(t)
         t.eq(serr.code, "SYNC_UNVERIFIED")
         t.eq(writes, 0)
         t.eq(reads, 1)
-        t.ok(mem["outbox/42"] ~= nil)
+        t.ok(mstore:getOutbox("42") ~= nil)
 
         -- Incomplete backend adapter rejected by DataSource.validate.
         local ok_bad = pcall(DataSource.validate, {sourceId = function() return "bad" end, capabilities = function() return {} end})

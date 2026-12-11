@@ -8,13 +8,25 @@
 --
 -- Secrets: keys under `secret_prefixes` are delegated to a file Store, whose remove() deletes every
 -- copy. SQLite would keep deleted rows in free pages, so authentication material never enters it.
+--
+-- Typed repository methods (getProgress, recordReading, ...) are called straight on the store:
+-- `store:getProgress(id)` runs AccountDB:getProgress through the same per-process connection,
+-- retirement check and error translation as get/put. Only names listed in `opts.methods` resolve.
+local Db = require("esjzone.infra.db")
 local Errors = require("esjzone.domain.errors")
 local Util = require("esjzone.domain.util")
 local JsonFast = require("esjzone.infra.json_fast")
 local PosixIpc = require("esjzone.worker.posix_ipc")
 
 local SqlStore = {}
-SqlStore.__index = SqlStore
+SqlStore.__index = function(self, name)
+    local method = SqlStore[name]
+    if method ~= nil then return method end
+    local allowed = rawget(self, "methods")
+    if type(name) == "string" and allowed and allowed[name] then
+        return function(store, ...) return store:_call(name, ...) end
+    end
+end
 
 local MAX_BYTES = 4 * 1024 * 1024
 
@@ -27,6 +39,17 @@ local function storage_error(default_code, e, fallback)
     return nil, Errors.new(default_code, message)
 end
 
+-- Database-layer codes become storage codes; domain codes (ACCOUNT_MISMATCH, NOT_FOUND, ...) pass.
+local DB_CODES = {DB_READ_FAILED = "STORAGE_READ", DB_WRITE_FAILED = "STORAGE_WRITE", DB_TX_FAILED = "STORAGE_WRITE",
+    DB_EXEC_FAILED = "STORAGE_WRITE", DB_READONLY = "STORAGE_WRITE", DB_BUSY = "STORAGE_BUSY", DISK_FULL = "DISK_FULL",
+    INVALID_BIND = "STORAGE_INVALID", BLOB_CONSUMED = "STORAGE_INVALID"}
+local function translate(e)
+    if type(e) ~= "table" then return nil, Errors.new("STORAGE_READ", tostring(e)) end
+    local mapped = DB_CODES[e.code]
+    if mapped then return storage_error(mapped, e, mapped) end
+    return nil, e
+end
+
 function SqlStore.new(opts)
     assert(type(opts.open) == "function", "SqlStore needs an open() repository factory")
     assert(type(opts.root) == "string" and #opts.root > 0, "SqlStore root required")
@@ -36,6 +59,7 @@ function SqlStore.new(opts)
         secrets = opts.secrets,
         secret_prefixes = opts.secret_prefixes or {},
         max_bytes = opts.max_bytes or MAX_BYTES,
+        methods = opts.methods,
         _repo = nil,
         _pid = nil,
     }, SqlStore)
@@ -64,6 +88,21 @@ function SqlStore:repository()
     end
     self._repo, self._pid = repo, pid
     return repo
+end
+
+-- Run one typed repository method. Results pass through unchanged; a nil result with an error
+-- table is translated, and a raised error (e.g. a lock surfaced as an exception) is classified.
+function SqlStore:_call(name, ...)
+    local repo, re = self:repository(); if not repo then return nil, re end
+    local fn = repo[name]
+    if type(fn) ~= "function" then return nil, Errors.new("STORAGE_INVALID", "未知存储操作：" .. tostring(name)) end
+    local results = {pcall(fn, repo, ...)}
+    if not results[1] then
+        local _, classified = Db._failSqlite("DB_EXEC_FAILED", results[2])
+        return translate(classified)
+    end
+    if results[2] == nil and results[3] ~= nil then return translate(results[3]) end
+    return unpack(results, 2, table.maxn(results))
 end
 
 function SqlStore:close()

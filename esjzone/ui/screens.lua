@@ -746,7 +746,7 @@ function Screens:detail(book,fallback,refresh)
 end
 function Screens:localProgress(book)
     local store=self.app:accountStore()
-    local progress=store and store:get("progress/"..book.book_id)
+    local progress=store and store:getProgress(book.book_id)
     if not progress then return nil end
     for _,entry in ipairs(book.entries or {}) do
         if entry.chapter_key==progress.chapter_key then return entry,progress end
@@ -780,7 +780,7 @@ function Screens:continueLocal(book)
     local store=self.app:accountStore()
     if store then
         local publications=store:get("publications/index",{}) or {}
-        local progress=store:get("progress/"..book.book_id)
+        local progress=store:getProgress(book.book_id)
         local chosen
         for _,pub in ipairs(publications) do
             if pub.book_id==book.book_id then

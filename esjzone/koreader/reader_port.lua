@@ -6,9 +6,6 @@ ReaderPort.CAPTURE_RETRIES = 6
 local pending_open = {}
 local pending_open_seq = 0
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
-local function safe(value)
-    return (tostring(value):gsub("[^%w_-]", function(c) return string.format("_%02x", c:byte()) end))
-end
 local function ui_manager() return require("ui/uimanager") end
 local function positionAtBoundary(reader,options)
     if not options or not reader.rolling then return false end
@@ -213,7 +210,7 @@ function ReaderPort:_notice(message)
 end
 function ReaderPort:_restoreProgress(ui)
     if not self.publication or not ui.document or not ui.rolling then return end
-    local old, oe = self.store:get("progress/" .. safe(self.publication.book_id))
+    local old, oe = self.store:getProgress(self.publication.book_id)
     if oe then return nil, oe end
     if not old or old.publication_revision == self.publication.revision then return end
     local index, entry
@@ -337,14 +334,16 @@ function ReaderPort:save(ui)
     ui = ui or self.ui
     local position = self:_position(ui, self:_xpointer(ui))
     if not position then return false end
-    local store_key = "progress/" .. safe(position.book_id)
-    local old, oe = self.store:get(store_key, {})
-    if not old then return nil,oe end
+    local old, oe = self.store:getProgress(position.book_id)
+    if oe then return nil, oe end
+    old = old or {}
     local unchanged = old.xpointer == position.xpointer and old.chapter_key == position.chapter_key
         and old.content_revision == position.content_revision and old.publication_revision == position.publication_revision
     position.local_seq = (old.local_seq or 0) + (unchanged and 0 or 1)
+    -- Unchanged position: nothing to write (suspend and periodic saves stay read-only).
+    if unchanged and old.local_seq then return position end
     -- No network and no implicit new reading event here.
-    local saved, e = self.store:put(store_key, position)
+    local saved, e = self.store:saveProgress(position)
     if not saved then return nil, e end
     return position
 end

@@ -67,6 +67,11 @@ return function(t)
                 end
                 table.sort(ids); return ids
             end
+            -- Typed reads over the same fixture map (outbox/<id>, progress/<id>).
+            store.getOutbox=function(_,id) return values["outbox/"..id] end
+            store.getProgress=function(_,id) return values["progress/"..id] end
+            store.listOutboxBookIds=function(self) return self:keys("outbox/") end
+            store.listProgressBookIds=function(self) return self:keys("progress/") end
             local requested,observations,worker_calls,events,notices={},0,0,{},0
             local after_request
             local sync={observe=function() observations=observations+1; return true end,

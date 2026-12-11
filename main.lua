@@ -566,7 +566,8 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
     end
     -- Reading records outlive deleted downloads, so enumerate them from the account store.
     for _,kind in ipairs(overwrite_local and {"progress","outbox"} or {"outbox"}) do
-        local names,ke=services.store:keys(kind.."/")
+        local names,ke
+        if kind=="progress" then names,ke=services.store:listProgressBookIds() else names,ke=services.store:listOutboxBookIds() end
         if not names then if explicit then self.screens:error(ke) end; return end
         for _,name in ipairs(names) do add(name) end
     end
@@ -574,7 +575,8 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
     table.sort(ids)
     local pending={}
     for _,id in ipairs(ids) do
-        local intent,ie=services.store:get((overwrite_local and "progress/" or "outbox/")..id)
+        local intent,ie
+        if overwrite_local then intent,ie=services.store:getProgress(id) else intent,ie=services.store:getOutbox(id) end
         if ie then if explicit then self.screens:error(ie) end; return end
         if intent and (explicit or self:canAutoSync(id)) then pending[#pending+1]=id end
     end

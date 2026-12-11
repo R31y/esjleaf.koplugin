@@ -472,4 +472,47 @@ end)()
     roomy:close(); tight:close()
 end)()
 
-print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, JSON depth boundary, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), read size limit, retired stores stay closed")
+;(function() -- 7. Typed progress/sync methods through the account SqlStore
+    local App = require("esjzone.services.application")
+    local store = App.accountStoreFor(evidence .. "/typed", "acct-s")
+    assert(store.getProgress and store.recordReading and store.nonexistentMethod == nil)
+    assert(store:getProgress("5") == nil and store:getOutbox("5") == nil)
+    local make = function(p, base)
+        return {book_id = p.book_id, event_id = "e" .. p.local_seq, account_key = "acct-s", session_generation = 1,
+            chapter_key = p.chapter_key, local_seq = p.local_seq, base_remote_fingerprint = base.fingerprint}
+    end
+    -- local_seq derives from the stored progress, and progress + intent commit together.
+    assert(store:saveProgress({book_id = "5", chapter_key = "/forum/5/1.html", local_seq = 4}))
+    local p = assert(store:recordReading({book_id = "5", chapter_key = "/forum/5/2.html"}, make))
+    assert(p.local_seq == 5 and store:getProgress("5").local_seq == 5 and store:getOutbox("5").local_seq == 5)
+    -- A failing intent (foreign account) rolls the progress write back too.
+    local bad_ok, bad_err = store:recordReading({book_id = "5", chapter_key = "/forum/5/3.html"}, function(q)
+        return {book_id = q.book_id, event_id = "x", account_key = "acct-other", chapter_key = q.chapter_key, local_seq = q.local_seq}
+    end)
+    assert(bad_ok == nil and bad_err.code == "ACCOUNT_MISMATCH")
+    assert(store:getProgress("5").chapter_key == "/forum/5/2.html", "progress must roll back with its intent")
+    -- confirmSync clears only the exact intent it confirmed.
+    local stale = assert(store:getOutbox("5")); stale.local_seq = 4
+    assert(store:confirmSync("5", {fingerprint = "f", chapter_key = "/forum/5/2.html"}, stale) == false)
+    assert(store:getOutbox("5") ~= nil and store:getSyncBase("5") == nil)
+    assert(store:saveSyncBaseIfIdle({book_id = "5", fingerprint = "g", chapter_key = "/forum/5/1.html"}) == false)
+    assert(store:confirmSync("5", {fingerprint = "f", chapter_key = "/forum/5/2.html"}, store:getOutbox("5")) == true)
+    assert(store:getOutbox("5") == nil and store:getSyncBase("5").fingerprint == "f")
+    assert(store:saveSyncBaseIfIdle({book_id = "5", fingerprint = "g", chapter_key = "/forum/5/1.html"}) == true)
+    assert(table.concat(assert(store:listProgressBookIds()), ",") == "5" and #assert(store:listOutboxBookIds()) == 0)
+    -- Repository errors are translated; a retired store refuses typed calls without reopening.
+    local repo = assert(store:repository())
+    local real = repo.getProgress
+    repo.getProgress = function() return nil, {code = "DB_BUSY", message = "locked", retryable = true} end
+    local bv, be = store:getProgress("5")
+    assert(bv == nil and be.code == "STORAGE_BUSY" and be.retryable == true)
+    repo.getProgress = function() error("ljsqlite3[busy] database is locked", 0) end
+    bv, be = store:getProgress("5")
+    assert(bv == nil and be.code == "STORAGE_BUSY", "a raised lock error is classified: " .. tostring(be and be.code))
+    repo.getProgress = real
+    store:retire()
+    local rv, re = store:getProgress("5")
+    assert(rv == nil and re.code == "ACCOUNT_CHANGED")
+end)()
+
+print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, JSON depth boundary, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), read size limit, retired stores stay closed, typed progress/sync atomicity and error translation")

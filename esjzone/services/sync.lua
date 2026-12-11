@@ -5,7 +5,6 @@ function Sync.new(opts)
     assert(opts.store and (opts.data_source or opts.client) and opts.account_key,"Sync ports/account required")
     return setmetatable({store=opts.store,data_source=opts.data_source,client=opts.client,account_key=opts.account_key,generation=opts.generation or 0},Sync)
 end
-function Sync._key(_,kind,id) return kind.."/"..tostring(id) end
 -- Returns snapshot, or (nil, true) when no identity source exists at all (pure legacy fakes).
 -- A configured DataSource is authoritative: its snapshot is required and never bypassed.
 function Sync:_snapshot()
@@ -43,17 +42,13 @@ function Sync:observe(position)
     local bound,binding_error=self:_checkAccount(true); if not bound then return nil,binding_error end
     if type(position)~="table" or not tostring(position.book_id or ""):match("^%d+$")
         or not tostring(position.chapter_key or ""):match("^/forum/%d+/%d+%.html$") then return err("INVALID_PROGRESS","無效閱讀位置") end
-    local old,oe=self.store:get(self:_key("progress",position.book_id),{}); if not old then return nil,oe end
-    local local_seq=tonumber(position.local_seq) or ((tonumber(old.local_seq) or 0)+1)
-    local p={}; for k,v in pairs(position) do p[k]=v end; p.local_seq=local_seq
-    local ok,e=self.store:put(self:_key("progress",position.book_id),p); if not ok then return nil,e end
-    local base,be=self.store:get(self:_key("sync-base",position.book_id),{}); if not base then return nil,be end
-    local intent={event_id=self.account_key..":"..tostring(position.book_id)..":"..local_seq,
-        account_key=self.account_key,session_generation=self.generation,book_id=position.book_id,
-        chapter_key=position.chapter_key,source_url=position.source_url,local_seq=local_seq,
-        base_remote_fingerprint=base.fingerprint,status="pending",attempts=0}
-    ok,e=self.store:put(self:_key("outbox",position.book_id),intent); if not ok then return nil,e end
-    return p
+    -- Progress and its outbox intent are written in one transaction with the derived local_seq.
+    return self.store:recordReading(position,function(p,base)
+        return {event_id=self.account_key..":"..tostring(p.book_id)..":"..p.local_seq,
+            account_key=self.account_key,session_generation=self.generation,book_id=p.book_id,
+            chapter_key=p.chapter_key,source_url=p.source_url,local_seq=p.local_seq,
+            base_remote_fingerprint=base.fingerprint,status="pending",attempts=0}
+    end)
 end
 function Sync:_remote(id)
     local bound,binding_error=self:_checkAccount(); if not bound then return nil,binding_error end
@@ -71,10 +66,11 @@ end
 function Sync:reconcile(id)
     id=tostring(id)
     local bound,binding_error=self:_checkAccount(); if not bound then return nil,binding_error end
-    local intent,ie=self.store:get(self:_key("outbox",id)); if ie then return nil,ie end
+    local intent,ie=self.store:getOutbox(id); if ie then return nil,ie end
     if intent and intent.account_key~=self.account_key then return err("ACCOUNT_CHANGED","不能同步其他帳號的事件") end
     local remote,e=self:_remote(id); if not remote then return nil,e end
-    local base,be=self.store:get(self:_key("sync-base",id),{}); if not base then return nil,be end
+    local base,be=self.store:getSyncBase(id); if be then return nil,be end
+    base=base or {}
     if not intent then
         return {state=(base.fingerprint and remote.fingerprint~=base.fingerprint and not remote.missing) and "remote_changed" or "idle",remote=remote}
     end
@@ -96,7 +92,7 @@ function Sync:syncBook(id)
     local intent=state.intent
     if state.state=="upload" then
         local bound,binding_error=self:_checkAccount(); if not bound then return nil,binding_error end
-        local pending,pe=self.store:get(self:_key("outbox",id)); if pe then return nil,pe end
+        local pending,pe=self.store:getOutbox(id); if pe then return nil,pe end
         if not pending or pending.local_seq~=intent.local_seq or pending.chapter_key~=intent.chapter_key then
             return {state="pending",remote=state.remote}
         end
@@ -113,29 +109,32 @@ function Sync:syncBook(id)
         end
         state.remote=remote
     end
-    local latest,le=self.store:get(self:_key("outbox",id)); if le then return nil,le end
-    if not latest or latest.local_seq~=intent.local_seq or latest.chapter_key~=intent.chapter_key then return {state="pending",remote=state.remote} end
-    local ok,se=self.store:put(self:_key("sync-base",id),{fingerprint=intent.chapter_key,chapter_key=intent.chapter_key,confirmed_at=os.time(),precision="chapter"})
-    if not ok then return nil,se end
-    ok,se=self.store:remove(self:_key("outbox",id)); if not ok then return nil,se end
+    -- New base and outbox removal commit together, and only if the outbox is still this intent.
+    local confirmed,ce=self.store:confirmSync(id,{fingerprint=intent.chapter_key,chapter_key=intent.chapter_key,
+        confirmed_at=os.time(),precision="chapter"},intent)
+    if ce then return nil,ce end
+    if not confirmed then return {state="pending",remote=state.remote} end
     return {state="synced",precision="chapter",remote=state.remote}
 end
 function Sync:acceptRemote(id,remote)
     local bound,binding_error=self:_checkAccount(); if not bound then return nil,binding_error end
     id=tostring(id)
     if not remote or remote.book_id~=id or not remote.chapter_key then return err("INVALID_PROGRESS","無法確認網站章節") end
-    local _,pending_error=self.store:get(self:_key("outbox",id)); if pending_error then return nil,pending_error end
-    local ok,e=self.store:put(self:_key("sync-base",id),{fingerprint=remote.chapter_key,chapter_key=remote.chapter_key,precision="chapter"})
+    local _,pending_error=self.store:getOutbox(id); if pending_error then return nil,pending_error end
+    local ok,e=self.store:confirmSync(id,{fingerprint=remote.chapter_key,chapter_key=remote.chapter_key,precision="chapter"})
     if not ok then return nil,e end
-    return self.store:remove(self:_key("outbox",id))
+    return true
 end
 function Sync:recordBase(id,remote)
     local bound,binding_error=self:_checkAccount(); if not bound then return nil,binding_error end
     id=tostring(id)
-    local pending,pe=self.store:get(self:_key("outbox",id)); if pe then return nil,pe end
+    local pending,pe=self.store:getOutbox(id); if pe then return nil,pe end
     if pending then return {state="pending"} end
     if not remote or remote.book_id~=id or not remote.chapter_key then return {state="unknown"} end
-    return self.store:put(self:_key("sync-base",id),{fingerprint=remote.chapter_key,chapter_key=remote.chapter_key,precision="chapter"})
+    local saved,se=self.store:saveSyncBaseIfIdle({book_id=id,fingerprint=remote.chapter_key,chapter_key=remote.chapter_key,precision="chapter"})
+    if se then return nil,se end
+    if not saved then return {state="pending"} end
+    return true
 end
 -- Signed-in chapter fetches move 最後觀看 themselves; adopt that state as the
 -- base only when the site now points exactly at the chapter we fetched.
@@ -144,7 +143,7 @@ function Sync:adoptFetch(id,chapter_key)
     id=tostring(id)
     local remote,e=self:_remote(id); if not remote then return nil,e end
     if remote.missing or remote.chapter_key~=chapter_key then return {state="unchanged"} end
-    return self.store:put(self:_key("sync-base",id),{fingerprint=remote.fingerprint or remote.chapter_key,chapter_key=remote.chapter_key,precision="chapter"})
+    return self.store:saveSyncBase({book_id=id,fingerprint=remote.fingerprint or remote.chapter_key,chapter_key=remote.chapter_key,precision="chapter"})
 end
 function Sync:remoteHistory(id) return self:_remote(tostring(id)) end
 -- Explicit overwrite can resend a saved position after its old outbox was
@@ -152,17 +151,17 @@ function Sync:remoteHistory(id) return self:_remote(tostring(id)) end
 function Sync:queueLocal(id)
     local bound,binding_error=self:_checkAccount(); if not bound then return nil,binding_error end
     id=tostring(id)
-    local position,pe=self.store:get(self:_key("progress",id)); if pe then return nil,pe end
+    local position,pe=self.store:getProgress(id); if pe then return nil,pe end
     if not position then return err("NO_LOCAL_PROGRESS","这本书还没有本机阅读记录") end
     if not id:match("^%d+$") or tostring(position.book_id)~=id
         or not tostring(position.chapter_key or ""):match("^/forum/%d+/%d+%.html$") then
         return err("INVALID_PROGRESS","无效的本机阅读记录")
     end
-    local pending,ie=self.store:get(self:_key("outbox",id)); if ie then return nil,ie end
+    local pending,ie=self.store:getOutbox(id); if ie then return nil,ie end
     if pending and pending.account_key~=self.account_key then return err("ACCOUNT_CHANGED","不能同步其他账号的事件") end
     local seq=tonumber(position.local_seq) or 0
     if pending and (tonumber(pending.local_seq) or 0)>seq then return true end
-    return self.store:put(self:_key("outbox",id),{event_id=self.account_key..":"..id..":"..seq,
+    return self.store:saveOutbox({event_id=self.account_key..":"..id..":"..seq,
         account_key=self.account_key,session_generation=self.generation,book_id=id,
         chapter_key=position.chapter_key,source_url=position.chapter_key,local_seq=seq,status="pending",attempts=0})
 end
@@ -173,9 +172,9 @@ end
 function Sync:rebindPending(id)
     local bound,binding_error=self:_checkAccount(); if not bound then return nil,binding_error end
     id=tostring(id)
-    local intent,ie=self.store:get(self:_key("outbox",id)); if ie then return nil,ie end; if not intent then return {state="idle"} end
+    local intent,ie=self.store:getOutbox(id); if ie then return nil,ie end; if not intent then return {state="idle"} end
     if intent.account_key~=self.account_key then return err("ACCOUNT_CHANGED","不能綁定其他帳號的事件") end
     intent.session_generation=self.generation
-    return self.store:put(self:_key("outbox",id),intent)
+    return self.store:saveOutbox(intent)
 end
 return Sync

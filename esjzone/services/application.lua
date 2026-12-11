@@ -18,7 +18,7 @@ end
 function App.accountStoreFor(root,key)
     local AccountDB=require("esjzone.infra.account_db")
     local account_root=root.."/accounts/"..key
-    return SqlStore.new{root=account_root,
+    return SqlStore.new{root=account_root,methods=AccountDB.STORE_METHODS,
         open=function() return AccountDB.open(account_root.."/account.sqlite3",{account_key=key,busy_timeout_ms=App.BUSY_TIMEOUT_MS}) end}
 end
 function App.new(opts)

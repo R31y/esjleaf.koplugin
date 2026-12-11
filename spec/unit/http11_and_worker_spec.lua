@@ -3,7 +3,6 @@ local Http = require("esjzone.infra.http")
 local Http11 = require("esjzone.infra.http11")
 local Zlib = require("esjzone.infra.zlib_stream")
 local ReaderPort = require("esjzone.koreader.reader_port")
-local Store = require("esjzone.infra.store")
 local lfs = require("lfs")
 
 local function make_mock_env(responses, opts)
@@ -437,9 +436,9 @@ return function(t)
         local tmp = ".work/test-rp-suspend-" .. tostring(os.time()) .. "-" .. tostring(math.random(1000, 9999))
         lfs.mkdir(".work")
         lfs.mkdir(tmp)
-        local store = Store.new{root = tmp, sync = false}
+        local store = require("spec.helpers.memory_store").new{root = tmp}
         -- Seed prior-revision progress BEFORE opening the new revision.
-        assert(store:put("progress/42", {
+        assert(store:saveProgress({
             book_id = "42",
             chapter_key = "/forum/42/1.html",
             content_revision = "cr1",
@@ -491,7 +490,7 @@ return function(t)
         port:observe(fake_ui, "Suspend")
         t.eq(#timers, 0)
         t.eq(port.suppressed, true)
-        local preserved = assert(store:get("progress/42"))
+        local preserved = assert(store:getProgress("42"))
         t.eq(preserved.publication_revision, "r0-old")
 
         -- Device resumes: initial capture re-arms AND restores prior-revision progress cleanly!

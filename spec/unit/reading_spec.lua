@@ -7,10 +7,8 @@ local Reading = require("esjzone.services.reading")
 local Download = require("esjzone.services.download")
 local Reader = require("esjzone.koreader.reader_port")
 local function check(ok, label) assert(ok, label) end
-local function memoryStore()
-    return {data={},get=function(self,k,d) local v=self.data[k]; if v==nil then return d end; return v end,
-        put=function(self,k,v) self.data[k]=v; return true end}
-end
+local MemoryStore=require("spec.helpers.memory_store")
+local function memoryStore() return MemoryStore.new() end
 local tmp = os.getenv("ESJ_TEST_TMP") or ".work/test-reading"
 assert(Epub.mkdir(tmp))
 local run_id = tostring(os.time()) .. "-" .. tostring(math.floor(os.clock()*1000000))
@@ -148,7 +146,7 @@ local notices = {}
 local port = Reader.new{store=port_store,on_intent=function(position) intents[#intents+1]=position end,
     on_notice=function(message) notices[#notices+1]=message end,
     schedule=schedule,unschedule=unschedule,clock=function() return now end}
-check(port:findPublication(pub.epub_path)==one and not port:findPublication(root.."/unrelated.epub"), "only indexed publications attach")
+check(port:findPublication(pub.epub_path).revision=="v1" and not port:findPublication(root.."/unrelated.epub"), "only indexed publications attach")
 port:attach(ui,one); advance(3)
 check(#intents==0, "restore never creates a reading intent")
 port:observe(ui,"PageUpdate"); advance(3)
@@ -159,8 +157,13 @@ advance(2)
 check(#intents==1 and intents[1].chapter_key==entries[1].chapter_key, "actual page movement and dwell creates chapter intent")
 xp="xp-3"; port:observe(ui,"PosUpdate"); advance(3)
 check(#intents==1, "same chapter does not repeatedly sync")
-check(port_store:get("progress/100").xpointer=="xp-3", "local exact pointer still advances")
-local old_seq=port_store:get("progress/100").local_seq
+check(port_store:getProgress("100").xpointer=="xp-3", "local exact pointer still advances")
+-- Saving an unchanged position writes nothing.
+local progress_writes,real_save=0,port_store.saveProgress
+port_store.saveProgress=function(self,...) progress_writes=progress_writes+1; return real_save(self,...) end
+check(port:save(ui) and port:save(ui) and progress_writes==0, "unchanged saves are read-only")
+port_store.saveProgress=real_save
+local old_seq=port_store:getProgress("100").local_seq
 local second_single={book_id="100",revision="single-B",epub_path=pub.epub_path,entries={pub.entries[2]}}
 port.publication=second_single
 local same_xp_other_chapter=assert(port:save(ui))
@@ -170,7 +173,7 @@ port:suppressAutomaticNavigation(function() xp="xp-remote"; port:observe(ui,"Pag
 check(#intents==1, "automatic positioning has no readback loop")
 xp="xp-4"; port:observe(ui,"PageUpdate"); port:observe(ui,"Suspend"); advance(10)
 check(#intents==1, "suspend cancels delayed intent")
-check(port_store:get("progress/100").xpointer=="xp-4", "suspend saves exact local position")
+check(port_store:getProgress("100").xpointer=="xp-4", "suspend saves exact local position")
 port:observe(ui,"Resume"); advance(3)
 check(#intents==1, "resume alone has no reading intent")
 local index = 1
@@ -211,42 +214,42 @@ local migration_ui={document={file=pub.epub_path,
     getTextFromXPointer=function() return "same paragraph" end},
     rolling={getLastProgress=function() return migration_xp end,onGotoXPointer=function(_,value) migration_xp=value end},
     toc={toc={{title="A",xpointer="chapter-A-start"},{title="B",xpointer="chapter-B-start"}},getTocIndexByPage=function() return 1 end}}
-migration_store:put("progress/migration",{chapter_key="stable-A",publication_revision="old",content_revision="unchanged",
+migration_store:saveProgress({book_id="migration",chapter_key="stable-A",publication_revision="old",content_revision="unchanged",
     xpointer="/body/DocFragment[2]/body/p/text().3",paragraph_digest=Epub.digest("same paragraph"),local_seq=7})
 local migration_port=Reader.new{store=migration_store,on_intent=function() error("automatic migration must not sync") end,
     on_notice=function(message) notices[#notices+1]=message end,schedule=schedule,unschedule=unschedule,clock=function() return now end}
 migration_port:attach(migration_ui,newpub); advance(3)
 check(migration_xp=="/body/DocFragment[1]/body/p/text().3" and migration_port.resume_precision=="same-content-xpointer",
     "same content remaps validated native fragment pointer")
-migration_store:put("progress/migration",{chapter_key="stable-B",publication_revision="old",content_revision="changed",
+migration_store:saveProgress({book_id="migration",chapter_key="stable-B",publication_revision="old",content_revision="changed",
     xpointer="old",local_seq=8})
 migration_port:attach(migration_ui,newpub); advance(3)
 check(migration_xp=="chapter-B-start" and migration_port.resume_precision=="chapter-start" and #notices>0,
     "changed content explicitly degrades to stable chapter start")
 migration_port:observe(migration_ui,"CloseDocument")
 local notice_count=#notices
-migration_store:put("progress/migration",{chapter_key="a-different-chapter",publication_revision="another-file"})
+migration_store:saveProgress({book_id="migration",chapter_key="a-different-chapter",publication_revision="another-file"})
 migration_xp="native-saved-position"
 migration_port:attach(migration_ui,newpub); advance(1)
 check(#notices==notice_count and migration_xp=="native-saved-position",
     "normal chapter navigation keeps native position without a false revision warning")
 -- A failed progress read must not unblock saves: the unknown position is restored on retry.
 migration_port:observe(migration_ui,"CloseDocument")
-migration_store:put("progress/migration",{chapter_key="stable-B",publication_revision="old",content_revision="changed",
+migration_store:saveProgress({book_id="migration",chapter_key="stable-B",publication_revision="old",content_revision="changed",
     xpointer="old",local_seq=9})
-local real_get,failed_reads=migration_store.get,1
-migration_store.get=function(self,key,default)
-    if key=="progress/migration" and failed_reads>0 then failed_reads=failed_reads-1; return nil,{code="STORAGE_BUSY",retryable=true} end
-    return real_get(self,key,default)
+local real_get,failed_reads=migration_store.getProgress,1
+migration_store.getProgress=function(self,book_id)
+    if book_id=="migration" and failed_reads>0 then failed_reads=failed_reads-1; return nil,{code="STORAGE_BUSY",retryable=true} end
+    return real_get(self,book_id)
 end
 migration_xp="unrestored-native-position"
 migration_port:attach(migration_ui,newpub); advance(0.2)
 check(migration_port.capture_pending==true and migration_port:save(migration_ui)==false,
     "saves stay blocked after a failed progress read")
-check(migration_store:get("progress/migration").xpointer=="old", "the saved position is not overwritten")
+check(migration_store:getProgress("migration").xpointer=="old", "the saved position is not overwritten")
 advance(3)
 check(migration_xp=="chapter-B-start" and migration_port.capture_pending==false, "restoration is retried and then saves resume")
-migration_store.get=real_get
+migration_store.getProgress=real_get
 migration_port:suspend()
 -- File-backed chapters are processed in bounded chunks by the ZIP writer.
 local fragment_path=root.."/large-fragment.xhtml"
