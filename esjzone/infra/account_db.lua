@@ -1,4 +1,4 @@
--- Per-account v2 SQLite repository (<data>/esjzone/v2/accounts/<account_key>/account.sqlite3).
+-- Per-account SQLite repository (<data>/esjzone/accounts/<account_key>/account.sqlite3).
 -- Single-writer transactional store for logical publications, immutable renditions,
 -- chapter mappings, per-chapter download items, atomic progress+outbox, sync_base,
 -- page cache, search history, and account-scoped seen updates.
@@ -9,7 +9,7 @@ local AccountDB = {}
 AccountDB.__index = AccountDB
 
 AccountDB.APP_ID = 0x45534A41 -- "ESJA"
-AccountDB.SCHEMA_VERSION = 2
+AccountDB.SCHEMA_VERSION = 1
 
 local SCHEMA_SQL = [[
 CREATE TABLE IF NOT EXISTS publications (
@@ -54,13 +54,6 @@ CREATE TABLE IF NOT EXISTS rendition_chapters (
     PRIMARY KEY (rend_id, spine_index)
 );
 CREATE INDEX IF NOT EXISTS idx_rc_chapter ON rendition_chapters(chapter_key);
-
-CREATE TABLE IF NOT EXISTS orphan_publications (
-    epub_path     TEXT PRIMARY KEY,
-    epub_sha256   TEXT NOT NULL,
-    epub_size     INTEGER NOT NULL,
-    discovered_at INTEGER NOT NULL
-);
 
 CREATE TABLE IF NOT EXISTS chapter_blobs_meta (
     book_id          TEXT NOT NULL,
@@ -444,17 +437,6 @@ function AccountDB:listRenditions(book_id, include_archived)
         out[i] = h
     end
     return out
-end
-
-function AccountDB:recordOrphanPublication(epub_path, sha256, size)
-    return self.db:run(
-        "INSERT OR REPLACE INTO orphan_publications(epub_path, epub_sha256, epub_size, discovered_at) VALUES (?, ?, ?, ?);",
-        tostring(epub_path), tostring(sha256), math.floor(size), self.clock()
-    )
-end
-
-function AccountDB:listOrphanPublications()
-    return self.db:queryAll("SELECT epub_path, epub_sha256, epub_size, discovered_at FROM orphan_publications ORDER BY epub_path;", {})
 end
 
 -- Chapter blob metadata

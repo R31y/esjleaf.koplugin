@@ -1,4 +1,4 @@
--- Standalone clean-exec persistent LuaJIT worker for ESJReader v2.
+-- Standalone clean-exec persistent LuaJIT worker for ESJReader.
 -- Launched via: luajit <plugin_root>/esjzone/worker/entry.lua <plugin_root> <koreader_root> <staging_dir> <idle_s> <rss_kb> <cover_slots>
 -- Communicates exclusively on FD 3 (parent->worker) and FD 4 (worker->parent) using
 -- 64 KiB length-prefixed JSON frames. Never opens SDL, UIManager, framebuffer, or writable SQLite.

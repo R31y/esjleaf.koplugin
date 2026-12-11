@@ -1,7 +1,6 @@
--- Global v2 SQLite repository (<data>/esjzone/v2/global.sqlite3).
--- Holds preferences, cover URLs, ZSTD-compressed BB8/RGB cover blobs with LRU eviction,
--- v1 legacy global seen-updates (never misattributed to an account), anonymous cache/search,
--- and the idempotent v1->v2 import ledger.
+-- Global SQLite repository (<data>/esjzone/esjreader.sqlite3).
+-- Holds preferences, the account registry, cover URLs, ZSTD-compressed BB8/RGB cover blobs with
+-- LRU eviction, seen-update markers, and the anonymous (signed-out) search history and page cache.
 local Db = require("esjzone.infra.db")
 local JsonFast = require("esjzone.infra.json_fast")
 
@@ -9,7 +8,7 @@ local GlobalDB = {}
 GlobalDB.__index = GlobalDB
 
 GlobalDB.APP_ID = 0x45534A47 -- "ESJG"
-GlobalDB.SCHEMA_VERSION = 2
+GlobalDB.SCHEMA_VERSION = 1
 
 local SCHEMA_SQL = [[
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -47,10 +46,10 @@ CREATE TABLE IF NOT EXISTS cover_blobs (
     PRIMARY KEY (cover_key, variant)
 );
 CREATE INDEX IF NOT EXISTS idx_cover_blobs_lru ON cover_blobs(last_used_at);
-CREATE TABLE IF NOT EXISTS legacy_seen_updates (
-    book_id     TEXT PRIMARY KEY,
-    value_json  TEXT NOT NULL,
-    imported_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS seen_updates (
+    book_id    TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS anon_search_history (
     ordinal    INTEGER PRIMARY KEY,
@@ -65,14 +64,6 @@ CREATE TABLE IF NOT EXISTS anon_page_cache (
     byte_size  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_anon_cache_time ON anon_page_cache(cached_at);
-CREATE TABLE IF NOT EXISTS import_ledger (
-    profile     TEXT NOT NULL,
-    rel_path    TEXT NOT NULL,
-    sha256      TEXT NOT NULL,
-    status      TEXT NOT NULL,
-    imported_at INTEGER NOT NULL,
-    PRIMARY KEY (profile, rel_path)
-);
 ]]
 
 function GlobalDB.open(path, opts)
@@ -305,18 +296,18 @@ function GlobalDB:evictCoversToBudget(max_bytes, pinned_set)
     return removed
 end
 
--- Legacy v1 global seen updates (never misattributed to a single account)
-function GlobalDB:setLegacySeenUpdate(book_id, value)
+-- Seen-update markers (book_id -> last seen update marker)
+function GlobalDB:setSeenUpdate(book_id, value)
     local raw, ee = JsonFast.encode(value)
     if not raw then return nil, ee end
     return self.db:run(
-        "INSERT OR REPLACE INTO legacy_seen_updates(book_id, value_json, imported_at) VALUES (?, ?, ?);",
+        "INSERT OR REPLACE INTO seen_updates(book_id, value_json, updated_at) VALUES (?, ?, ?);",
         tostring(book_id), raw, self.clock()
     )
 end
 
-function GlobalDB:getLegacySeenUpdates()
-    local rows, err = self.db:queryAll("SELECT book_id, value_json FROM legacy_seen_updates;", {})
+function GlobalDB:getSeenUpdates()
+    local rows, err = self.db:queryAll("SELECT book_id, value_json FROM seen_updates;", {})
     if not rows then return nil, err end
     local out = {}
     for i = 1, #rows do
@@ -377,23 +368,6 @@ function GlobalDB:getAnonCache(cache_key)
     local val, de = JsonFast.decode(row[1])
     if de then return nil, de end
     return {value = val, cached_at = row[2]}
-end
-
--- Idempotent v1->v2 import ledger
-function GlobalDB:recordImport(profile, rel_path, sha256, status)
-    return self.db:run(
-        "INSERT OR REPLACE INTO import_ledger(profile, rel_path, sha256, status, imported_at) VALUES (?, ?, ?, ?, ?);",
-        tostring(profile), tostring(rel_path), tostring(sha256), tostring(status or "imported"), self.clock()
-    )
-end
-
-function GlobalDB:getImportEntry(profile, rel_path)
-    local row, err = self.db:queryOne(
-        "SELECT sha256, status, imported_at FROM import_ledger WHERE profile = ? AND rel_path = ?;",
-        {tostring(profile), tostring(rel_path)}
-    )
-    if err or not row then return nil, err end
-    return {sha256 = row[1], status = row[2], imported_at = row[3]}
 end
 
 function GlobalDB:storageStats()

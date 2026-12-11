@@ -34,8 +34,6 @@ if ok_ffi and ffi and ffi.os == "Linux" then
         "int kill(pid_t pid, int sig);",
         "pid_t waitpid(pid_t pid, int *status, int options);",
         "long sysconf(int name);",
-        "int64_t lseek64(int fd, int64_t offset, int whence);",
-        "char *realpath(const char *path, char *resolved_path);",
     }
     for i = 1, #defs do pcall(ffi.cdef, defs[i]) end
     C = ffi.C
@@ -113,52 +111,6 @@ function PosixIpc.mkdirPrivateExclusive(path)
         return true
     end
     return false, "MKDIR_ERRNO_" .. tostring(ffi.errno())
-end
-
--- Open an existing regular file read-only WITHOUT following a final-component symlink
--- (O_RDONLY|O_NOFOLLOW|O_CLOEXEC). Returns fd and the size observed at open time.
-function PosixIpc.openReadNoFollow(path)
-    if not available then return nil, "UNAVAILABLE" end
-    local flags = bit.bor(0, O_NOFOLLOW, 524288) -- O_RDONLY | O_NOFOLLOW | O_CLOEXEC
-    local fd = tonumber(C.open(path, flags))
-    if fd < 0 then return nil, "OPEN_ERRNO_" .. tostring(ffi.errno()) end
-    local size = C.lseek64(fd, 0, 2) -- SEEK_END
-    if size < 0 or C.lseek64(fd, 0, 0) ~= 0 then
-        C.close(fd)
-        return nil, "NOT_SEEKABLE"
-    end
-    return fd, tonumber(size)
-end
-
--- Absolute canonical path with every symlink resolved, or nil + "ENOENT"/"ERRNO_<n>".
-function PosixIpc.realpath(path)
-    if not available then return nil, "UNAVAILABLE" end
-    local buf = ffi.new("char[4097]")
-    local res = C.realpath(path, buf)
-    if res == nil then
-        local en = ffi.errno()
-        return nil, en == 2 and "ENOENT" or ("ERRNO_" .. tostring(en))
-    end
-    return ffi.string(buf)
-end
-
-function PosixIpc.seekFd(fd, offset)
-    if not available then return false end
-    return C.lseek64(fd, offset, 0) == offset
-end
-
--- Blocking read of up to max_bytes. Returns a non-empty string, "" at EOF,
--- or nil + error on a real I/O error (EINTR is retried).
-function PosixIpc.readFd(fd, max_bytes)
-    if not available then return nil, "UNAVAILABLE" end
-    local buf = ffi.new("uint8_t[?]", max_bytes)
-    while true do
-        local n = tonumber(C.read(fd, buf, max_bytes))
-        if n > 0 then return ffi.string(buf, n) end
-        if n == 0 then return "" end
-        local en = ffi.errno()
-        if en ~= EINTR then return nil, "READ_ERRNO_" .. tostring(en) end
-    end
 end
 
 -- Open a brand-new owner-only (0600) file exclusively (O_CREAT|O_EXCL|O_NOFOLLOW).

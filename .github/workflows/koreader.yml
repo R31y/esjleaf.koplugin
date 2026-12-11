@@ -24,8 +24,8 @@ jobs:
         run: bash scripts/test-koreader.sh native-infra
       - name: Persistent worker bus, Keep-Alive/gzip, and lifecycle
         run: bash scripts/test-koreader.sh worker-bus
-      - name: Single-writer SQLite storage and lossless v1->v2 migration
-        run: bash scripts/test-koreader.sh sqlite-migration
+      - name: Single-writer SQLite storage
+        run: bash scripts/test-koreader.sh sqlite-storage
       - name: Real PluginLoader, ReaderUI and subprocess tests
         run: bash scripts/test-koreader.sh
       - name: Native chapter navigation and preload regression
