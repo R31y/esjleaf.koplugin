@@ -26,7 +26,7 @@ end
 -- Build replacements in a cancellable worker before the parent removes anything.
 -- A multi-chapter EPUB must retain every unselected chapter without network I/O.
 function Download:prepareRemoval(selection)
-    local pubs,e=self.store:get("publications/index",{}); if not pubs then return nil,e end
+    local pubs,e=self.store:listPublications(); if not pubs then return nil,e end
     local jobs,je=self:list(); if not jobs then return nil,je end
     local plan={account_key=self.account_key,index_signature=signature(pubs),jobs_signature=signature(jobs),
         publications={},jobs={},paths={}}
@@ -60,14 +60,15 @@ function Download:prepareRemoval(selection)
 end
 function Download:commitRemoval(plan)
     if plan.account_key~=self.account_key then return failure("ACCOUNT_CHANGED","账号已切换，未删除文件") end
-    local pubs,e=self.store:get("publications/index",{}); if not pubs then return nil,e end
     local jobs,je=self:list(); if not jobs then return nil,je end
-    if signature(pubs)~=plan.index_signature or signature(jobs)~=plan.jobs_signature then
-        return failure("LIBRARY_CHANGED","下载列表已变化，请重新选择")
-    end
-    local ok,se=self.store:put("publications/index",plan.publications); if not ok then return nil,se end
-    ok,se=self.store:put("jobs/index",plan.jobs)
-    if not ok then self.store:put("publications/index",pubs); return nil,se end
+    if signature(jobs)~=plan.jobs_signature then return failure("LIBRARY_CHANGED","下载列表已变化，请重新选择") end
+    -- The library is replaced in one transaction, and only if it is still what the plan saw.
+    local replaced,re=self.store:replacePublications(plan.publications,function(current)
+        return signature(current)==plan.index_signature
+    end)
+    if re then return nil,re end
+    if not replaced then return failure("LIBRARY_CHANGED","下载列表已变化，请重新选择") end
+    local ok,se=self.store:put("jobs/index",plan.jobs); if not ok then return nil,se end
     local kept={}
     for _,pub in ipairs(plan.publications) do kept[pub.epub_path]=true end
     for _,path in ipairs(plan.paths) do

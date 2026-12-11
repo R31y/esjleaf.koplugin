@@ -72,6 +72,11 @@ return function(t)
             store.getProgress=function(_,id) return values["progress/"..id] end
             store.listOutboxBookIds=function(self) return self:keys("outbox/") end
             store.listProgressBookIds=function(self) return self:keys("progress/") end
+            store.listPublicationBookIds=function()
+                local ids={}
+                for _,pub in ipairs(values["publications/index"] or {}) do ids[#ids+1]=pub.book_id end
+                return ids
+            end
             local requested,observations,worker_calls,events,notices={},0,0,{},0
             local after_request
             local sync={observe=function() observations=observations+1; return true end,

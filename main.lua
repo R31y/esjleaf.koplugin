@@ -320,7 +320,7 @@ function ESJ:bindScreens()
     end
     screens.localLibrary=function()
         local services,e=self:services(); if not services then return screens:error(e) end
-        local pubs,err=services.store:get("publications/index",{}); if not pubs then return screens:error(err) end
+        local pubs,err=services.store:listPublications(); if not pubs then return screens:error(err) end
         local books,by_id={},{}
         for _,pub in ipairs(pubs) do
             local id=tostring(pub.book_id)
@@ -554,16 +554,14 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
         return
     end
     local services,e=self:services(); if not services then if explicit then self.screens:error(e) end; return end
-    local publications,pe=services.store:get("publications/index",{})
-    if not publications then if explicit then self.screens:error(pe) end; return end
+    local publication_ids,pe=services.store:listPublicationBookIds()
+    if not publication_ids then if explicit then self.screens:error(pe) end; return end
     local ids,seen={},{}
     local function add(id)
         id=tostring(id)
         if id:match("^%d+$") and not seen[id] and (not book_id or id==tostring(book_id)) then ids[#ids+1]=id; seen[id]=true end
     end
-    for _,publication in ipairs(publications) do
-        add(publication.book_id)
-    end
+    for _,id in ipairs(publication_ids) do add(id) end
     -- Reading records outlive deleted downloads, so enumerate them from the account store.
     for _,kind in ipairs(overwrite_local and {"progress","outbox"} or {"outbox"}) do
         local names,ke

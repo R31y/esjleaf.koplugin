@@ -779,7 +779,7 @@ end
 function Screens:continueLocal(book)
     local store=self.app:accountStore()
     if store then
-        local publications=store:get("publications/index",{}) or {}
+        local publications=store:listPublications(book.book_id) or {}
         local progress=store:getProgress(book.book_id)
         local chosen
         for _,pub in ipairs(publications) do
@@ -825,7 +825,7 @@ end
 function Screens:downloadedKeys(book_id)
     local store=self.app:accountStore()
     local keys={}
-    for _,pub in ipairs(store and store:get("publications/index",{}) or {}) do
+    for _,pub in ipairs(store and store:listPublications(book_id) or {}) do
         if tostring(pub.book_id)==tostring(book_id) then for _,entry in ipairs(pub.entries or {}) do keys[entry.chapter_key]=true end end
     end
     return keys

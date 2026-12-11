@@ -31,9 +31,9 @@ local reading = Reading.new{store=store,client=client,root=root}
 local pub = assert(reading:prepare(book, entries, {defer_commit=true}))
 local fetched_fresh = pub.fresh[entries[1].chapter_key]
 check(calls == 2, "one fetch per chapter")
-check(#store:get("publications/index", {}) == 0, "child does not publish index")
+check(#store:listPublications() == 0, "child does not publish index")
 assert(reading:commit(pub))
-check(#store:get("publications/index", {}) == 1, "parent commits publication")
+check(#store:listPublications() == 1, "parent commits publication")
 local offline = assert(reading:prepare(book, entries, {offline=true}))
 check(fetched_fresh and not offline.fresh[entries[1].chapter_key], "only a network fetch is marked fresh")
 check(offline.epub_path == pub.epub_path and calls == 2, "offline reuses immutable EPUB and cache")
@@ -141,7 +141,7 @@ local port_store = memoryStore()
 local xp = "xp-1"
 local ui = {document={file=pub.epub_path},rolling={getLastProgress=function() return xp end}}
 local one = {book_id="100",revision="v1",epub_path=pub.epub_path,entries={pub.entries[1]}}
-port_store:put("publications/index",{one})
+port_store:commitPublication(one)
 local notices = {}
 local port = Reader.new{store=port_store,on_intent=function(position) intents[#intents+1]=position end,
     on_notice=function(message) notices[#notices+1]=message end,

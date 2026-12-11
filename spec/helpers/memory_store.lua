@@ -101,6 +101,73 @@ function M:saveSyncBase(base)
     return true
 end
 
+-- Chapter cache (chapter_blobs_meta)
+local CHAPTER_FIELDS = {"book_id", "chapter_key", "content_revision", "title", "source_url", "xhtml_path", "assets",
+    "completeness", "updated_at"}
+function M:getChapterBlob(book_id, chapter_key)
+    self.chapters = self.chapters or {}
+    local row = self.chapters[tostring(book_id) .. "\0" .. tostring(chapter_key)]
+    return row and Util.copy(row) or nil
+end
+function M:upsertChapterBlob(meta)
+    self.chapters = self.chapters or {}
+    local row = pick(meta, CHAPTER_FIELDS)
+    row.book_id, row.chapter_key = tostring(meta.book_id), tostring(meta.chapter_key)
+    row.assets = Util.copy(meta.assets or {})
+    row.completeness = row.completeness or "complete"
+    row.updated_at = row.updated_at or self.clock()
+    self.chapters[row.book_id .. "\0" .. row.chapter_key] = row
+    return true
+end
+function M:removeChapterBlob(book_id, chapter_key)
+    if self.chapters then self.chapters[tostring(book_id) .. "\0" .. tostring(chapter_key)] = nil end
+    return true
+end
+
+-- Publications: one record per EPUB file, newest first
+local ENTRY_FIELDS = {"spine_index", "chapter_key", "title", "source_url", "href", "content_revision"}
+local function publication_row(record)
+    local row = {book_id = tostring(record.book_id), title = record.title, revision = record.revision,
+        epub_path = record.epub_path, book_title = record.book_title, author = record.author,
+        source_url = record.source_url, completeness = "complete", entries = {}}
+    for i, entry in ipairs(record.entries or {}) do row.entries[i] = pick(entry, ENTRY_FIELDS) end
+    return row
+end
+function M:listPublications(book_id)
+    local out = {}
+    for _, row in ipairs(self.publications or {}) do
+        if book_id == nil or row.book_id == tostring(book_id) then out[#out + 1] = Util.copy(row) end
+    end
+    return out
+end
+function M:findPublicationByPath(path)
+    for _, row in ipairs(self.publications or {}) do
+        if row.epub_path == path then return Util.copy(row) end
+    end
+end
+function M:listPublicationBookIds()
+    local seen = {}
+    for _, row in ipairs(self.publications or {}) do seen[row.book_id] = true end
+    return sorted_ids(seen)
+end
+function M:commitPublication(record)
+    self.publications = self.publications or {}
+    if self:findPublicationByPath(record.epub_path) then return true end
+    table.insert(self.publications, 1, publication_row(record))
+    return true
+end
+function M:replacePublications(records, check)
+    if check and not check(self:listPublications()) then return false end
+    local next_rows, seen = {}, {}
+    for _, record in ipairs(records) do
+        if not seen[record.epub_path] then
+            next_rows[#next_rows + 1] = publication_row(record); seen[record.epub_path] = true
+        end
+    end
+    self.publications = next_rows
+    return true
+end
+
 function M:recordReading(position, make_intent)
     local old = self:getProgress(position.book_id)
     local base = self:getSyncBase(position.book_id)

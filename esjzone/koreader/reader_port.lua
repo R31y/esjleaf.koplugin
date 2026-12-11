@@ -50,11 +50,7 @@ function ReaderPort.new(options)
 end
 function ReaderPort:findPublication(file)
     if not file then return nil end
-    local items, e = self.store:get("publications/index", {})
-    if not items then return nil, e end
-    for _, publication in ipairs(items) do
-        if publication.epub_path == file then return publication end
-    end
+    return self.store:findPublicationByPath(file)
 end
 function ReaderPort.open(_, publication, options)
     options = options or {}

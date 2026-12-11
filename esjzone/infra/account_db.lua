@@ -4,6 +4,7 @@
 -- page cache, search history, and account-scoped seen updates.
 local Db = require("esjzone.infra.db")
 local JsonFast = require("esjzone.infra.json_fast")
+local Hash = require("esjzone.infra.hash")
 
 local AccountDB = {}
 AccountDB.__index = AccountDB
@@ -16,6 +17,9 @@ AccountDB.STORE_METHODS = {
     getProgress = true, saveProgress = true, listProgressBookIds = true, recordReading = true,
     getOutbox = true, saveOutbox = true, clearOutbox = true, listOutboxBookIds = true,
     getSyncBase = true, saveSyncBase = true, saveSyncBaseIfIdle = true, confirmSync = true,
+    getChapterBlob = true, upsertChapterBlob = true,
+    listPublications = true, findPublicationByPath = true, listPublicationBookIds = true,
+    commitPublication = true, replacePublications = true,
 }
 
 local SCHEMA_SQL = [[
@@ -469,6 +473,107 @@ function AccountDB:listRenditions(book_id, include_archived)
         out[i] = h
     end
     return out
+end
+
+-- Publication records as the services use them: one record per EPUB file (a rendition), with its
+-- chapter entries in spine order. Records are listed newest first.
+local REND_COLUMNS = [[r.rend_id, r.pub_id, r.book_id, r.revision, r.epub_path, r.title, r.book_title, r.author,
+    r.source_url, r.created_at]]
+
+local function short_id(value) return Hash.sha256(value):sub(1, 32) end
+
+local function records_from(self, where, args)
+    local rows, err = self.db:queryAll("SELECT " .. REND_COLUMNS .. " FROM publication_renditions r WHERE r.archived = 0"
+        .. where .. " ORDER BY r.created_at DESC, r.rowid DESC;", args)
+    if not rows then return nil, err end
+    if #rows == 0 then return {} end
+    local chapters, ce = self.db:queryAll([[SELECT c.rend_id, c.spine_index, c.chapter_key, c.title, c.source_url, c.href,
+            c.content_revision FROM rendition_chapters c JOIN publication_renditions r ON r.rend_id = c.rend_id
+            WHERE r.archived = 0]] .. where .. " ORDER BY c.rend_id, c.spine_index;", args)
+    if not chapters then return nil, ce end
+    local by_rend = {}
+    for _, c in ipairs(chapters) do
+        local list = by_rend[c[1]]
+        if not list then list = {}; by_rend[c[1]] = list end
+        list[#list + 1] = {spine_index = c[2], chapter_key = c[3], title = c[4], source_url = c[5], href = c[6],
+            content_revision = c[7]}
+    end
+    local out = {}
+    for i, r in ipairs(rows) do
+        out[i] = {rend_id = r[1], pub_id = r[2], book_id = r[3], revision = r[4], epub_path = r[5], title = r[6],
+            book_title = r[7], author = r[8], source_url = r[9], created_at = r[10], completeness = "complete",
+            entries = by_rend[r[1]] or {}}
+    end
+    return out
+end
+
+function AccountDB:listPublications(book_id)
+    if book_id ~= nil then return records_from(self, " AND r.book_id = ?", {tostring(book_id)}) end
+    return records_from(self, "", {})
+end
+
+function AccountDB:findPublicationByPath(epub_path)
+    local list, err = records_from(self, " AND r.epub_path = ?", {tostring(epub_path)})
+    if not list then return nil, err end
+    return list[1]
+end
+
+function AccountDB:listPublicationBookIds()
+    local rows, err = self.db:queryAll(
+        "SELECT DISTINCT book_id FROM publication_renditions WHERE archived = 0 ORDER BY book_id;", {})
+    if not rows then return nil, err end
+    local out = {}
+    for i = 1, #rows do out[i] = rows[i][1] end
+    return out
+end
+
+-- Register a built EPUB. Idempotent per file path. The logical publication is the book's chapter
+-- selection, so rebuilding the same selection adds a new rendition to the same publication.
+function AccountDB:commitPublication(record)
+    if type(record) ~= "table" or not record.book_id or type(record.epub_path) ~= "string"
+        or type(record.entries) ~= "table" then
+        return nil, {code = "INVALID_PUBLICATION", message = "invalid publication record", retryable = false}
+    end
+    local existing, xe = self.db:queryOne("SELECT rend_id FROM publication_renditions WHERE epub_path = ?;",
+        {record.epub_path})
+    if xe then return nil, xe end
+    if existing then return true end
+    local keys = {tostring(record.book_id)}
+    for i, entry in ipairs(record.entries) do keys[i + 1] = tostring(entry.chapter_key) end
+    return self:upsertPublication(
+        {pub_id = "sel:" .. tostring(record.book_id) .. ":" .. short_id(table.concat(keys, "\n")),
+            book_id = record.book_id, kind = "custom_selection"},
+        {rend_id = "rend:" .. short_id(record.epub_path), revision = tostring(record.revision or ""),
+            epub_path = record.epub_path, title = record.title, book_title = record.book_title, author = record.author,
+            source_url = record.source_url},
+        record.entries)
+end
+
+-- Make the listed records the whole library in one transaction: renditions not listed are removed
+-- (their EPUB files are the caller's to delete), new ones are registered. check(current) guards
+-- against concurrent changes; when it returns false nothing changes and false is returned.
+function AccountDB:replacePublications(records, check)
+    return self.db:transaction(function()
+        local current, le = self:listPublications()
+        if not current then return nil, le end
+        if check and not check(current) then return false end
+        local keep = {}
+        for _, record in ipairs(records) do keep[record.epub_path] = true end
+        for _, old in ipairs(current) do
+            if not keep[old.epub_path] then
+                local ok, e = self.db:run("DELETE FROM publication_renditions WHERE epub_path = ?;", old.epub_path)
+                if not ok then return nil, e end
+            end
+        end
+        for i = #records, 1, -1 do
+            local ok, e = self:commitPublication(records[i])
+            if not ok then return nil, e end
+        end
+        local ok, e = self.db:run(
+            "DELETE FROM publications WHERE pub_id NOT IN (SELECT pub_id FROM publication_renditions);")
+        if not ok then return nil, e end
+        return true
+    end)
 end
 
 -- Chapter blob metadata

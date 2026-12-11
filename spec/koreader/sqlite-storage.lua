@@ -515,4 +515,47 @@ end)()
     assert(rv == nil and re.code == "ACCOUNT_CHANGED")
 end)()
 
-print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, JSON depth boundary, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), read size limit, retired stores stay closed, typed progress/sync atomicity and error translation")
+;(function() -- 8. Publications and chapter cache through the account SqlStore
+    local App = require("esjzone.services.application")
+    local store = App.accountStoreFor(evidence .. "/typed-pubs", "acct-u")
+    local function rec(book, path, keys)
+        local entries = {}
+        for i, k in ipairs(keys) do entries[i] = {chapter_key = k, title = "T" .. i, href = "c" .. i .. ".xhtml",
+            content_revision = "cr" .. i, spine_index = i} end
+        return {book_id = book, revision = "rev-" .. path, epub_path = "/x/" .. path, title = path, book_title = "B" .. book,
+            author = "A", entries = entries, fresh = {ignored = true}}
+    end
+    assert(store:commitPublication(rec("1", "a.epub", {"/forum/1/1.html", "/forum/1/2.html"})))
+    assert(store:commitPublication(rec("2", "b.epub", {"/forum/2/1.html"})))
+    assert(store:commitPublication(rec("1", "a.epub", {"/forum/1/1.html", "/forum/1/2.html"})), "idempotent per path")
+    local all = assert(store:listPublications())
+    assert(#all == 2 and all[1].epub_path == "/x/b.epub" and all[2].epub_path == "/x/a.epub", "newest first")
+    local a = assert(store:findPublicationByPath("/x/a.epub"))
+    assert(a.book_id == "1" and a.book_title == "B1" and a.fresh == nil and a.completeness == "complete")
+    assert(#a.entries == 2 and a.entries[1].chapter_key == "/forum/1/1.html" and a.entries[2].href == "c2.xhtml")
+    assert(store:findPublicationByPath("/x/none.epub") == nil)
+    assert(#assert(store:listPublications("1")) == 1)
+    assert(table.concat(assert(store:listPublicationBookIds()), ",") == "1,2")
+    -- replacePublications: a failed check changes nothing; otherwise the listed set becomes the library.
+    assert(store:replacePublications({}, function() return false end) == false)
+    assert(#assert(store:listPublications()) == 2)
+    local rebuilt = rec("1", "a2.epub", {"/forum/1/1.html"})
+    assert(store:replacePublications({rebuilt, all[1]}, function(cur) return #cur == 2 end) == true)
+    local after = assert(store:listPublications())
+    assert(#after == 2 and store:findPublicationByPath("/x/a.epub") == nil and store:findPublicationByPath("/x/a2.epub"))
+    local repo = assert(store:repository())
+    local orphans = assert(repo.db:queryOne(
+        "SELECT COUNT(*) FROM publications WHERE pub_id NOT IN (SELECT pub_id FROM publication_renditions);", {}))
+    assert(orphans[1] == 0, "publications without renditions are removed")
+    local chapters = assert(repo.db:queryOne("SELECT COUNT(*) FROM rendition_chapters;", {}))
+    assert(chapters[1] == 2, "removed renditions take their chapters with them")
+    -- Chapter cache rows keep their asset list.
+    assert(store:getChapterBlob("1", "/forum/1/1.html") == nil)
+    assert(store:upsertChapterBlob({book_id = "1", chapter_key = "/forum/1/1.html", content_revision = "cr",
+        title = "T", xhtml_path = "/x/c.xhtml", assets = {{name = "i.png", path = "/x/i.png", content_revision = "ar"}}}))
+    local blob = assert(store:getChapterBlob("1", "/forum/1/1.html"))
+    assert(blob.xhtml_path == "/x/c.xhtml" and blob.completeness == "complete" and blob.assets[1].name == "i.png")
+    store:close()
+end)()
+
+print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, JSON depth boundary, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), read size limit, retired stores stay closed, typed progress/sync atomicity and error translation, publications and chapter cache")

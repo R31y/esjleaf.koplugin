@@ -67,11 +67,15 @@ function Reading.new(options)
         epub=options.epub or Epub, reader=options.reader, cover=options.cover, max_image_bytes=8*1024*1024,
         max_image_pixels=40000000}, Reading)
 end
-function Reading.cacheKey(_, book_id, chapter_key)
-    return "books/" .. key(book_id) .. "/chapters/" .. key(chapter_key)
+-- Chapter cache rows live in chapter_blobs_meta; the XHTML and assets stay files under the account.
+function Reading:cacheRecord(book_id, chapter_key)
+    local row, e = self.store:getChapterBlob(book_id, chapter_key)
+    if not row then return nil, e end
+    row.path = row.xhtml_path
+    return row
 end
 function Reading:cached(book_id, chapter_key)
-    local cached, e = self.store:get(self:cacheKey(book_id, chapter_key))
+    local cached, e = self:cacheRecord(book_id, chapter_key)
     if e then return nil, e end
     if cached and cached.path and Epub.exists(cached.path) and cached.completeness == "complete" then
         if Epub.fileDigest(cached.path) ~= cached.content_revision then return nil end
@@ -154,7 +158,10 @@ function Reading:fetch(book, entry, options)
     if not wrote then return nil, we end
     local cached = {chapter_key=entry.chapter_key, source_url=entry.source_url, title=entry.title or content.title,
         book_id=tostring(book.book_id), path=path, content_revision=revision, assets=assets, completeness="complete"}
-    local saved, se = self.store:put(self:cacheKey(book.book_id, entry.chapter_key), cached)
+    local row = {}
+    for k, v in pairs(cached) do row[k] = v end
+    row.xhtml_path = path
+    local saved, se = self.store:upsertChapterBlob(row)
     if not saved then return nil, se end
     -- Marked as fetched from the website now; the stored record stays unmarked.
     local result = {}
@@ -163,16 +170,12 @@ function Reading:fetch(book, entry, options)
     return result
 end
 function Reading:commit(publication)
-    local items, e = self.store:get("publications/index", {})
-    if not items then return nil,e end
-    for _, item in ipairs(items) do if item.epub_path == publication.epub_path then return true end end
-    table.insert(items, 1, publication)
-    return self.store:put("publications/index", items)
+    return self.store:commitPublication(publication)
 end
 -- Only reuse exactly the requested chapter selection. Immutable files and
 -- native sidecars retain their identity even if cover metadata changes later.
 function Reading:ready(book,entries)
-    local items=self.store:get("publications/index",{})
+    local items=self.store:listPublications(book.book_id)
     for _,publication in ipairs(items or {}) do
         local matches=publication.book_id==tostring(book.book_id) and #(publication.entries or {})==#entries
         if matches then
@@ -211,7 +214,7 @@ function Reading:prepare(book, entries, options)
     -- One-chapter files are named after the chapter so they stay distinct in KOReader's history.
     local title = #chapters == 1 and (tostring(book.title) .. " · " .. tostring(chapters[1].title or "")) or book.title
     local revision = Epub.digest(table.concat(revisions, "\n"))
-    local publications, pe = self.store:get("publications/index", {})
+    local publications, pe = self.store:listPublications(book.book_id)
     if not publications then return nil, pe end
     for _, item in ipairs(publications) do
         if item.book_id == tostring(book.book_id) and item.revision == revision and Epub.exists(item.epub_path) then
