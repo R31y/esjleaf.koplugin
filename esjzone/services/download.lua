@@ -13,7 +13,7 @@ function Download:_owned(job)
     end
     return true
 end
-function Download:list() return self.store:get("jobs/index", {}) end
+function Download:list() return self.store:listDownloadJobs() end
 local function signature(value) return Epub.digest(require("esjzone.infra.codec").encode(value)) end
 local function selectedEntries(selection,id,entries)
     local selected=selection[tostring(id)] or {}
@@ -60,15 +60,14 @@ function Download:prepareRemoval(selection)
 end
 function Download:commitRemoval(plan)
     if plan.account_key~=self.account_key then return failure("ACCOUNT_CHANGED","账号已切换，未删除文件") end
-    local jobs,je=self:list(); if not jobs then return nil,je end
-    if signature(jobs)~=plan.jobs_signature then return failure("LIBRARY_CHANGED","下载列表已变化，请重新选择") end
-    -- The library is replaced in one transaction, and only if it is still what the plan saw.
-    local replaced,re=self.store:replacePublications(plan.publications,function(current)
-        return signature(current)==plan.index_signature
+    -- Library and jobs change in one transaction, and only if both are still what the plan saw.
+    local keep_jobs={}
+    for _,job in ipairs(plan.jobs) do keep_jobs[job.job_id]=true end
+    local applied,ae=self.store:applyLibraryRemoval(plan.publications,keep_jobs,function(pubs,jobs)
+        return signature(pubs)==plan.index_signature and signature(jobs)==plan.jobs_signature
     end)
-    if re then return nil,re end
-    if not replaced then return failure("LIBRARY_CHANGED","下载列表已变化，请重新选择") end
-    local ok,se=self.store:put("jobs/index",plan.jobs); if not ok then return nil,se end
+    if ae then return nil,ae end
+    if not applied then return failure("LIBRARY_CHANGED","下载列表已变化，请重新选择") end
     local kept={}
     for _,pub in ipairs(plan.publications) do kept[pub.epub_path]=true end
     for _,path in ipairs(plan.paths) do
@@ -84,20 +83,14 @@ function Download:retain(keep)
     local jobs, e = self:list()
     if not jobs then return nil, e end
     local kept = {}
-    for _, job in ipairs(jobs) do if keep(job) then kept[#kept + 1] = job end end
-    return self.store:put("jobs/index", kept)
+    for _, job in ipairs(jobs) do if keep(job) then kept[job.job_id] = true end end
+    return self.store:retainDownloadJobs(kept)
 end
-function Download:_save(job)
+-- dirty: set of chapter keys whose items changed ({} = job row only, nil = every item).
+function Download:_save(job, dirty)
     local owned, oe=self:_owned(job)
     if not owned then return nil,oe end
-    local jobs, e = self:list()
-    if not jobs then return nil, e end
-    local found = false
-    for i, old in ipairs(jobs) do
-        if old.job_id == job.job_id then jobs[i] = job; found = true; break end
-    end
-    if not found then table.insert(jobs, 1, job) end
-    return self.store:put("jobs/index", jobs)
+    return self.store:saveDownloadJob(job, dirty)
 end
 function Download:enqueue(selection, options)
     options = options or {}
@@ -160,21 +153,21 @@ function Download:pause(value)
     if not job then if e then return nil,e end; return failure("NOT_FOUND", "Download task was not found") end
     local owned, oe=self:_owned(job); if not owned then return nil,oe end
     if job.state ~= "READY" then job.state = "PAUSED" end
-    return self:_save(job)
+    return self:_save(job, {})
 end
 function Download:cancel(value)
     local job, e = locate(self, value)
     if not job then if e then return nil,e end; return failure("NOT_FOUND", "Download task was not found") end
     local owned, oe=self:_owned(job); if not owned then return nil,oe end
     if job.state ~= "READY" then job.state = "CANCELLED_RESUMABLE" end
-    return self:_save(job)
+    return self:_save(job, {})
 end
 function Download:resume(value)
     local job, e = locate(self, value)
     if not job then if e then return nil,e end; return failure("NOT_FOUND", "Download task was not found") end
     local owned, oe=self:_owned(job); if not owned then return nil,oe end
     if job.state ~= "READY" then job.state = "QUEUED"; job.last_error = nil end
-    return self:_save(job)
+    return self:_save(job, {})
 end
 -- One bounded unit of work per invocation. Caller runs it in the cancellable
 -- worker and calls commitStep in the parent. Chapter cache is durable already.
@@ -183,10 +176,15 @@ function Download:step(value, options)
     if not job then if lookup_error then return nil,lookup_error end; return failure("NOT_FOUND", "Download task was not found") end
     local owned, oe=self:_owned(job)
     if not owned then return nil,oe end
+    -- Only the chapters this step touches are rewritten when the parent commits it.
+    job._dirty = {}
     if job.state == "READY" or job.state == "PAUSED" or job.state == "CANCELLED_RESUMABLE" then return job end
     if job.retry_at and os.time() < job.retry_at then job.state="RETRY_WAIT"; return job end
+    -- Chapters already marked complete are skipped without touching their files (O(1) each);
+    -- they are verified once, together, before the EPUB is built.
     for _, entry in ipairs(job.selected_chapters) do
-        if not job.completed[entry.chapter_key] or not self.reading:cached(job.book_id, entry.chapter_key) then
+        if not job.completed[entry.chapter_key] then
+            job._dirty[entry.chapter_key] = true
             job.state = "FETCH_CHAPTERS"
             local fetch_options={}
             for k,v in pairs(options or {}) do fetch_options[k]=v end
@@ -216,6 +214,17 @@ function Download:step(value, options)
             return job
         end
     end
+    local missing = false
+    for _, entry in ipairs(job.selected_chapters) do
+        local cached, ce = self.reading:cached(job.book_id, entry.chapter_key)
+        if ce then return nil, ce end
+        if not cached then
+            job.completed[entry.chapter_key] = nil
+            job._dirty[entry.chapter_key] = true
+            missing = true
+        end
+    end
+    if missing then job.state = "FETCH_CHAPTERS"; return job end
     job.state = "BUILD"
     local publication, e = self.reading:prepare(job.book, job.selected_chapters, {offline=true,defer_commit=true})
     if not publication then job.state = "FAILED"; job.last_error = e and e.code; return job end
@@ -229,6 +238,8 @@ function Download:commitStep(job)
         local saved, e = self.reading:commit(job.publication)
         if not saved then return nil, e end
     end
-    return self:_save(job)
+    local dirty = job._dirty
+    job._dirty = nil
+    return self:_save(job, dirty)
 end
 return Download

@@ -20,6 +20,8 @@ AccountDB.STORE_METHODS = {
     getChapterBlob = true, upsertChapterBlob = true,
     listPublications = true, findPublicationByPath = true, listPublicationBookIds = true,
     commitPublication = true, replacePublications = true,
+    saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
+    applyLibraryRemoval = true,
 }
 
 local SCHEMA_SQL = [[
@@ -99,6 +101,8 @@ CREATE TABLE IF NOT EXISTS download_jobs (
     last_error       TEXT,
     retry_at         INTEGER,
     result_rend_id   TEXT,
+    result_json      TEXT,
+    extra_json       TEXT NOT NULL DEFAULT '{}',
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL
 );
@@ -114,6 +118,7 @@ CREATE TABLE IF NOT EXISTS download_job_items (
     pinned_revision TEXT,
     attempts        INTEGER NOT NULL DEFAULT 0,
     last_error      TEXT,
+    entry_json      TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (job_id, ordinal)
 );
 CREATE INDEX IF NOT EXISTS idx_job_next ON download_job_items(job_id, state, ordinal);
@@ -618,166 +623,181 @@ function AccountDB:getChapterBlob(book_id, chapter_key)
     }
 end
 
--- Download jobs & per-chapter items (uses ON CONFLICT DO UPDATE so state-only updates
--- with items == nil NEVER cascade-delete existing download_job_items!).
-function AccountDB:upsertDownloadJob(job, items)
-    local now = self.clock()
+-- Download jobs. Services work with job objects (selected_chapters, completed/failed/attempts maps);
+-- they are stored as one download_jobs row plus one download_job_items row per chapter, so a step
+-- rewrites only the chapters it touched. Fields without a column travel in extra_json.
+local JOB_COLUMNS = {job_id = true, book_id = true, book = true, dedup_id = true, catalog_revision = true,
+    refresh = true, refresh_generation = true, state = true, image_policy = true, last_error = true, retry_at = true,
+    publication = true, selected_chapters = true, completed = true, failed = true, attempts = true, account_key = true}
+
+local function encode_or_nil(value)
+    if value == nil then return nil end
+    return JsonFast.encode(value)
+end
+
+local function upsert_item(self, job, ordinal, entry)
+    local key = tostring(entry.chapter_key)
+    local revision = job.completed and job.completed[key]
+    local failed = job.failed and job.failed[key]
+    local entry_json, ee = JsonFast.encode(entry)
+    if not entry_json then return nil, ee end
+    return self.db:run([[INSERT INTO download_job_items(job_id, ordinal, chapter_key, title, source_url, state,
+            pinned_revision, attempts, last_error, entry_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(job_id, ordinal) DO UPDATE SET chapter_key = excluded.chapter_key, title = excluded.title,
+            source_url = excluded.source_url, state = excluded.state, pinned_revision = excluded.pinned_revision,
+            attempts = excluded.attempts, last_error = excluded.last_error, entry_json = excluded.entry_json;]],
+        tostring(job.job_id), ordinal, key, tostring(entry.title or key), entry.source_url,
+        revision and "DONE" or (failed and "FAILED" or "PENDING"), revision and tostring(revision) or nil,
+        math.floor(tonumber(job.attempts and job.attempts[key]) or 0), failed and tostring(failed) or nil, entry_json)
+end
+
+-- Save a job. With dirty_keys (a set of chapter keys), only those chapters' items are written;
+-- without it every item is rewritten. The job row is always written.
+function AccountDB:saveDownloadJob(job, dirty_keys)
+    if self.account_key and job.account_key and job.account_key ~= self.account_key then
+        return nil, {code = "ACCOUNT_MISMATCH", message = "download job belongs to another account", retryable = false}
+    end
+    local extra = {}
+    for k, v in pairs(job) do
+        if not JOB_COLUMNS[k] and type(k) == "string" and k:sub(1, 1) ~= "_" then extra[k] = v end
+    end
     local book_json, be = JsonFast.encode(job.book or {})
     if not book_json then return nil, be end
+    local extra_json, xe = JsonFast.encode(extra)
+    if not extra_json then return nil, xe end
+    local result_json, re
+    if job.publication ~= nil then
+        result_json, re = encode_or_nil(job.publication)
+        if not result_json then return nil, re end
+    end
+    local now = self.clock()
     return self.db:transaction(function()
-        local ok1, e1 = self.db:run(
-            [[INSERT INTO download_jobs(
-                job_id, book_id, book_json, pub_kind, volume_key, dedup_id, catalog_revision,
-                refresh, refresh_gen, state, image_policy, last_error, retry_at, result_rend_id,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(job_id) DO UPDATE SET
-                book_id = excluded.book_id,
-                book_json = excluded.book_json,
-                pub_kind = excluded.pub_kind,
-                volume_key = excluded.volume_key,
-                dedup_id = excluded.dedup_id,
-                catalog_revision = excluded.catalog_revision,
-                refresh = excluded.refresh,
-                refresh_gen = excluded.refresh_gen,
-                state = excluded.state,
-                image_policy = excluded.image_policy,
-                last_error = excluded.last_error,
-                retry_at = excluded.retry_at,
-                result_rend_id = excluded.result_rend_id,
-                updated_at = excluded.updated_at;]],
-            tostring(job.job_id),
-            tostring(job.book_id),
-            book_json,
-            tostring(job.pub_kind or "custom_selection"),
-            job.volume_key,
-            tostring(job.dedup_id or job.job_id),
-            job.catalog_revision,
-            job.refresh and 1 or 0,
-            math.floor(job.refresh_gen or 0),
-            tostring(job.state or "QUEUED"),
-            tostring(job.image_policy or "all"),
-            job.last_error,
-            job.retry_at and math.floor(job.retry_at) or nil,
-            job.result_rend_id,
-            math.floor(job.created_at or now),
-            math.floor(job.updated_at or now)
-        )
-        if not ok1 then return nil, e1 end
-
-        if items then
-            local ok2, e2 = self.db:run("DELETE FROM download_job_items WHERE job_id = ?;", tostring(job.job_id))
-            if not ok2 then return nil, e2 end
-            for idx, it in ipairs(items) do
-                local ok3, e3 = self.db:run(
-                    [[INSERT INTO download_job_items(
-                        job_id, ordinal, chapter_key, title, source_url, state, pinned_revision, attempts, last_error
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);]],
-                    tostring(job.job_id),
-                    math.floor(it.ordinal or idx),
-                    tostring(it.chapter_key),
-                    tostring(it.title or it.chapter_key),
-                    it.source_url,
-                    tostring(it.state or "PENDING"),
-                    it.pinned_revision,
-                    math.floor(it.attempts or 0),
-                    it.last_error
-                )
-                if not ok3 then return nil, e3 end
+        local ok, e = self.db:run([[INSERT INTO download_jobs(job_id, book_id, book_json, dedup_id, catalog_revision,
+                refresh, refresh_gen, state, image_policy, last_error, retry_at, result_json, extra_json,
+                created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id) DO UPDATE SET book_id = excluded.book_id, book_json = excluded.book_json,
+                dedup_id = excluded.dedup_id, catalog_revision = excluded.catalog_revision, refresh = excluded.refresh,
+                refresh_gen = excluded.refresh_gen, state = excluded.state, image_policy = excluded.image_policy,
+                last_error = excluded.last_error, retry_at = excluded.retry_at, result_json = excluded.result_json,
+                extra_json = excluded.extra_json, updated_at = excluded.updated_at;]],
+            tostring(job.job_id), tostring(job.book_id), book_json, tostring(job.dedup_id or job.job_id),
+            job.catalog_revision and tostring(job.catalog_revision) or nil, job.refresh and 1 or 0,
+            math.floor(tonumber(job.refresh_generation) or 0), tostring(job.state or "QUEUED"),
+            tostring(job.image_policy or "all"), job.last_error and tostring(job.last_error) or nil,
+            job.retry_at and math.floor(job.retry_at) or nil, result_json, extra_json, now, now)
+        if not ok then return nil, e end
+        local entries = job.selected_chapters or {}
+        if not dirty_keys then
+            ok, e = self.db:run("DELETE FROM download_job_items WHERE job_id = ?;", tostring(job.job_id))
+            if not ok then return nil, e end
+        end
+        for ordinal, entry in ipairs(entries) do
+            if not dirty_keys or dirty_keys[tostring(entry.chapter_key)] then
+                ok, e = upsert_item(self, job, ordinal, entry)
+                if not ok then return nil, e end
             end
         end
         return true
     end)
 end
 
--- Narrow state transition: touches ONLY state/last_error/retry_at/updated_at (and result_rend_id
--- when explicitly provided). Book metadata, refresh settings, and items are never rewritten.
-function AccountDB:updateJobState(job_id, patch)
-    patch = patch or {}
-    if type(patch.state) ~= "string" or #patch.state == 0 then
-        return nil, {code = "INVALID_STATE", message = "下載任務狀態不可為空", retryable = false}
+local function hydrate_jobs(self, rows, items)
+    local by_job = {}
+    for _, it in ipairs(items) do
+        local list = by_job[it[1]]
+        if not list then list = {}; by_job[it[1]] = list end
+        list[#list + 1] = it
     end
-    local ok, err = self.db:run(
-        [[UPDATE download_jobs
-          SET state = ?, last_error = ?, retry_at = ?, updated_at = ?,
-              result_rend_id = COALESCE(?, result_rend_id)
-          WHERE job_id = ?;]],
-        patch.state, patch.last_error,
-        patch.retry_at and math.floor(patch.retry_at) or nil,
-        math.floor(patch.updated_at or self.clock()),
-        patch.result_rend_id, tostring(job_id)
-    )
-    if not ok then return nil, err end
-    local row, re = self.db:queryOne("SELECT changes();", {})
-    if re then return nil, re end
-    if not row or row[1] ~= 1 then
-        return nil, {code = "NOT_FOUND", message = "找不到下載任務：" .. tostring(job_id), retryable = false}
-    end
-    return true
-end
-
-function AccountDB:nextPendingJobItem(job_id)
-    local row, err = self.db:queryOne(
-        [[SELECT ordinal, chapter_key, title, source_url, state, pinned_revision, attempts, last_error
-          FROM download_job_items WHERE job_id = ? AND state IN ('PENDING', 'RETRY_WAIT', 'WAITING_PASSWORD')
-          ORDER BY ordinal ASC LIMIT 1;]],
-        {tostring(job_id)}
-    )
-    if err or not row then return nil, err end
-    return {
-        ordinal = row[1], chapter_key = row[2], title = row[3], source_url = row[4],
-        state = row[5], pinned_revision = row[6], attempts = row[7], last_error = row[8],
-    }
-end
-
-function AccountDB:markJobItemState(job_id, ordinal, state, pinned_revision, last_error)
-    return self.db:run(
-        [[UPDATE download_job_items
-          SET state = ?, pinned_revision = COALESCE(?, pinned_revision),
-              attempts = attempts + 1, last_error = ?
-          WHERE job_id = ? AND ordinal = ?;]],
-        tostring(state), pinned_revision, last_error, tostring(job_id), math.floor(ordinal)
-    )
-end
-
-function AccountDB:listDownloadJobs()
-    local rows, err = self.db:queryAll(
-        [[SELECT job_id, book_id, book_json, pub_kind, volume_key, dedup_id, catalog_revision,
-                 refresh, refresh_gen, state, image_policy, last_error, retry_at, result_rend_id,
-                 created_at, updated_at
-          FROM download_jobs ORDER BY created_at DESC;]], {}
-    )
-    if not rows then return nil, err end
     local out = {}
-    for i = 1, #rows do
-        local r = rows[i]
-        local book, be = JsonFast.decode(r[3])
-        if be then return nil, be end
-        local items, ie = self.db:queryAll(
-            [[SELECT ordinal, chapter_key, title, source_url, state, pinned_revision, attempts, last_error
-              FROM download_job_items WHERE job_id = ? ORDER BY ordinal ASC;]],
-            {r[1]}
-        )
-        if not items then return nil, ie end
-        local list = {}
-        for j = 1, #items do
-            local it = items[j]
-            list[j] = {
-                ordinal = it[1], chapter_key = it[2], title = it[3], source_url = it[4],
-                state = it[5], pinned_revision = it[6], attempts = it[7], last_error = it[8],
-            }
+    for i, r in ipairs(rows) do
+        local job, de = JsonFast.decode(r[13])
+        if de then return nil, de end
+        job = type(job) == "table" and job or {}
+        local book, bde = JsonFast.decode(r[3])
+        if bde then return nil, bde end
+        job.job_id, job.book_id, job.book, job.dedup_id, job.catalog_revision = r[1], r[2], book or {}, r[4], r[5]
+        job.refresh, job.refresh_generation, job.state, job.image_policy = r[6] == 1, r[7], r[8], r[9]
+        job.last_error, job.retry_at, job.account_key = r[10], r[11], self.account_key
+        if r[12] then
+            local pub, pe = JsonFast.decode(r[12])
+            if pe then return nil, pe end
+            job.publication = pub
         end
-        out[i] = {
-            job_id = r[1], book_id = r[2], book = book or {}, pub_kind = r[4], volume_key = r[5],
-            dedup_id = r[6], catalog_revision = r[7], refresh = r[8] == 1, refresh_gen = r[9],
-            state = r[10], image_policy = r[11], last_error = r[12], retry_at = r[13],
-            result_rend_id = r[14], created_at = r[15], updated_at = r[16], items = list,
-        }
+        job.selected_chapters, job.completed, job.failed = {}, {}, {}
+        for _, it in ipairs(by_job[r[1]] or {}) do
+            local entry, ee = JsonFast.decode(it[6])
+            if ee then return nil, ee end
+            job.selected_chapters[#job.selected_chapters + 1] = entry
+            if it[3] == "DONE" then job.completed[it[2]] = it[4] end
+            if it[3] == "FAILED" and it[7] then job.failed[it[2]] = it[7] end
+            if (tonumber(it[5]) or 0) > 0 then
+                job.attempts = job.attempts or {}
+                job.attempts[it[2]] = it[5]
+            end
+        end
+        out[i] = job
     end
     return out
 end
 
--- Atomic progress + optional outbox commit (eliminates crash split between progress and outbox)
+local JOB_SELECT = [[SELECT job_id, book_id, book_json, dedup_id, catalog_revision, refresh, refresh_gen, state,
+    image_policy, last_error, retry_at, result_json, extra_json FROM download_jobs]]
+local ITEM_SELECT = [[SELECT job_id, chapter_key, state, pinned_revision, attempts, entry_json, last_error
+    FROM download_job_items]]
+
+-- Jobs newest first, as the services expect them.
+function AccountDB:listDownloadJobs()
+    local rows, err = self.db:queryAll(JOB_SELECT .. " ORDER BY created_at DESC, rowid DESC;", {})
+    if not rows then return nil, err end
+    if #rows == 0 then return {} end
+    local items, ie = self.db:queryAll(ITEM_SELECT .. " ORDER BY job_id, ordinal;", {})
+    if not items then return nil, ie end
+    return hydrate_jobs(self, rows, items)
+end
+
+function AccountDB:getDownloadJob(job_id)
+    local rows, err = self.db:queryAll(JOB_SELECT .. " WHERE job_id = ?;", {tostring(job_id)})
+    if not rows then return nil, err end
+    if #rows == 0 then return nil end
+    local items, ie = self.db:queryAll(ITEM_SELECT .. " WHERE job_id = ? ORDER BY ordinal;", {tostring(job_id)})
+    if not items then return nil, ie end
+    local jobs, he = hydrate_jobs(self, rows, items)
+    if not jobs then return nil, he end
+    return jobs[1]
+end
+
+-- Delete every job whose id is not in keep_ids (a set). Items go with their job.
+function AccountDB:retainDownloadJobs(keep_ids)
+    return self.db:transaction(function()
+        local rows, err = self.db:queryAll("SELECT job_id FROM download_jobs;", {})
+        if not rows then return nil, err end
+        for _, r in ipairs(rows) do
+            if not keep_ids[r[1]] then
+                local ok, e = self.db:run("DELETE FROM download_jobs WHERE job_id = ?;", r[1])
+                if not ok then return nil, e end
+            end
+        end
+        return true
+    end)
+end
+
+-- Chapter removal in one transaction: re-check the library and jobs with check(pubs, jobs), then
+-- replace the publications and keep only the listed jobs. Returns false if check fails.
+function AccountDB:applyLibraryRemoval(records, keep_job_ids, check)
+    return self.db:transaction(function()
+        local pubs, pe = self:listPublications()
+        if not pubs then return nil, pe end
+        local jobs, je = self:listDownloadJobs()
+        if not jobs then return nil, je end
+        if check and not check(pubs, jobs) then return false end
+        local ok, e = self:replacePublications(records)
+        if not ok then return nil, e end
+        ok, e = self:retainDownloadJobs(keep_job_ids)
+        if not ok then return nil, e end
+        return true
+    end)
+end
+
 function AccountDB:saveProgress(progress, outbox)
     local now = self.clock()
     return self.db:transaction(function()

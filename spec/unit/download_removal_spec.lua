@@ -19,18 +19,19 @@ return function(t)
         assert(Epub.atomicWrite(pub.epub_path..".annotation-test","original annotations"))
         store:saveProgress{book_id="1",chapter_key=entries[1].chapter_key,xpointer="saved"}
         store:saveOutbox{book_id="1",event_id="e",chapter_key=entries[1].chapter_key}
-        store:put("jobs/index",{{book_id="1",selected_chapters=entries},{book_id="2",selected_chapters={entries[1]}}})
+        store:saveDownloadJob{job_id="j2",book_id="2",selected_chapters={entries[1]},completed={},failed={}}
+        store:saveDownloadJob{job_id="j1",book_id="1",selected_chapters=entries,completed={},failed={}}
         client.chapter=function() error("removal must not access the network") end
         return Download.new{store=store,reading=reading,account_key="synthetic"},data,pub,other,entries,store
     end
     t.test("Deleting selected chapters rebuilds a multi-chapter EPUB and preserves other downloads and progress",function()
-        local downloads,data,pub,other,entries,store=fixture()
+        local downloads,_,pub,other,entries,store=fixture()
         local plan=assert(downloads:prepareRemoval({["1"]={[entries[2].chapter_key]=true}}))
         t.ok(Epub.exists(pub.epub_path),"planning must not remove originals")
         t.ok(downloads:commitRemoval(plan)); t.ok(not Epub.exists(pub.epub_path)); t.ok(Epub.exists(other.epub_path))
         t.ok(Epub.exists(pub.epub_path..".annotation-test"))
         t.eq(store:getProgress("1").xpointer,"saved"); t.ok(store:getOutbox("1"))
-        t.eq(#data["jobs/index"],1); t.eq(data["jobs/index"][1].book_id,"2")
+        t.eq(#store:listDownloadJobs(),1); t.eq(store:listDownloadJobs()[1].book_id,"2")
         local remaining=assert(downloads.reading:ready({book_id="1"},{entries[1],entries[3]}))
         t.eq(#remaining.entries,2)
         for _,item in ipairs(store:listPublications()) do
@@ -40,12 +41,12 @@ return function(t)
         t.ok(downloads:commitRemoval(remove_all)); t.eq(#store:listPublications(),1); t.ok(Epub.exists(other.epub_path))
     end)
     t.test("Missing cached remainder, changed indexes and another account cannot delete an original EPUB",function()
-        local downloads,data,pub,_,entries,store=fixture()
+        local downloads,_,pub,_,entries,store=fixture()
         local selection={["1"]={[entries[2].chapter_key]=true}}
         local plan=assert(downloads:prepareRemoval(selection))
         local foreign=Util.copy(plan); foreign.account_key="other"
         local _,e=downloads:commitRemoval(foreign); t.eq(e.code,"ACCOUNT_CHANGED"); t.ok(Epub.exists(pub.epub_path))
-        data["jobs/index"][1].state="PAUSED"
+        local changed=store:listDownloadJobs()[1]; changed.state="PAUSED"; store:saveDownloadJob(changed)
         _,e=downloads:commitRemoval(plan); t.eq(e.code,"LIBRARY_CHANGED"); t.ok(Epub.exists(pub.epub_path))
         store:removeChapterBlob("1",entries[1].chapter_key)
         local missing,me=downloads:prepareRemoval(selection)
@@ -53,15 +54,49 @@ return function(t)
     end)
     t.test("Removing jobs after a failed read writes nothing",function()
         local writes=0
-        local store={get=function() return nil,{code="STORAGE_BUSY",retryable=true} end,
-            put=function() writes=writes+1; return true end}
+        local store={listDownloadJobs=function() return nil,{code="STORAGE_BUSY",retryable=true} end,
+            retainDownloadJobs=function() writes=writes+1; return true end}
         local downloads=Download.new{store=store,reading={root="unused"},account_key="synthetic"}
         local ok,e=downloads:retain(function() return true end)
         t.eq(ok,nil); t.eq(e.code,"STORAGE_BUSY"); t.eq(writes,0)
-        local data={["jobs/index"]={{job_id="a",state="READY"},{job_id="b",state="PAUSED"}}}
-        store={get=function(_,k,d) return Util.copy(data[k] or d) end,put=function(_,k,v) data[k]=Util.copy(v); return true end}
+        store=require("spec.helpers.memory_store").new()
+        store:saveDownloadJob{job_id="b",state="PAUSED"}; store:saveDownloadJob{job_id="a",state="READY"}
         downloads=Download.new{store=store,reading={root="unused"},account_key="synthetic"}
         t.ok(downloads:retain(function(j) return j.state~="READY" end))
-        t.eq(#data["jobs/index"],1); t.eq(data["jobs/index"][1].job_id,"b")
+        t.eq(#store:listDownloadJobs(),1); t.eq(store:listDownloadJobs()[1].job_id,"b")
+    end)
+    t.test("A 100-chapter download fetches each chapter once and verifies the cache once (O(N))",function()
+        local store=require("spec.helpers.memory_store").new()
+        local fetches,verifies,lost=0,0,{}
+        local reading={root="unused",
+            fetch=function(_,_,entry) fetches=fetches+1; lost[entry.chapter_key]=nil; return {content_revision="r"} end,
+            cached=function(_,_,key) verifies=verifies+1; if lost[key] then return nil end; return {path="p"} end,
+            prepare=function(_,book) return {book_id=book.book_id,epub_path="/x/"..book.book_id..".epub",entries={}} end,
+            commit=function() return true end}
+        local downloads=Download.new{store=store,reading=reading,account_key="synthetic"}
+        local entries={}
+        for i=1,100 do entries[i]={chapter_key="/forum/9/"..i..".html",title="C"..i} end
+        local job=assert(downloads:enqueue({book={book_id="9",title="Long"},entries=entries}))
+        local steps=0
+        while job.state~="READY" do
+            job=assert(downloads:step(job)); assert(downloads:commitStep(job)); steps=steps+1
+            assert(steps<=110,"download did not finish")
+        end
+        t.eq(fetches,100); t.eq(verifies,100)
+        -- A chapter whose cache vanished is found by the single pre-build check and fetched again.
+        local stored=store:getDownloadJob(job.job_id)
+        t.eq(stored.state,"READY"); t.eq(stored.completed[entries[50].chapter_key],"r")
+        local again=assert(downloads:enqueue({book={book_id="10",title="Other"},entries=entries}))
+        fetches,verifies=0,0
+        for _=1,100 do again=assert(downloads:step(again)); assert(downloads:commitStep(again)) end
+        t.eq(fetches,100); t.eq(verifies,0)
+        lost[entries[7].chapter_key]=true
+        again=assert(downloads:step(again)); assert(downloads:commitStep(again))
+        t.eq(again.state,"FETCH_CHAPTERS"); t.eq(verifies,100)
+        t.eq(store:getDownloadJob(again.job_id).completed[entries[7].chapter_key],nil)
+        again=assert(downloads:step(again)); assert(downloads:commitStep(again))
+        t.eq(fetches,101)
+        again=assert(downloads:step(again)); assert(downloads:commitStep(again))
+        t.eq(again.state,"READY"); t.eq(verifies,200)
     end)
 end

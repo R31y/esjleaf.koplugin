@@ -144,16 +144,38 @@ end)()
         {rend_id = "r9", revision = "rev9", epub_path = "/tmp/r9.epub", title = "V9"}, {}, "PUBLICATION_CONFLICT")
     assert(#assert(adb:findRenditionByPath("/tmp/r1.epub")).entries == 1)
 
-    -- Job items survive a state-only update, and so do book metadata and the result rendition.
-    assert(adb:upsertDownloadJob({job_id = "j1", book_id = "10", dedup_id = "d1", state = "QUEUED",
-        book = {book_id = "10", title = "書十"}, refresh = true, refresh_gen = 4, result_rend_id = "r1"},
-        {{ordinal = 1, chapter_key = "/forum/10/1.html", title = "Ch1", state = "PENDING"}}))
-    assert(adb:updateJobState("j1", {state = "PAUSED", last_error = "TIMEOUT"}))
-    local j1 = assert(adb:listDownloadJobs())[1]
-    assert(j1.state == "PAUSED" and j1.last_error == "TIMEOUT" and #j1.items == 1)
-    assert(j1.book.title == "書十" and j1.result_rend_id == "r1" and j1.refresh == true and j1.refresh_gen == 4)
-    local miss_ok, miss_err = adb:updateJobState("no-such-job", {state = "PAUSED"})
-    assert(miss_ok == nil and miss_err.code == "NOT_FOUND")
+    -- Download jobs round-trip as job objects; a row-only save keeps every item, a dirty save
+    -- rewrites only the listed chapters, and unmapped fields survive in extra_json.
+    local ch = {{chapter_key = "/forum/10/1.html", title = "Ch1", source_url = "/forum/10/1.html", kind = "chapter"},
+        {chapter_key = "/forum/10/2.html", title = "Ch2"}}
+    local job = {job_id = "j1", book_id = "10", dedup_id = "d1", state = "QUEUED", book = {book_id = "10", title = "書十"},
+        refresh = true, refresh_generation = 4, selected_chapters = ch, completed = {}, failed = {}, blocked = {},
+        last_network = "/forum/10/1.html", account_key = "acct-a", _dirty = {ignored = true}}
+    assert(adb:saveDownloadJob(job))
+    job.completed["/forum/10/1.html"] = "rev1"; job.failed["/forum/10/2.html"] = "TIMEOUT"
+    job.attempts = {["/forum/10/2.html"] = 2}; job.state = "RETRY_WAIT"; job.retry_at = 1234
+    assert(adb:saveDownloadJob(job, {["/forum/10/1.html"] = true}))
+    local j1 = assert(adb:getDownloadJob("j1"))
+    assert(j1.state == "RETRY_WAIT" and j1.retry_at == 1234 and j1.book.title == "書十" and j1.refresh == true)
+    assert(j1.refresh_generation == 4 and j1.last_network == "/forum/10/1.html" and j1._dirty == nil)
+    assert(#j1.selected_chapters == 2 and j1.selected_chapters[1].kind == "chapter" and j1.account_key == "acct-a")
+    assert(j1.completed["/forum/10/1.html"] == "rev1")
+    assert(j1.failed["/forum/10/2.html"] == nil and j1.attempts == nil, "an undirtied item is not rewritten")
+    assert(adb:saveDownloadJob(job, {["/forum/10/2.html"] = true}))
+    j1 = assert(adb:getDownloadJob("j1"))
+    assert(j1.failed["/forum/10/2.html"] == "TIMEOUT" and j1.attempts["/forum/10/2.html"] == 2)
+    job.publication = {epub_path = "/tmp/r1.epub", fresh = {x = true}}; job.state = "READY"
+    assert(adb:saveDownloadJob(job, {}))
+    assert(assert(adb:getDownloadJob("j1")).publication.epub_path == "/tmp/r1.epub")
+    local foreign_ok, foreign_err = adb:saveDownloadJob({job_id = "jx", book_id = "1", account_key = "acct-b"})
+    assert(foreign_ok == nil and foreign_err.code == "ACCOUNT_MISMATCH")
+    assert(adb:saveDownloadJob({job_id = "j2", book_id = "11", selected_chapters = {}, completed = {}, failed = {}}))
+    local listed = assert(adb:listDownloadJobs())
+    assert(#listed == 2 and listed[1].job_id == "j2" and listed[2].job_id == "j1", "newest first")
+    assert(adb:retainDownloadJobs({j1 = true}))
+    assert(#assert(adb:listDownloadJobs()) == 1 and adb:getDownloadJob("j2") == nil)
+    local items = assert(adb.db:queryOne("SELECT COUNT(*) FROM download_job_items;", {}))
+    assert(items[1] == 2)
     assert(adb:saveProgress({book_id = "10", chapter_key = "/forum/10/1.html", local_seq = 1}))
     adb:close()
 

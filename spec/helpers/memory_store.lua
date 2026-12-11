@@ -168,6 +168,47 @@ function M:replacePublications(records, check)
     return true
 end
 
+-- Download jobs, newest first (job objects as the Download service uses them)
+local function job_copy(job)
+    local c = Util.copy(job)
+    c._dirty = nil
+    return c
+end
+function M:saveDownloadJob(job)
+    if self.account_key and job.account_key and job.account_key ~= self.account_key then
+        return nil, {code = "ACCOUNT_MISMATCH", message = "download job belongs to another account", retryable = false}
+    end
+    self.jobs = self.jobs or {}
+    for i, old in ipairs(self.jobs) do
+        if old.job_id == job.job_id then self.jobs[i] = job_copy(job); return true end
+    end
+    table.insert(self.jobs, 1, job_copy(job))
+    return true
+end
+function M:listDownloadJobs()
+    local out = {}
+    for i, job in ipairs(self.jobs or {}) do out[i] = job_copy(job) end
+    return out
+end
+function M:getDownloadJob(job_id)
+    for _, job in ipairs(self.jobs or {}) do
+        if job.job_id == job_id then return job_copy(job) end
+    end
+end
+function M:retainDownloadJobs(keep_ids)
+    local kept = {}
+    for _, job in ipairs(self.jobs or {}) do
+        if keep_ids[job.job_id] then kept[#kept + 1] = job end
+    end
+    self.jobs = kept
+    return true
+end
+function M:applyLibraryRemoval(records, keep_job_ids, check)
+    if check and not check(self:listPublications(), self:listDownloadJobs()) then return false end
+    self:replacePublications(records)
+    return self:retainDownloadJobs(keep_job_ids)
+end
+
 function M:recordReading(position, make_intent)
     local old = self:getProgress(position.book_id)
     local base = self:getSyncBase(position.book_id)
