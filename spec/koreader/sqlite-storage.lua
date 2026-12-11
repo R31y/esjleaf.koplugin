@@ -564,4 +564,84 @@ end)()
     store:close()
 end)()
 
-print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), retired stores stay closed, typed progress/sync atomicity and error translation, publications and chapter cache")
+;(function() -- 9. Rendition repeats, download steps across the worker pipe, atomic removal
+    local App = require("esjzone.services.application")
+    local Download = require("esjzone.services.download")
+    local buffer = require("string.buffer")
+    local store = App.accountStoreFor(evidence .. "/typed-jobs", "acct-j")
+    local function rec(path, title)
+        return {book_id = "1", revision = "rev", epub_path = path, title = "T",
+            entries = {{chapter_key = "/forum/1/1.html", title = title, href = "c1.xhtml", spine_index = 1}}}
+    end
+    -- Registering a file again: identical is a no-op, a conflict is refused, a rebuild supersedes.
+    assert(store:commitPublication(rec("/x/p.epub", "Old")))
+    assert(store:commitPublication(rec("/x/p.epub", "Old")))
+    local c_ok, c_err = store:commitPublication(rec("/x/p.epub", "New"))
+    assert(c_ok == nil and c_err.code == "RENDITION_CONFLICT", "conflicting repeat: " .. tostring(c_err and c_err.code))
+    local r_ok, r_err = store:replacePublications({rec("/x/p.epub", "New")})
+    assert(r_ok == nil and r_err.code == "RENDITION_CONFLICT")
+    assert(store:findPublicationByPath("/x/p.epub").entries[1].title == "Old", "a refused replace changes nothing")
+    assert(store:commitPublication(rec("/x/p.epub", "New"), {supersede = true}))
+    local p = assert(store:findPublicationByPath("/x/p.epub"))
+    assert(p.entries[1].title == "New" and #assert(store:listPublications()) == 1)
+    assert(p.chapter_to_href["/forum/1/1.html"] == "c1.xhtml" and p.chapter_to_spine["/forum/1/1.html"] == 1)
+
+    -- Steps cross KOReader's worker pipe (string.buffer), then commit to and reload from SQLite:
+    -- success, a retry with its attempt count, and a vanished cache re-queued before the build.
+    local lost, fail_once = {}, {["/forum/2/2.html"] = true}
+    local reading = {root = "unused",
+        fetch = function(_, _, entry)
+            if fail_once[entry.chapter_key] then
+                fail_once[entry.chapter_key] = nil
+                return nil, {code = "TIMEOUT", retryable = true}
+            end
+            lost[entry.chapter_key] = nil
+            return {content_revision = "r-" .. entry.chapter_key}
+        end,
+        cached = function(_, _, key) if lost[key] then return nil end return {path = key} end,
+        prepare = function(_, book) return {book_id = book.book_id, epub_path = "/x/b2.epub", revision = "b2", entries = {}} end,
+        commit = function() return true end}
+    local downloads = Download.new{store = store, reading = reading, account_key = "acct-j"}
+    local entries = {}
+    for i = 1, 3 do entries[i] = {chapter_key = "/forum/2/" .. i .. ".html", title = "C" .. i} end
+    local job = assert(downloads:enqueue({book = {book_id = "2", title = "B"}, entries = entries}))
+    local function step()
+        local out = assert(downloads:step(job))
+        out = buffer.decode(buffer.encode(out)) -- what the forked task hands back to the UI
+        assert(downloads:commitStep(out))
+        job = assert(store:getDownloadJob(out.job_id))
+        return job
+    end
+    step(); step()
+    assert(job.state == "RETRY_WAIT" and job.failed["/forum/2/2.html"] == "TIMEOUT" and job.attempts["/forum/2/2.html"] == 1)
+    assert(job.completed["/forum/2/1.html"] == "r-/forum/2/1.html")
+    job.retry_at = nil; job.state = "QUEUED"; assert(store:saveDownloadJob(job, {}))
+    step(); step()
+    assert(job.completed["/forum/2/2.html"] and job.completed["/forum/2/3.html"] and job.failed["/forum/2/2.html"] == nil)
+    lost["/forum/2/1.html"] = true
+    step()
+    assert(job.state == "FETCH_CHAPTERS" and job.completed["/forum/2/1.html"] == nil, "a vanished chapter is re-queued")
+    step(); step()
+    assert(job.state == "READY" and job.publication.epub_path == "/x/b2.epub")
+    assert(job.attempts["/forum/2/2.html"] == 1, "retry history survives later partial saves")
+
+    -- A partial save never recreates a removed job.
+    assert(store:retainDownloadJobs({}))
+    local gone_ok, gone_err = store:saveDownloadJob(job, {["/forum/2/1.html"] = true})
+    assert(gone_ok == nil and gone_err.code == "NOT_FOUND" and store:getDownloadJob(job.job_id) == nil)
+
+    -- Removal is atomic: a failure after the library was replaced rolls back library and jobs.
+    assert(store:saveDownloadJob(job))
+    local repo = assert(store:repository())
+    local real = repo.retainDownloadJobs
+    repo.retainDownloadJobs = function() return nil, {code = "DB_WRITE_FAILED", message = "injected"} end
+    local rm_ok, rm_err = store:applyLibraryRemoval({}, {}, function() return true end)
+    repo.retainDownloadJobs = real
+    assert(rm_ok == nil and rm_err ~= nil, "injected failure must surface")
+    assert(#assert(store:listPublications()) == 1 and store:getDownloadJob(job.job_id) ~= nil, "removal rolled back")
+    assert(store:applyLibraryRemoval({}, {}, function() return true end) == true)
+    assert(#assert(store:listPublications()) == 0 and #assert(store:listDownloadJobs()) == 0)
+    store:close()
+end)()
+
+print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), retired stores stay closed, typed progress/sync atomicity and error translation, publications and chapter cache, rendition repeats/supersede, download steps through the worker pipe, partial saves never recreate jobs, atomic removal")

@@ -98,4 +98,42 @@ return function(t)
         again=assert(downloads:step(again)); assert(downloads:commitStep(again))
         t.eq(again.state,"READY"); t.eq(verifies,200)
     end)
+    t.test("A real download checksums each cached chapter once, and fresh and cached publications have one shape",function()
+        serial=serial+1
+        local root=".work/test-digest/"..os.time().."-"..math.floor(os.clock()*1000000).."-"..serial
+        local store=require("spec.helpers.memory_store").new{root=root}
+        local client={chapter=function(_,entry) return {xhtml="<p>"..entry.title.."</p>",asset_refs={},completeness="complete"} end}
+        local reading=Reading.new{root=root,store=store,client=client}
+        local downloads=Download.new{store=store,reading=reading,account_key="synthetic"}
+        local entries={}
+        for i=1,10 do entries[i]={kind="chapter",chapter_key="/forum/5/"..i..".html",title="C"..i} end
+        local book={book_id="5",title="Digest"}
+        local job=assert(downloads:enqueue({book=book,entries=entries}))
+        local digests,real=0,Epub.fileDigest
+        Epub.fileDigest=function(...) digests=digests+1; return real(...) end
+        local ok,err=pcall(function()
+            while job.state~="READY" do job=assert(downloads:step(job)); assert(downloads:commitStep(job)) end
+        end)
+        Epub.fileDigest=real
+        assert(ok,err)
+        t.eq(digests,10)
+        local fresh=job.publication
+        local cached=assert(reading:prepare(book,entries,{offline=true}))
+        t.eq(cached.epub_path,fresh.epub_path)
+        for _,entry in ipairs(entries) do
+            t.eq(cached.chapter_to_href[entry.chapter_key],fresh.chapter_to_href[entry.chapter_key])
+            t.eq(cached.chapter_to_spine[entry.chapter_key],fresh.chapter_to_spine[entry.chapter_key])
+        end
+    end)
+    t.test("A step result committed after its job was removed does not recreate the job",function()
+        local store=require("spec.helpers.memory_store").new()
+        local reading={root="unused",fetch=function() return {content_revision="r"} end,cached=function() return {path="p"} end}
+        local downloads=Download.new{store=store,reading=reading,account_key="synthetic"}
+        local job=assert(downloads:enqueue({book={book_id="6",title="Removed"},
+            entries={{chapter_key="/forum/6/1.html",title="a"},{chapter_key="/forum/6/2.html",title="b"}}}))
+        local stepped=assert(downloads:step(job))
+        t.ok(downloads:retain(function() return false end))
+        local ok,e=downloads:commitStep(stepped)
+        t.eq(ok,nil); t.eq(e.code,"NOT_FOUND"); t.eq(#store:listDownloadJobs(),0)
+    end)
 end

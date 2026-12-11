@@ -501,9 +501,15 @@ local function records_from(self, where, args)
     end
     local out = {}
     for i, r in ipairs(rows) do
+        local entries = by_rend[r[1]] or {}
+        -- Same shape as a freshly built publication (infra/epub.lua), including its lookup maps.
+        local to_href, to_spine = {}, {}
+        for _, entry in ipairs(entries) do
+            to_href[entry.chapter_key], to_spine[entry.chapter_key] = entry.href, entry.spine_index
+        end
         out[i] = {rend_id = r[1], pub_id = r[2], book_id = r[3], revision = r[4], epub_path = r[5], title = r[6],
             book_title = r[7], author = r[8], source_url = r[9], created_at = r[10], completeness = "complete",
-            entries = by_rend[r[1]] or {}}
+            entries = entries, chapter_to_href = to_href, chapter_to_spine = to_spine}
     end
     return out
 end
@@ -528,26 +534,46 @@ function AccountDB:listPublicationBookIds()
     return out
 end
 
--- Register a built EPUB. Idempotent per file path. The logical publication is the book's chapter
--- selection, so rebuilding the same selection adds a new rendition to the same publication.
-function AccountDB:commitPublication(record)
+-- Register a built EPUB. The logical publication is the book's chapter selection, so rebuilding
+-- the same selection adds a new rendition to the same publication. Registering the same file again
+-- is a no-op only when it describes the same rendition (book, revision, spine); a conflicting record
+-- is refused, unless opts.supersede says the file at that path was rebuilt and replaces the old one.
+function AccountDB:commitPublication(record, opts)
     if type(record) ~= "table" or not record.book_id or type(record.epub_path) ~= "string"
         or type(record.entries) ~= "table" then
         return nil, {code = "INVALID_PUBLICATION", message = "invalid publication record", retryable = false}
     end
-    local existing, xe = self.db:queryOne("SELECT rend_id FROM publication_renditions WHERE epub_path = ?;",
-        {record.epub_path})
-    if xe then return nil, xe end
-    if existing then return true end
     local keys = {tostring(record.book_id)}
     for i, entry in ipairs(record.entries) do keys[i + 1] = tostring(entry.chapter_key) end
-    return self:upsertPublication(
-        {pub_id = "sel:" .. tostring(record.book_id) .. ":" .. short_id(table.concat(keys, "\n")),
-            book_id = record.book_id, kind = "custom_selection"},
-        {rend_id = "rend:" .. short_id(record.epub_path), revision = tostring(record.revision or ""),
-            epub_path = record.epub_path, title = record.title, book_title = record.book_title, author = record.author,
-            source_url = record.source_url},
-        record.entries)
+    local pub = {pub_id = "sel:" .. tostring(record.book_id) .. ":" .. short_id(table.concat(keys, "\n")),
+        book_id = record.book_id, kind = "custom_selection"}
+    local rend = {rend_id = "rend:" .. short_id(record.epub_path), revision = tostring(record.revision or ""),
+        epub_path = record.epub_path, title = record.title, book_title = record.book_title, author = record.author,
+        source_url = record.source_url}
+    return self.db:transaction(function()
+        local existing, xe = self.db:queryOne(
+            "SELECT rend_id, pub_id FROM publication_renditions WHERE epub_path = ?;", {record.epub_path})
+        if xe then return nil, xe end
+        if existing then
+            -- A repeat: same rendition (and so same publication), or a conflict.
+            rend.rend_id, pub.pub_id = existing[1], existing[2]
+            local same, se = self:upsertPublication(pub, rend, record.entries)
+            if same then return true end
+            if not (opts and opts.supersede) or not se
+                or (se.code ~= "RENDITION_CONFLICT" and se.code ~= "PUBLICATION_CONFLICT") then
+                return nil, se
+            end
+            local ok, de = self.db:run("DELETE FROM publication_renditions WHERE rend_id = ?;", existing[1])
+            if not ok then return nil, de end
+            ok, de = self.db:run(
+                "DELETE FROM publications WHERE pub_id = ? AND pub_id NOT IN (SELECT pub_id FROM publication_renditions);",
+                existing[2])
+            if not ok then return nil, de end
+            rend.rend_id = "rend:" .. short_id(record.epub_path)
+            pub.pub_id = "sel:" .. tostring(record.book_id) .. ":" .. short_id(table.concat(keys, "\n"))
+        end
+        return self:upsertPublication(pub, rend, record.entries)
+    end)
 end
 
 -- Make the listed records the whole library in one transaction: renditions not listed are removed
@@ -668,6 +694,15 @@ function AccountDB:saveDownloadJob(job, dirty_keys)
     end
     local now = self.clock()
     return self.db:transaction(function()
+        if dirty_keys then
+            -- A partial save updates an existing job; it must not recreate one that was removed
+            -- meanwhile (that would leave a job with only some of its chapters).
+            local found, fe = self.db:queryOne("SELECT 1 FROM download_jobs WHERE job_id = ?;", {tostring(job.job_id)})
+            if fe then return nil, fe end
+            if not found then
+                return nil, {code = "NOT_FOUND", message = "下载任务已被删除", retryable = false}
+            end
+        end
         local ok, e = self.db:run([[INSERT INTO download_jobs(job_id, book_id, book_json, dedup_id, catalog_revision,
                 refresh, refresh_gen, state, image_policy, last_error, retry_at, result_json, extra_json,
                 created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

@@ -117,6 +117,9 @@ end
 function Reading:fetch(book, entry, options)
     options = options or {}
     if not options.refresh then
+        -- options.verified: chapter records the caller has just verified (no second checksum pass).
+        local verified = options.verified and options.verified[entry.chapter_key]
+        if verified then return verified end
         local cached, ce = self:cached(book.book_id, entry.chapter_key)
         if ce then return nil, ce end
         if cached then return cached end
@@ -169,8 +172,10 @@ function Reading:fetch(book, entry, options)
     result.fresh = true
     return result
 end
+-- prepare() builds at a path only when no file exists there, so a registered record for that path
+-- describes a file that is gone: the new build supersedes it.
 function Reading:commit(publication)
-    return self.store:commitPublication(publication)
+    return self.store:commitPublication(publication, {supersede = true})
 end
 -- Only reuse exactly the requested chapter selection. Immutable files and
 -- native sidecars retain their identity even if cover metadata changes later.

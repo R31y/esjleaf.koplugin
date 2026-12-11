@@ -126,8 +126,23 @@ local function publication_row(record)
     local row = {book_id = tostring(record.book_id), title = record.title, revision = record.revision,
         epub_path = record.epub_path, book_title = record.book_title, author = record.author,
         source_url = record.source_url, completeness = "complete", entries = {}}
-    for i, entry in ipairs(record.entries or {}) do row.entries[i] = pick(entry, ENTRY_FIELDS) end
+    row.chapter_to_href, row.chapter_to_spine = {}, {}
+    for i, entry in ipairs(record.entries or {}) do
+        row.entries[i] = pick(entry, ENTRY_FIELDS)
+        row.chapter_to_href[entry.chapter_key], row.chapter_to_spine[entry.chapter_key] = entry.href, entry.spine_index
+    end
     return row
+end
+local function same_rendition(a, b)
+    if a.book_id ~= b.book_id or tostring(a.revision or "") ~= tostring(b.revision or "") or #a.entries ~= #b.entries then
+        return false
+    end
+    for i, e in ipairs(a.entries) do
+        local f = b.entries[i]
+        if e.chapter_key ~= f.chapter_key or e.title ~= f.title or e.href ~= f.href
+            or e.content_revision ~= f.content_revision or e.source_url ~= f.source_url then return false end
+    end
+    return true
 end
 function M:listPublications(book_id)
     local out = {}
@@ -146,10 +161,20 @@ function M:listPublicationBookIds()
     for _, row in ipairs(self.publications or {}) do seen[row.book_id] = true end
     return sorted_ids(seen)
 end
-function M:commitPublication(record)
+function M:commitPublication(record, opts)
     self.publications = self.publications or {}
-    if self:findPublicationByPath(record.epub_path) then return true end
-    table.insert(self.publications, 1, publication_row(record))
+    local row = publication_row(record)
+    for i, old in ipairs(self.publications) do
+        if old.epub_path == record.epub_path then
+            if same_rendition(old, row) then return true end
+            if not (opts and opts.supersede) then
+                return nil, {code = "RENDITION_CONFLICT", message = "conflicting rendition", retryable = false}
+            end
+            table.remove(self.publications, i)
+            break
+        end
+    end
+    table.insert(self.publications, 1, row)
     return true
 end
 function M:replacePublications(records, check)
@@ -170,14 +195,29 @@ local function job_copy(job)
     c._dirty = nil
     return c
 end
-function M:saveDownloadJob(job)
+-- Like AccountDB: a partial save (dirty set) needs an existing job and only changes the per-chapter
+-- state of the dirty chapters; a full save (no dirty set) replaces or inserts the whole job.
+local PER_CHAPTER = {"completed", "failed", "attempts"}
+function M:saveDownloadJob(job, dirty)
     if self.account_key and job.account_key and job.account_key ~= self.account_key then
         return nil, {code = "ACCOUNT_MISMATCH", message = "download job belongs to another account", retryable = false}
     end
     self.jobs = self.jobs or {}
     for i, old in ipairs(self.jobs) do
-        if old.job_id == job.job_id then self.jobs[i] = job_copy(job); return true end
+        if old.job_id == job.job_id then
+            local row = job_copy(job)
+            if dirty then
+                for _, field in ipairs(PER_CHAPTER) do
+                    local merged = Util.copy(old[field] or {})
+                    for key in pairs(dirty) do merged[key] = row[field] and row[field][key] or nil end
+                    row[field] = (field ~= "attempts" or next(merged)) and merged or nil
+                end
+            end
+            self.jobs[i] = row
+            return true
+        end
     end
+    if dirty then return nil, {code = "NOT_FOUND", message = "download job was removed", retryable = false} end
     table.insert(self.jobs, 1, job_copy(job))
     return true
 end

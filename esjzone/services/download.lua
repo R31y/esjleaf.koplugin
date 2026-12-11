@@ -214,10 +214,12 @@ function Download:step(value, options)
             return job
         end
     end
-    local missing = false
+    -- One verification pass over every chapter; the build reuses these records.
+    local missing, verified = false, {}
     for _, entry in ipairs(job.selected_chapters) do
         local cached, ce = self.reading:cached(job.book_id, entry.chapter_key)
         if ce then return nil, ce end
+        verified[entry.chapter_key] = cached
         if not cached then
             job.completed[entry.chapter_key] = nil
             job._dirty[entry.chapter_key] = true
@@ -226,7 +228,8 @@ function Download:step(value, options)
     end
     if missing then job.state = "FETCH_CHAPTERS"; return job end
     job.state = "BUILD"
-    local publication, e = self.reading:prepare(job.book, job.selected_chapters, {offline=true,defer_commit=true})
+    local publication, e = self.reading:prepare(job.book, job.selected_chapters,
+        {offline=true,defer_commit=true,verified=verified})
     if not publication then job.state = "FAILED"; job.last_error = e and e.code; return job end
     job.publication, job.state = publication, "READY"
     return job
