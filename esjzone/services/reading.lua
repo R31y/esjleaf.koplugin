@@ -1,4 +1,5 @@
 local Epub = require("esjzone.infra.epub")
+local Rendition = require("esjzone.domain.rendition")
 local Reading = {}
 Reading.__index = Reading
 local function failure(code, message, retryable)
@@ -172,10 +173,12 @@ function Reading:fetch(book, entry, options)
     result.fresh = true
     return result
 end
--- prepare() builds at a path only when no file exists there, so a registered record for that path
--- describes a file that is gone: the new build supersedes it.
+-- prepare() records the stale row (file gone) a rebuild at the same path replaces.
+function Reading.commitOptions(_, publication)
+    return {supersede = publication and publication.supersedes or nil}
+end
 function Reading:commit(publication)
-    return self.store:commitPublication(publication, {supersede = true})
+    return self.store:commitPublication(publication, self:commitOptions(publication))
 end
 -- Only reuse exactly the requested chapter selection. Immutable files and
 -- native sidecars retain their identity even if cover metadata changes later.
@@ -231,10 +234,15 @@ function Reading:prepare(book, entries, options)
     local made, me = Epub.mkdir(directory)
     if not made then return nil, me end
     local path = directory .. "/esj-" .. key(book.book_id) .. "-" .. revision .. ".epub"
+    -- A row registered for this path whose file is gone: the rebuild below replaces exactly that row.
+    local supersedes
+    for _, item in ipairs(publications) do
+        if item.epub_path == path and not Epub.exists(path) then supersedes = Rendition.signature(item) end
+    end
     local publication, e = self.epub.build{path=path, title=title, book_id=book.book_id, revision=revision,
         source_url=book.canonical_url, chapters=chapters, assets=assets, cover=cover, author=book.author}
     if publication then publication.book_title, publication.author = book.title, book.author end
-    if publication then publication.fresh = fresh end
+    if publication then publication.fresh, publication.supersedes = fresh, supersedes end
     if not publication then
         -- Interrupted after ZIP rename but before publication index commit:
         -- preserve the valid old output and build a distinct recovery version.

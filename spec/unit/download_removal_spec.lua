@@ -118,6 +118,16 @@ return function(t)
         assert(ok,err)
         t.eq(digests,10)
         local fresh=job.publication
+        -- A verified chapter file that changes before the build is caught while it is copied.
+        local verified={}
+        for _,entry in ipairs(entries) do verified[entry.chapter_key]=assert(reading:cached("5",entry.chapter_key)) end
+        local victim=verified[entries[3].chapter_key].path
+        local original=assert(io.open(victim,"rb")):read("*a")
+        local function overwrite(bytes) local f=assert(io.open(victim,"wb")); f:write(bytes); f:close() end
+        overwrite((original:gsub("C3","X3"))) -- an outside edit; the plugin itself never rewrites cache files
+        local changed,ce=reading:prepare({book_id="5",title="Digest again"},entries,{offline=true,defer_commit=true,verified=verified})
+        t.eq(changed,nil); t.eq(ce.code,"EPUB_BUILD_FAILED")
+        overwrite(original)
         local cached=assert(reading:prepare(book,entries,{offline=true}))
         t.eq(cached.epub_path,fresh.epub_path)
         for _,entry in ipairs(entries) do
@@ -134,6 +144,8 @@ return function(t)
         local stepped=assert(downloads:step(job))
         t.ok(downloads:retain(function() return false end))
         local ok,e=downloads:commitStep(stepped)
+        t.eq(ok,nil); t.eq(e.code,"NOT_FOUND"); t.eq(#store:listDownloadJobs(),0)
+        ok,e=downloads:commitStep(stepped)
         t.eq(ok,nil); t.eq(e.code,"NOT_FOUND"); t.eq(#store:listDownloadJobs(),0)
     end)
 end

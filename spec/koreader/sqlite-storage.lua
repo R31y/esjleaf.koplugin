@@ -581,9 +581,25 @@ end)()
     local r_ok, r_err = store:replacePublications({rec("/x/p.epub", "New")})
     assert(r_ok == nil and r_err.code == "RENDITION_CONFLICT")
     assert(store:findPublicationByPath("/x/p.epub").entries[1].title == "Old", "a refused replace changes nothing")
-    assert(store:commitPublication(rec("/x/p.epub", "New"), {supersede = true}))
+    local Rendition = require("esjzone.domain.rendition")
+    local old_sig = Rendition.signature(assert(store:findPublicationByPath("/x/p.epub")))
+    local w_ok, w_err = store:commitPublication(rec("/x/p.epub", "New"), {supersede = "not-the-registered-row"})
+    assert(w_ok == nil and w_err.code == "RENDITION_CONFLICT", "supersede needs the observed row's signature")
+    assert(store:commitPublication(rec("/x/p.epub", "New"), {supersede = old_sig}))
     local p = assert(store:findPublicationByPath("/x/p.epub"))
     assert(p.entries[1].title == "New" and #assert(store:listPublications()) == 1)
+    -- Replaying the earlier result (same expectation) cannot undo the newer rebuild.
+    local rp_ok, rp_err = store:commitPublication(rec("/x/p.epub", "Old"), {supersede = old_sig})
+    assert(rp_ok == nil and rp_err.code == "RENDITION_CONFLICT")
+    assert(store:findPublicationByPath("/x/p.epub").entries[1].title == "New")
+    -- An identical repeat writes nothing (the selection's active rendition stays the newest).
+    assert(store:commitPublication(rec("/x/q.epub", "New")))
+    local repo0 = assert(store:repository())
+    local active = function()
+        return assert(repo0.db:queryOne("SELECT active_rend_id FROM publications WHERE pub_id = ?;", {p.pub_id}))[1]
+    end
+    local newest = active()
+    assert(store:commitPublication(rec("/x/p.epub", "New")) and active() == newest, "identical repeat is a no-op")
     assert(p.chapter_to_href["/forum/1/1.html"] == "c1.xhtml" and p.chapter_to_spine["/forum/1/1.html"] == 1)
 
     -- Steps cross KOReader's worker pipe (string.buffer), then commit to and reload from SQLite:
@@ -625,6 +641,19 @@ end)()
     assert(job.state == "READY" and job.publication.epub_path == "/x/b2.epub")
     assert(job.attempts["/forum/2/2.html"] == 1, "retry history survives later partial saves")
 
+    -- A finished step whose job was removed neither returns nor registers its EPUB, even if retried.
+    local done_job = assert(downloads:enqueue({book = {book_id = "3", title = "C"}, entries = {entries[1]}}))
+    local finished = assert(downloads:step(done_job))
+    finished = assert(downloads:step(buffer.decode(buffer.encode(finished))))
+    assert(finished.state == "READY" and finished.publication)
+    finished.publication = {book_id = "3", epub_path = "/x/b3.epub", revision = "b3", entries = {}}
+    assert(store:retainDownloadJobs({[job.job_id] = true}))
+    for _ = 1, 2 do
+        local s_ok, s_err = downloads:commitStep(finished)
+        assert(s_ok == nil and s_err.code == "NOT_FOUND", "a retried stale step stays refused")
+    end
+    assert(store:getDownloadJob(done_job.job_id) == nil and store:findPublicationByPath("/x/b3.epub") == nil)
+
     -- A partial save never recreates a removed job.
     assert(store:retainDownloadJobs({}))
     local gone_ok, gone_err = store:saveDownloadJob(job, {["/forum/2/1.html"] = true})
@@ -632,16 +661,18 @@ end)()
 
     -- Removal is atomic: a failure after the library was replaced rolls back library and jobs.
     assert(store:saveDownloadJob(job))
+    local pubs_before = #assert(store:listPublications())
+    assert(pubs_before >= 1)
     local repo = assert(store:repository())
     local real = repo.retainDownloadJobs
     repo.retainDownloadJobs = function() return nil, {code = "DB_WRITE_FAILED", message = "injected"} end
     local rm_ok, rm_err = store:applyLibraryRemoval({}, {}, function() return true end)
     repo.retainDownloadJobs = real
     assert(rm_ok == nil and rm_err ~= nil, "injected failure must surface")
-    assert(#assert(store:listPublications()) == 1 and store:getDownloadJob(job.job_id) ~= nil, "removal rolled back")
+    assert(#assert(store:listPublications()) == pubs_before and store:getDownloadJob(job.job_id) ~= nil, "removal rolled back")
     assert(store:applyLibraryRemoval({}, {}, function() return true end) == true)
     assert(#assert(store:listPublications()) == 0 and #assert(store:listDownloadJobs()) == 0)
     store:close()
 end)()
 
-print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), retired stores stay closed, typed progress/sync atomicity and error translation, publications and chapter cache, rendition repeats/supersede, download steps through the worker pipe, partial saves never recreate jobs, atomic removal")
+print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), retired stores stay closed, typed progress/sync atomicity and error translation, publications and chapter cache, rendition repeats/supersede, download steps through the worker pipe, partial saves never recreate jobs (retried, finished), supersede only the observed row, identical repeat writes nothing, atomic removal")

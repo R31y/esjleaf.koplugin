@@ -237,12 +237,13 @@ end
 function Download:commitStep(job)
     local owned, oe=self:_owned(job)
     if not owned then return nil,oe end
-    if job.publication then
-        local saved, e = self.reading:commit(job.publication)
-        if not saved then return nil, e end
-    end
-    local dirty = job._dirty
+    -- Step saves are always partial (the job must still exist); on failure the touched keys stay
+    -- on the job, so committing it again can never turn into a full save that recreates it.
+    local dirty = job._dirty or {}
     job._dirty = nil
-    return self:_save(job, dirty)
+    local options = job.publication and self.reading.commitOptions and self.reading:commitOptions(job.publication) or nil
+    local ok, e = self.store:commitJobStep(job, dirty, job.publication, options)
+    if not ok then job._dirty = dirty; return nil, e end
+    return true
 end
 return Download

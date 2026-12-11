@@ -2,6 +2,7 @@
 -- It mirrors AccountDB's typed methods, their column sets and their atomic semantics. Like the
 -- real store, it has no generic keyed records.
 local Util = require("esjzone.domain.util")
+local Rendition = require("esjzone.domain.rendition")
 
 local PROGRESS_FIELDS = {"book_id", "chapter_key", "content_revision", "rend_id", "publication_revision", "xpointer",
     "paragraph_digest", "chapter_fraction", "spine_index", "source_url", "local_seq", "updated_at"}
@@ -133,17 +134,6 @@ local function publication_row(record)
     end
     return row
 end
-local function same_rendition(a, b)
-    if a.book_id ~= b.book_id or tostring(a.revision or "") ~= tostring(b.revision or "") or #a.entries ~= #b.entries then
-        return false
-    end
-    for i, e in ipairs(a.entries) do
-        local f = b.entries[i]
-        if e.chapter_key ~= f.chapter_key or e.title ~= f.title or e.href ~= f.href
-            or e.content_revision ~= f.content_revision or e.source_url ~= f.source_url then return false end
-    end
-    return true
-end
 function M:listPublications(book_id)
     local out = {}
     for _, row in ipairs(self.publications or {}) do
@@ -161,15 +151,21 @@ function M:listPublicationBookIds()
     for _, row in ipairs(self.publications or {}) do seen[row.book_id] = true end
     return sorted_ids(seen)
 end
+-- Same rules as AccountDB:commitPublication (Rendition.signature identity, observed-stale supersede).
+local function check_repeat(old, row, opts)
+    local have = Rendition.signature(old)
+    if have == Rendition.signature(row) then return "same" end
+    if opts and opts.supersede == have then return "replace" end
+    return nil, {code = "RENDITION_CONFLICT", message = "conflicting rendition", retryable = false}
+end
 function M:commitPublication(record, opts)
     self.publications = self.publications or {}
     local row = publication_row(record)
     for i, old in ipairs(self.publications) do
         if old.epub_path == record.epub_path then
-            if same_rendition(old, row) then return true end
-            if not (opts and opts.supersede) then
-                return nil, {code = "RENDITION_CONFLICT", message = "conflicting rendition", retryable = false}
-            end
+            local how, e = check_repeat(old, row, opts)
+            if not how then return nil, e end
+            if how == "same" then return true end
             table.remove(self.publications, i)
             break
         end
@@ -179,10 +175,18 @@ function M:commitPublication(record, opts)
 end
 function M:replacePublications(records, check)
     if check and not check(self:listPublications()) then return false end
+    local by_path = {}
+    for _, old in ipairs(self.publications or {}) do by_path[old.epub_path] = old end
     local next_rows, seen = {}, {}
     for _, record in ipairs(records) do
         if not seen[record.epub_path] then
-            next_rows[#next_rows + 1] = publication_row(record); seen[record.epub_path] = true
+            local row = publication_row(record)
+            if by_path[record.epub_path] then
+                local how, e = check_repeat(by_path[record.epub_path], row)
+                if not how then return nil, e end
+                row = by_path[record.epub_path]
+            end
+            next_rows[#next_rows + 1] = row; seen[record.epub_path] = true
         end
     end
     self.publications = next_rows
@@ -241,8 +245,17 @@ function M:retainDownloadJobs(keep_ids)
 end
 function M:applyLibraryRemoval(records, keep_job_ids, check)
     if check and not check(self:listPublications(), self:listDownloadJobs()) then return false end
-    self:replacePublications(records)
+    local before = Util.copy(self.publications or {})
+    local ok, e = self:replacePublications(records)
+    if not ok then self.publications = before; return nil, e end
     return self:retainDownloadJobs(keep_job_ids)
+end
+function M:commitJobStep(job, dirty, publication, opts)
+    local jobs_before, pubs_before = Util.copy(self.jobs or {}), Util.copy(self.publications or {})
+    local ok, e = self:saveDownloadJob(job, dirty or {})
+    if ok and publication then ok, e = self:commitPublication(publication, opts) end
+    if not ok then self.jobs, self.publications = jobs_before, pubs_before; return nil, e end
+    return true
 end
 
 function M:recordReading(position, make_intent)

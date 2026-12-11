@@ -82,17 +82,21 @@ local function write_zip(path, entries)
         offset = offset + #bytes
         if offset > 4294967295 then error("zip64", 0) end
     end
-    local function chunks(entry, consume)
+    local function chunks(entry, consume, verify)
         if entry.before then consume(entry.before) end
         if entry.path then
             local file = io.open(entry.path, "rb")
             if not file then error("missing", 0) end
+            local fcrc, fsize = 0, 0
             while true do
                 local bytes = file:read(65536)
                 if not bytes then break end
+                if verify then fcrc, fsize = Zlib.crc32(fcrc, bytes), fsize + #bytes end
                 consume(bytes)
             end
             file:close()
+            -- A cached file must still be the verified revision (same format as Epub.fileDigest).
+            if verify and string.format("%08x-%x", fcrc, fsize) ~= entry.expect then error("changed", 0) end
         else consume(entry.data or "") end
         if entry.after then consume(entry.after) end
     end
@@ -102,7 +106,7 @@ local function write_zip(path, entries)
             if not valid_name(entry.name) or used[entry.name] then error("entry", 0) end
             used[entry.name] = true
             local crc, size = 0, 0
-            chunks(entry, function(bytes) crc = Zlib.crc32(crc, bytes); size = size + #bytes end)
+            chunks(entry, function(bytes) crc = Zlib.crc32(crc, bytes); size = size + #bytes end, entry.expect ~= nil)
             if size > 4294967295 then error("zip64", 0) end
             local start = offset
             -- UTF-8 flag, STORE, fixed DOS date 1980-01-01 for reproducibility.
@@ -133,6 +137,10 @@ local function write_zip(path, entries)
     return true
 end
 
+-- A content revision in Epub.fileDigest format, which the ZIP writer can re-check while copying.
+local function expected(revision)
+    if type(revision) == "string" and revision:match("^%x%x%x%x%x%x%x%x%-%x+$") then return revision end
+end
 function Epub.build(options)
     if type(options) ~= "table" or type(options.path) ~= "string"
         or type(options.chapters) ~= "table" or #options.chapters == 0 then
@@ -158,7 +166,7 @@ function Epub.build(options)
                 .. xml(title) .. '</title><link rel="stylesheet" type="text/css" href="style.css"/></head><body><section id="esj-chapter-'
                 .. i .. '"><h1>' .. xml(title) .. '</h1>'
         entries[#entries + 1] = {name="OEBPS/" .. href, data=chapter.xhtml, path=chapter.path,
-            before=before, after='</section></body></html>'}
+            before=before, after='</section></body></html>', expect=chapter.path and expected(chapter.content_revision)}
         manifest[#manifest + 1] = '<item id="c' .. i .. '" href="' .. href .. '" media-type="application/xhtml+xml"/>'
         spine[#spine + 1] = '<itemref idref="c' .. i .. '"/>'
         nav[#nav + 1] = '<li><a href="' .. href .. '#esj-chapter-' .. i .. '">' .. xml(title) .. '</a></li>'
@@ -173,7 +181,8 @@ function Epub.build(options)
         if not valid_name(asset.name) or asset_ids[asset.name] or not asset.media_type
             or not asset.path and not asset.data then return err("INVALID_ASSET", "Invalid EPUB asset") end
         asset_ids[asset.name] = true
-        entries[#entries + 1] = {name="OEBPS/" .. asset.name, path=asset.path, data=asset.data}
+        entries[#entries + 1] = {name="OEBPS/" .. asset.name, path=asset.path, data=asset.data,
+            expect=asset.path and expected(asset.content_revision)}
         manifest[#manifest + 1] = '<item id="a' .. i .. '" href="' .. xml(asset.name) .. '" media-type="' .. xml(asset.media_type) .. '"/>'
     end
     local cover_meta = ""

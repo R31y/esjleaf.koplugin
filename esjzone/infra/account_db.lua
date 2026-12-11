@@ -5,6 +5,7 @@
 local Db = require("esjzone.infra.db")
 local JsonFast = require("esjzone.infra.json_fast")
 local Hash = require("esjzone.infra.hash")
+local Rendition = require("esjzone.domain.rendition")
 
 local AccountDB = {}
 AccountDB.__index = AccountDB
@@ -21,7 +22,7 @@ AccountDB.STORE_METHODS = {
     listPublications = true, findPublicationByPath = true, listPublicationBookIds = true,
     commitPublication = true, replacePublications = true,
     saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
-    applyLibraryRemoval = true,
+    applyLibraryRemoval = true, commitJobStep = true,
     getSearchHistory = true, setSearchHistory = true, getCacheEntry = true, putCacheEntry = true,
 }
 
@@ -535,9 +536,11 @@ function AccountDB:listPublicationBookIds()
 end
 
 -- Register a built EPUB. The logical publication is the book's chapter selection, so rebuilding
--- the same selection adds a new rendition to the same publication. Registering the same file again
--- is a no-op only when it describes the same rendition (book, revision, spine); a conflicting record
--- is refused, unless opts.supersede says the file at that path was rebuilt and replaces the old one.
+-- the same selection adds a new rendition to the same publication. Registering a path again writes
+-- nothing when the record is the same rendition (Rendition.signature) and is refused otherwise,
+-- except when opts.supersede is the signature of the row currently registered there: the caller
+-- observed that row as stale (its file was gone) and rebuilt the file. A replayed or concurrent
+-- result whose expectation no longer matches the row is refused, so it cannot undo a newer rebuild.
 function AccountDB:commitPublication(record, opts)
     if type(record) ~= "table" or not record.book_id or type(record.epub_path) ~= "string"
         or type(record.entries) ~= "table" then
@@ -545,34 +548,31 @@ function AccountDB:commitPublication(record, opts)
     end
     local keys = {tostring(record.book_id)}
     for i, entry in ipairs(record.entries) do keys[i + 1] = tostring(entry.chapter_key) end
-    local pub = {pub_id = "sel:" .. tostring(record.book_id) .. ":" .. short_id(table.concat(keys, "\n")),
-        book_id = record.book_id, kind = "custom_selection"}
-    local rend = {rend_id = "rend:" .. short_id(record.epub_path), revision = tostring(record.revision or ""),
-        epub_path = record.epub_path, title = record.title, book_title = record.book_title, author = record.author,
-        source_url = record.source_url}
     return self.db:transaction(function()
-        local existing, xe = self.db:queryOne(
-            "SELECT rend_id, pub_id FROM publication_renditions WHERE epub_path = ?;", {record.epub_path})
-        if xe then return nil, xe end
+        local current, ce = records_from(self, " AND r.epub_path = ?", {record.epub_path})
+        if not current then return nil, ce end
+        local existing = current[1]
         if existing then
-            -- A repeat: same rendition (and so same publication), or a conflict.
-            rend.rend_id, pub.pub_id = existing[1], existing[2]
-            local same, se = self:upsertPublication(pub, rend, record.entries)
-            if same then return true end
-            if not (opts and opts.supersede) or not se
-                or (se.code ~= "RENDITION_CONFLICT" and se.code ~= "PUBLICATION_CONFLICT") then
-                return nil, se
+            local have = Rendition.signature(existing)
+            if have == Rendition.signature(record) then return true end
+            if not (opts and opts.supersede == have) then
+                return nil, {code = "RENDITION_CONFLICT", retryable = false,
+                    message = "该路径已登记为其他版本：" .. record.epub_path}
             end
-            local ok, de = self.db:run("DELETE FROM publication_renditions WHERE rend_id = ?;", existing[1])
+            local ok, de = self.db:run("DELETE FROM publication_renditions WHERE rend_id = ?;", existing.rend_id)
             if not ok then return nil, de end
             ok, de = self.db:run(
                 "DELETE FROM publications WHERE pub_id = ? AND pub_id NOT IN (SELECT pub_id FROM publication_renditions);",
-                existing[2])
+                existing.pub_id)
             if not ok then return nil, de end
-            rend.rend_id = "rend:" .. short_id(record.epub_path)
-            pub.pub_id = "sel:" .. tostring(record.book_id) .. ":" .. short_id(table.concat(keys, "\n"))
         end
-        return self:upsertPublication(pub, rend, record.entries)
+        return self:upsertPublication(
+            {pub_id = "sel:" .. tostring(record.book_id) .. ":" .. short_id(table.concat(keys, "\n")),
+                book_id = record.book_id, kind = "custom_selection"},
+            {rend_id = "rend:" .. short_id(record.epub_path), revision = tostring(record.revision or ""),
+                epub_path = record.epub_path, title = record.title, book_title = record.book_title,
+                author = record.author, source_url = record.source_url},
+            record.entries)
     end)
 end
 
@@ -727,6 +727,20 @@ function AccountDB:saveDownloadJob(job, dirty_keys)
                 ok, e = upsert_item(self, job, ordinal, entry)
                 if not ok then return nil, e end
             end
+        end
+        return true
+    end)
+end
+
+-- Commit one download step: the touched items (job must still exist) and, for a finished job,
+-- its publication, in one transaction, so a removed job neither returns nor registers its EPUB.
+function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
+    return self.db:transaction(function()
+        local ok, e = self:saveDownloadJob(job, dirty_keys or {})
+        if not ok then return nil, e end
+        if publication then
+            ok, e = self:commitPublication(publication, publication_opts)
+            if not ok then return nil, e end
         end
         return true
     end)
