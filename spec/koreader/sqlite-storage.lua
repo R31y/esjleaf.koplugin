@@ -226,4 +226,250 @@ end)()
     gdb:close()
 end)()
 
-print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected")
+;(function() -- 4. SqlStore (App stores)
+    local App = require("esjzone.services.application")
+    local Codec = require("esjzone.infra.codec")
+    local ffiutil = require("ffi/util")
+    local lfs = require("libs/libkoreader-lfs")
+    local data = evidence .. "/app-data"
+    local store = App.accountStoreFor(data, "acct-f")
+    assert(store.root == data .. "/accounts/acct-f")
+    assert(store:get("progress/1", "dflt") == "dflt")
+    assert(store:put("progress/1", {chapter_key = "/forum/1/1.html", n = 1, gap = Codec.null}))
+    local v = assert(store:get("progress/1"))
+    assert(v.n == 1 and v.gap == Codec.null, "JSON null must round-trip as Codec.null")
+    local bad_ok, bad_err = store:put("../escape", {})
+    assert(bad_ok == nil and bad_err.code == "INVALID_PATH")
+    local big_ok, big_err = store:put("big", {s = string.rep("x", 4 * 1024 * 1024)})
+    assert(big_ok == nil and big_err.code == "STORAGE_INVALID")
+
+    -- A forked task reads and writes through the same store object: it must open its own
+    -- connection, and the parent's connection must keep working afterwards.
+    local pid = ffiutil.runInSubProcess(function()
+        local seen = store:get("progress/1")
+        store:put("progress/2", {chapter_key = "child", saw = seen and seen.n})
+    end)
+    assert(pid, "subprocess must start")
+    local waited = 0
+    while not ffiutil.isSubProcessDone(pid) do
+        ffiutil.usleep(10000); waited = waited + 1
+        assert(waited < 1000, "subprocess did not finish")
+    end
+    local child = assert(store:get("progress/2"), "the child's write must be visible to the parent")
+    assert(child.chapter_key == "child" and child.saw == 1)
+    assert(store:put("progress/1", {chapter_key = "/forum/1/2.html", n = 2}))
+    assert(store:get("progress/1").n == 2)
+    assert(store:remove("progress/2") and store:get("progress/2") == nil)
+    assert(store:repository():integrityCheck())
+
+    -- Global store: credentials and sessions live in files (logout deletes every copy), never in SQLite.
+    local global = App.globalStore(data)
+    assert(global:put("sessions/current", {account = {account_key = "acct-f"}}))
+    assert(global:put("credentials/current", {email = "a@x.invalid", secret = "pw"}))
+    assert(global:put("ui/preferences", {covers = false}))
+    assert(lfs.attributes(data .. "/sessions/current.json", "mode") == "file")
+    local repo = assert(global:repository())
+    assert(repo:getKv("sessions/current") == nil and repo:getKv("credentials/current") == nil)
+    assert(repo:getKv("ui/preferences") ~= nil)
+    assert(global:remove("credentials/current") and global:get("credentials/current") == nil)
+    assert(lfs.attributes(data .. "/credentials/current.json", "mode") == nil)
+    store:close(); global:close()
+    -- A second account never sees the first account's records.
+    local other = App.accountStoreFor(data, "acct-g")
+    assert(other:get("progress/1") == nil)
+
+    -- keys(): sorted ids under one prefix; SQL wildcards in a prefix are literal.
+    assert(other:put("progress/300", {n = 3}) and other:put("progress/100", {n = 1}))
+    assert(other:put("outbox/100", {n = 1}) and other:put("ab/1", {n = 1}))
+    local ids = assert(other:keys("progress/"))
+    assert(#ids == 2 and ids[1] == "100" and ids[2] == "300")
+    assert(#assert(other:keys("a_/")) == 0, "underscore must not act as a LIKE wildcard")
+    local bad_keys, bad_keys_err = other:keys("../")
+    assert(bad_keys == nil and bad_keys_err.code == "INVALID_PATH")
+
+    -- JSON depth: 64 containers store and read back; a 65th is refused at write time.
+    local function nest(n) local t = {} for _ = 2, n do t = {t} end return t end
+    assert(other:put("deep/64", nest(64)))
+    assert(type(assert(other:get("deep/64"))) == "table")
+    local deep_ok, deep_err = other:put("deep/65", nest(65))
+    assert(deep_ok == nil and deep_err.code == "STORAGE_INVALID")
+    other:close()
+end)()
+
+;(function() -- 5. Lock contention and a killed writer, in both journal modes KOReader may pick
+    local SqlStore = require("esjzone.infra.sql_store")
+    local ffi = require("ffi")
+    local ffiutil = require("ffi/util")
+    local lfs = require("libs/libkoreader-lfs")
+    pcall(ffi.cdef, "int kill(int pid, int sig);")
+  for _, mode in ipairs({"truncate", "wal"}) do
+    local dir = evidence .. "/contention-" .. mode
+    lfs.mkdir(dir)
+    local path = dir .. "/account.sqlite3"
+    local flag = dir .. "/child-holds-lock"
+    local function open_truncate()
+        return AccountDB.open(path, {account_key = "acct-c", journal_mode = mode, busy_timeout_ms = 200})
+    end
+    local store = SqlStore.new{root = dir, open = open_truncate}
+    assert(store:put("progress/1", {n = 1}))
+    assert(store:repository().db.journal_mode == mode)
+
+    local pid = ffiutil.runInSubProcess(function()
+        local repo = assert(store:repository())
+        assert(repo.db:execRaw("BEGIN IMMEDIATE;"))
+        assert(repo:putKv("progress/1", '{"n":99}'))
+        local fh = io.open(flag, "w"); fh:write("1"); fh:close()
+        while true do ffiutil.usleep(100000) end
+    end)
+    assert(pid, "subprocess must start")
+    local waited = 0
+    -- The child holds RESERVED: readers still see the last commit, a writer times out retryably.
+    -- (A failed assertion kills the lock-holding child first, so the suite fails instead of hanging.)
+    local held_ok, held_err = pcall(function()
+        while not lfs.attributes(flag, "mode") do
+            ffiutil.usleep(10000); waited = waited + 1
+            assert(waited < 1000, "child never took the write lock")
+        end
+        assert(store:get("progress/1").n == 1, "uncommitted child write must be invisible")
+        local busy_ok, busy_err = store:put("progress/1", {n = 2})
+        assert(busy_ok == nil and busy_err.code == "STORAGE_BUSY" and busy_err.retryable == true,
+            "a timed-out writer must get a retryable STORAGE_BUSY, got " .. tostring(busy_err and busy_err.code))
+    end)
+    if not held_ok then ffi.C.kill(pid, 9); ffiutil.isSubProcessDone(pid, true); error(held_err, 0) end
+
+    -- Killing the writer mid-transaction rolls it back; the parent connection keeps working.
+    ffi.C.kill(pid, 9)
+    waited = 0
+    while not ffiutil.isSubProcessDone(pid) do
+        ffiutil.usleep(10000); waited = waited + 1
+        assert(waited < 1000, "killed subprocess was not reaped")
+    end
+    assert(store:get("progress/1").n == 1, "killed transaction must not leave its value")
+    assert(store:put("progress/1", {n = 2}))
+    assert(store:get("progress/1").n == 2)
+
+    -- An EXCLUSIVE writer blocks readers too under TRUNCATE: both a warm read and a cold open
+    -- (identity probes during Db.open) report a retryable STORAGE_BUSY, never a corrupt/foreign DB.
+    local flag2 = dir .. "/child-holds-exclusive"
+    local pid2 = ffiutil.runInSubProcess(function()
+        local repo = assert(store:repository())
+        assert(repo.db:execRaw("BEGIN EXCLUSIVE;"))
+        assert(repo:putKv("progress/1", '{"n":77}'))
+        local fh = io.open(flag2, "w"); fh:write("1"); fh:close()
+        while true do ffiutil.usleep(100000) end
+    end)
+    assert(pid2, "subprocess must start")
+    waited = 0
+    local cold = SqlStore.new{root = dir, open = open_truncate}
+    local excl_ok, excl_err = pcall(function()
+    while not lfs.attributes(flag2, "mode") do
+        ffiutil.usleep(10000); waited = waited + 1
+        assert(waited < 1000, "child never took the exclusive lock")
+    end
+    local cold_v, cold_e = cold:get("progress/1")
+    local warm_v, warm_e = store:get("progress/1")
+    if mode == "truncate" then
+        assert(cold_v == nil and cold_e.code == "STORAGE_BUSY" and cold_e.retryable == true,
+            "a cold open under contention must be retryable, got " .. tostring(cold_e and cold_e.code))
+        assert(warm_v == nil and warm_e.code == "STORAGE_BUSY" and warm_e.retryable == true)
+    else
+        -- WAL: readers keep reading the last commit while a writer holds the lock.
+        assert(cold_v and cold_v.n == 2, "WAL cold read must see the last commit: " .. tostring(cold_e and cold_e.code))
+        assert(warm_v and warm_v.n == 2)
+    end
+    end)
+    if not excl_ok then ffi.C.kill(pid2, 9); ffiutil.isSubProcessDone(pid2, true); error(excl_err, 0) end
+    ffi.C.kill(pid2, 9)
+    waited = 0
+    while not ffiutil.isSubProcessDone(pid2) do
+        ffiutil.usleep(10000); waited = waited + 1
+        assert(waited < 1000, "killed subprocess was not reaped")
+    end
+    assert(cold:get("progress/1").n == 2 and store:get("progress/1").n == 2)
+    cold:close()
+    assert(store:repository():integrityCheck())
+    store:close()
+  end
+end)()
+
+;(function() -- 6. Production factories, concurrent first initialization, record size limit
+    local App = require("esjzone.services.application")
+    local SqlStore = require("esjzone.infra.sql_store")
+    local expected = Device:canUseWAL() and "wal" or "truncate"
+    local data = evidence .. "/factory"
+    local acct = App.accountStoreFor(data, "acct-p")
+    local glob = App.globalStore(data)
+    assert(acct:put("x/1", {n = 1}) and glob:put("x/1", {n = 1}))
+    assert(acct:repository().db.journal_mode == expected and glob:repository().db.journal_mode == expected,
+        "factories follow Device:canUseWAL()")
+    acct:close(); glob:close()
+
+    -- Another process initializes the file between our version probe and our schema transaction.
+    local function race(race_path, outer_open, inner_open, before_version_read)
+    local real_open, raced = Db.open, false
+    Db.open = function(p, o)
+        local db, e = real_open(p, o)
+        Db.open = real_open
+        if db and before_version_read then
+            raced = true
+            assert(inner_open(race_path)):close()
+        elseif db then
+            local real_uv = db.userVersion
+            db.userVersion = function(self)
+                local v = real_uv(self)
+                if not raced then
+                    raced = true
+                    assert(inner_open(race_path)):close()
+                end
+                return v
+            end
+        end
+        return db, e
+    end
+    local first, first_err = outer_open(race_path)
+    Db.open = real_open
+    assert(raced, "race hook did not run")
+    return first, first_err
+    end
+    local open_r = function(p) return AccountDB.open(p, {account_key = "acct-r"}) end
+    local first, first_err = race(evidence .. "/race.sqlite3", open_r, open_r)
+    assert(first, "a concurrently initialized DB must open: " .. tostring(first_err and first_err.code))
+    assert(first.account_key == "acct-r" and first:integrityCheck())
+    first:close()
+    -- ...but a concurrent initializer of a different kind of database is not accepted.
+    for _, early in ipairs({false, true}) do
+        local kind_path = evidence .. "/race-kind-" .. tostring(early) .. ".sqlite3"
+        local wrong, wrong_err = race(kind_path, function(p) return GlobalDB.open(p) end, open_r, early)
+        assert(wrong == nil and wrong_err.code == "DB_CORRUPT",
+            "identity must be rechecked (early=" .. tostring(early) .. "): " .. tostring(wrong_err and wrong_err.code))
+    end
+    local early_first = assert(race(evidence .. "/race-early.sqlite3", open_r, open_r, true))
+    assert(early_first.account_key == "acct-r"); early_first:close()
+
+    -- A retired store (evicted on account switch/logout) never reopens a connection.
+    local opens = 0
+    local retiring = SqlStore.new{root = evidence, open = function()
+        opens = opens + 1
+        return AccountDB.open(evidence .. "/retire.sqlite3", {account_key = "acct-t"})
+    end}
+    assert(retiring:put("progress/1", {n = 1}) and opens == 1)
+    retiring:retire()
+    local rv, re = retiring:get("progress/1")
+    assert(rv == nil and re.code == "ACCOUNT_CHANGED" and opens == 1)
+    local rp_ok, rp_err = retiring:put("progress/1", {n = 2})
+    assert(rp_ok == nil and rp_err.code == "ACCOUNT_CHANGED" and opens == 1)
+
+    -- A store reads records only within its own size limit.
+    local big_path = evidence .. "/limit.sqlite3"
+    local open_big = function() return AccountDB.open(big_path, {account_key = "acct-l"}) end
+    local roomy = SqlStore.new{root = evidence, open = open_big}
+    assert(roomy:put("big/1", {s = string.rep("y", 1024)}))
+    local tight = SqlStore.new{root = evidence, open = open_big, max_bytes = 64}
+    local tv, te = tight:get("big/1")
+    assert(tv == nil and te.code == "STORAGE_CORRUPT")
+    local tp_ok, tp_err = tight:put("big/2", {s = string.rep("y", 1024)})
+    assert(tp_ok == nil and tp_err.code == "STORAGE_INVALID")
+    roomy:close(); tight:close()
+end)()
+
+print("PASS sqlite-storage: identity/schema refused pre-journal, one-shot + copy-on-read BLOBs, bind safety, fork-close guard, non-cascading upserts, immutable renditions, narrow job updates, on-disk account owner, ZSTD BB8 covers + pinned LRU, damaged page detected, SqlStore fork-safe reads/writes, secrets kept in files, prefix keys, JSON depth boundary, TRUNCATE+WAL contention -> retryable STORAGE_BUSY, killed writer rolled back, factories follow canUseWAL, concurrent first init (identity rechecked), read size limit, retired stores stay closed")

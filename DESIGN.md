@@ -8,9 +8,9 @@
 
 ## 持久化与恢复
 
-数据在 `<data>/esjzone/`，accounts/<account-key> 隔离章节、位置、任务与 outbox。严格 JSON 不执行配置文本，schema_version=1，同目录临时文件 flush/close→旧快照备份→原子改名。损坏主文件可读备份，未知 schema 拒绝写。
+数据在 `<data>/esjzone/`，存于 KOReader 自带的 SQLite：全局状态（偏好、封面地址、更新标记、未登录时的缓存与搜索）在 `esjreader.sqlite3`，每个账号的章节、位置、任务与 outbox 在 `accounts/<account-key>/account.sqlite3`，EPUB 等文件放在同一账号目录。单写者封装 `infra/db.lua` 校验库标识与 schema（版本从 1 起算，未知版本拒绝打开），每个账号库记录并核对所属账号。日志模式沿用 KOReader 的 `Device:canUseWAL()`：Paperwhite 7、Scribe 等当前机型用 WAL（读不被写阻塞），只有内核不支持 `/mnt/us` mmap 的 Kindle 2/DX 退回 TRUNCATE；两种模式都 synchronous=FULL。写锁等待 1.5 秒，超时返回可重试的 `STORAGE_BUSY`。读取失败一律不当作“没有数据”写回。插件任务在 fork 子进程中运行，每个进程各自打开连接，绝不复用继承来的连接。
 
-在 KOReader 使用已核对的 ffi/util.fsyncOpenedFile 与 fsyncDirectory，同步文件和改名目录；独立纯 Lua 环境不可用时只做 flush。最终仍须在 Kindle 文件系统验证断电/磁盘满。快照预算 4 MiB，超限报错。普通缓存清理不可删除进度/outbox/用户 .sdr。
+登录会话与记住的密码不进 SQLite（删除的行会残留在空闲页），仍是独立的严格 JSON 文件：同目录临时文件 flush/close→旧快照备份→原子改名，用 ffi/util.fsyncOpenedFile 与 fsyncDirectory 落盘，登出时删除全部副本。最终仍须在 Kindle 文件系统验证断电/磁盘满。单条记录预算 4 MiB，超限报错。普通缓存清理不可删除进度/outbox/用户 .sdr。
 
 ## 阅读、下载与同步
 

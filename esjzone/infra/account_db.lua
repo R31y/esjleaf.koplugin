@@ -12,6 +12,11 @@ AccountDB.APP_ID = 0x45534A41 -- "ESJA"
 AccountDB.SCHEMA_VERSION = 1
 
 local SCHEMA_SQL = [[
+CREATE TABLE IF NOT EXISTS kv (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS publications (
     pub_id         TEXT PRIMARY KEY,
     source_id      TEXT NOT NULL DEFAULT 'esj',
@@ -179,9 +184,15 @@ function AccountDB.open(path, opts)
     })
     if not db then return nil, err end
 
-    local uv = db:userVersion()
+    local ok_uv, uv = pcall(db.userVersion, db)
+    if not ok_uv then
+        db:close()
+        return Db._failSqlite("DB_READ_FAILED", uv)
+    end
     if (opts.mode or "rwc") ~= "ro" then
-        if uv == 0 then
+        -- A file that was empty at the probe goes through the locked re-check even if another
+        -- process has initialized it since, so its identity is always verified.
+        if uv == 0 or db:isInitiallyEmpty() then
             if not db:isInitiallyEmpty() then
                 db:close()
                 return nil, {code = "DB_CORRUPT", message = "非空帳號資料庫缺少 ESJReader 版本標記", retryable = false}
@@ -193,6 +204,16 @@ function AccountDB.open(path, opts)
                 return nil, {code = "INVALID_ACCOUNT", message = "建立帳號資料庫需要帳號識別", retryable = false}
             end
             local ok, se = db:transaction(function(d)
+                -- Another process may have initialized the file since the probe; the owner and
+                -- schema checks below then apply to its result.
+                local current = d:userVersion()
+                if current == AccountDB.SCHEMA_VERSION then
+                    if d:applicationId() == AccountDB.APP_ID then return true end
+                    return nil, {code = "DB_CORRUPT", message = "database identity mismatch", retryable = false}
+                end
+                if current ~= 0 then
+                    return nil, {code = "SCHEMA_UNSUPPORTED", message = "unsupported schema " .. tostring(current), retryable = false}
+                end
                 local ok_s, e_s = d:execRaw(SCHEMA_SQL)
                 if not ok_s then return nil, e_s end
                 local ok_o, e_o = d:run("INSERT INTO account_owner(id, account_key) VALUES (1, ?);", opts.account_key)
@@ -215,7 +236,11 @@ function AccountDB.open(path, opts)
 
     -- The persisted owner is authoritative; a caller-supplied key is only compared with it.
     local owner, oe = db:queryOne("SELECT account_key FROM account_owner WHERE id = 1;", {})
-    if oe or not owner or type(owner[1]) ~= "string"
+    if oe then
+        db:close()
+        return nil, oe
+    end
+    if not owner or type(owner[1]) ~= "string"
         or (opts.account_key ~= nil and owner[1] ~= tostring(opts.account_key)) then
         db:close()
         return nil, {code = "ACCOUNT_MISMATCH", retryable = false,
@@ -860,6 +885,40 @@ function AccountDB:getSeenUpdates()
     local out = {}
     for i = 1, #rows do out[rows[i][1]] = rows[i][2] end
     return out
+end
+
+-- Generic keyed records (JSON values) for state without a dedicated table yet.
+-- With max_bytes, an oversized value is reported (TOO_LARGE) without loading it into memory.
+function AccountDB:getKv(key, max_bytes)
+    max_bytes = math.floor(tonumber(max_bytes) or 2147483647)
+    local row, err = self.db:queryOne(
+        "SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= ? THEN value_json END FROM kv WHERE key = ?;",
+        {max_bytes, tostring(key)})
+    if err then return nil, err end
+    if not row then return nil end
+    if row[1] == nil then return nil, {code = "TOO_LARGE", message = "record exceeds " .. tostring(max_bytes) .. " bytes"} end
+    return row[1]
+end
+
+function AccountDB:putKv(key, value_json)
+    return self.db:run(
+        "INSERT INTO kv(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;",
+        tostring(key), value_json, self.clock()
+    )
+end
+
+-- Keys starting with `prefix`, sorted. substr() compares bytes, so LIKE wildcards in keys are inert.
+function AccountDB:listKvKeys(prefix)
+    prefix = tostring(prefix or "")
+    local rows, err = self.db:queryAll("SELECT key FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key;", {#prefix, prefix})
+    if not rows then return nil, err end
+    local out = {}
+    for i = 1, #rows do out[i] = rows[i][1] end
+    return out
+end
+
+function AccountDB:removeKv(key)
+    return self.db:run("DELETE FROM kv WHERE key = ?;", tostring(key))
 end
 
 return AccountDB

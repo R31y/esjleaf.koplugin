@@ -52,4 +52,17 @@ return function(t)
         local missing,me=downloads:prepareRemoval(selection)
         t.eq(missing,nil); t.eq(me.code,"NOT_CACHED"); t.ok(Epub.exists(pub.epub_path))
     end)
+    t.test("Removing jobs after a failed read writes nothing",function()
+        local writes=0
+        local store={get=function() return nil,{code="STORAGE_BUSY",retryable=true} end,
+            put=function() writes=writes+1; return true end}
+        local downloads=Download.new{store=store,reading={root="unused"},account_key="synthetic"}
+        local ok,e=downloads:retain(function() return true end)
+        t.eq(ok,nil); t.eq(e.code,"STORAGE_BUSY"); t.eq(writes,0)
+        local data={["jobs/index"]={{job_id="a",state="READY"},{job_id="b",state="PAUSED"}}}
+        store={get=function(_,k,d) return Util.copy(data[k] or d) end,put=function(_,k,v) data[k]=Util.copy(v); return true end}
+        downloads=Download.new{store=store,reading={root="unused"},account_key="synthetic"}
+        t.ok(downloads:retain(function(j) return j.state~="READY" end))
+        t.eq(#data["jobs/index"],1); t.eq(data["jobs/index"][1].job_id,"b")
+    end)
 end

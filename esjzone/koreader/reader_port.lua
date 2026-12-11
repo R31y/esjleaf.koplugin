@@ -1,6 +1,8 @@
 local Epub = require("esjzone.infra.epub")
 local ReaderPort = {}
 ReaderPort.__index = ReaderPort
+-- Attempts to re-read saved progress after a storage error before giving up (saves stay blocked).
+ReaderPort.CAPTURE_RETRIES = 6
 local pending_open = {}
 local pending_open_seq = 0
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
@@ -109,7 +111,9 @@ function ReaderPort:_scheduleInitialCapture(ui)
     local generation = self.generation
     self.capture_pending = true
     self.suppressed = true
-    self.capture_timer = function()
+    self.capture_attempts = 0
+    local capture
+    capture = function()
         self.capture_timer = nil
         if generation ~= self.generation or not ui or not ui.document or self.suspended then return end
         local raw_pending = self.publication and pending_open[self.publication.epub_path]
@@ -117,7 +121,18 @@ function ReaderPort:_scheduleInitialCapture(ui)
         local pending = (raw_pending and self.attached_open_id ~= nil and raw_pending.open_id == self.attached_open_id)
             and raw_pending or nil
         if not positionAtBoundary(ui, pending) and not (pending and pending.chapter_index) then
-            self:_restoreProgress(ui)
+            local _, restore_error = self:_restoreProgress(ui)
+            if restore_error then
+                -- Unknown saved position: keep saves blocked (a save now could overwrite the position
+                -- we failed to restore) and retry this attach with backoff.
+                self.last_error = restore_error
+                self.capture_attempts = (self.capture_attempts or 0) + 1
+                if self.capture_attempts <= ReaderPort.CAPTURE_RETRIES then
+                    self.capture_timer = capture
+                    self.schedule(math.min(5, 0.5 * 2 ^ (self.capture_attempts - 1)), capture)
+                end
+                return
+            end
         end
         self.last_xpointer = self:_xpointer(ui)
         self.capture_pending = false
@@ -132,6 +147,7 @@ function ReaderPort:_scheduleInitialCapture(ui)
         end
         if pending and pending.user_initiated then self:_queueCandidate(ui, self.last_xpointer) end
     end
+    self.capture_timer = capture
     -- ReaderRolling initializes its stable XPointer during ReaderReady.
     self.schedule(0.15, self.capture_timer)
 end
@@ -197,7 +213,8 @@ function ReaderPort:_notice(message)
 end
 function ReaderPort:_restoreProgress(ui)
     if not self.publication or not ui.document or not ui.rolling then return end
-    local old = self.store:get("progress/" .. safe(self.publication.book_id))
+    local old, oe = self.store:get("progress/" .. safe(self.publication.book_id))
+    if oe then return nil, oe end
     if not old or old.publication_revision == self.publication.revision then return end
     local index, entry
     for i, candidate in ipairs(self.publication.entries or {}) do
@@ -255,8 +272,13 @@ function ReaderPort:_queueCandidate(ui, xp)
             or self:_xpointer(ui) ~= xp then return end
         local saved, e = self:save(ui)
         if saved and self.last_intent_chapter ~= saved.chapter_key then
-            self.last_intent_chapter = saved.chapter_key
-            if self.on_intent then self.on_intent(saved) end
+            -- Mark the chapter delivered only once the intent was durably recorded, so a failed
+            -- outbox write is retried on the next dwell in the same chapter.
+            local delivered, intent_error = true, nil
+            if self.on_intent then delivered, intent_error = self.on_intent(saved) end
+            if delivered ~= false and intent_error == nil then
+                self.last_intent_chapter = saved.chapter_key
+            else self.last_error = intent_error end
         elseif not saved then self.last_error = e end
     end
     self.schedule(self.dwell_interval, self.dwell_timer)

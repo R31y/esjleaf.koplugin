@@ -99,8 +99,14 @@ function PosixIpc.close(fd)
 end
 
 function PosixIpc.getpid()
-    if not available then return 0 end
-    return tonumber(C.getpid())
+    if available then return tonumber(C.getpid()) end
+    -- Other fork-capable hosts (e.g. the macOS emulator) still need a real PID for fork ownership.
+    if ok_ffi and ffi then
+        pcall(ffi.cdef, "int getpid(void);")
+        local ok, pid = pcall(function() return ffi.C.getpid() end)
+        if ok and pid then return tonumber(pid) end
+    end
+    return 0
 end
 
 -- Create a brand-new private owner-only (0700) directory exclusively.

@@ -60,6 +60,13 @@ return function(t)
                 ["outbox/100"]={chapter_key="/forum/1/2.html",status="pending"},
             }
             local store={get=function(_,key,default) local v=values[key]; if v==nil then return default end; return v end}
+            store.keys=function(_,prefix)
+                local ids={}
+                for key in pairs(values) do
+                    if key:sub(1,#prefix)==prefix then ids[#ids+1]=key:sub(#prefix+1) end
+                end
+                table.sort(ids); return ids
+            end
             local requested,observations,worker_calls,events,notices={},0,0,{},0
             local after_request
             local sync={observe=function() observations=observations+1; return true end,
@@ -136,12 +143,6 @@ return function(t)
             values["outbox/100"]=nil; values["outbox/200"]=nil
             values["progress/100"]={book_id="100",chapter_key="/forum/1/2.html",local_seq=7}
             values["progress/300"]={book_id="300",chapter_key="/forum/3/4.html",local_seq=8}
-            store.root="account-root"
-            store.fs={attributes=function() return "directory" end,dir=function(path)
-                local entries=path:match("/progress$") and {"100.json","100.json.bak","300.json.bak","300.json.tmp"} or {}
-                local i=0
-                return function() i=i+1; return entries[i] end
-            end}
             app.sync_failures={["100"]={account_key="account-a",generation=6,retry_at=os.time()+3600}}
             plugin:overwriteLocalProgress(); plugin:overwriteLocalProgress()
             t.eq(#timers,1,"repeated taps must not queue duplicate batches"); drain()

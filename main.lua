@@ -225,13 +225,15 @@ function ESJ:readerPort()
     local store=self.app:accountStore()
     if not store then if self.port then self.port:suspend(); self.port=nil end; return nil end
     local snapshot=self.app.client:snapshot()
-    if not self.port or self.port_root~=store.root or self.port_generation~=snapshot.generation then
+    -- A new store instance (account switch, logout, re-login) always gets a new port.
+    if not self.port or self.port_store~=store or self.port_root~=store.root or self.port_generation~=snapshot.generation then
         if self.port then self.port:suspend() end
+        self.port_store=store
         self.port_root=store.root
         self.port_generation=snapshot.generation
         local expected_account,expected_generation=snapshot.account.account_key,snapshot.generation
         self.port=require("esjzone.koreader.reader_port").new{store=store,on_intent=function(position)
-            self:onReadingIntent(position,expected_account,expected_generation)
+            return self:onReadingIntent(position,expected_account,expected_generation)
         end}
     end
     return self.port
@@ -251,7 +253,7 @@ function ESJ:onReadingIntent(position,expected_account,expected_generation)
     end
     local sync,e=self:syncService(); if not sync then return nil,e end
     local ok,observation_error=sync:observe(position)
-    if not ok then self.screens:error(observation_error); return end
+    if not ok then self.screens:error(observation_error); return nil,observation_error end
     -- New reading is a new intent; an older failed attempt must not delay it.
     if self.app.sync_failures then self.app.sync_failures[tostring(position.book_id)]=nil end
     local NetworkMgr=require("ui/network/manager")
@@ -356,11 +358,6 @@ function ESJ:bindScreens()
         table.sort(items,function(x,y) return x.key<y.key end)
         screens:menu(book.title,items,{caption="已下载 "..#items.." 章"})
     end
-    local function removeJobs(services,keep)
-        local kept={}
-        for _,job in ipairs(services.download:list() or {}) do if keep(job) then kept[#kept+1]=job end end
-        return services.store:put("jobs/index",kept)
-    end
     screens.manageDownloads=function(_,books)
         local services,e=self:services(); if not services then return screens:error(e) end
         screens:pickDownloads(books,function(selected,count,view)
@@ -425,7 +422,7 @@ function ESJ:bindScreens()
         end
         view=require("esjzone.ui.rows"):new{title=title,caption="下载任务",back=true,rows=rows,footer=footer,
             actions={{text="删除任务",callback=guarded(services,function()
-                local ok,re=removeJobs(services,function(j) return j.job_id~=job.job_id end); if not ok then return screens:error(re) end
+                local ok,re=services.download:retain(function(j) return j.job_id~=job.job_id end); if not ok then return screens:error(re) end
                 view:close(); screens:jobs()
             end)}}}
         UIManager:show(view)
@@ -444,7 +441,7 @@ function ESJ:bindScreens()
         if screens.jobs_view and not screens.jobs_view.closed then screens.jobs_view:close() end
         local view=require("esjzone.ui.rows"):new{title="下载任务",back=true,rows=rows,empty_text="没有下载任务",
             actions=finished>0 and {{text="清除已完成",callback=guarded(services,function()
-                local ok,re=removeJobs(services,function(j) return j.state~="READY" end); if not ok then return screens:error(re) end
+                local ok,re=services.download:retain(function(j) return j.state~="READY" end); if not ok then return screens:error(re) end
                 screens:jobs()
             end)}} or nil}
         screens.jobs_view=view
@@ -567,17 +564,11 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
     for _,publication in ipairs(publications) do
         add(publication.book_id)
     end
-    -- Reading records outlive deleted downloads. Include their durable files,
-    -- including a recoverable backup left by an interrupted atomic write.
+    -- Reading records outlive deleted downloads, so enumerate them from the account store.
     for _,kind in ipairs(overwrite_local and {"progress","outbox"} or {"outbox"}) do
-        local store=services.store
-        local directory=store.root and store.root.."/"..kind
-        if directory and store.fs.attributes(directory,"mode")=="directory" then
-            for name in store.fs.dir(directory) do
-                local id=name:match("^(%d+)%.json$") or name:match("^(%d+)%.json%.bak$")
-                if id then add(id) end
-            end
-        end
+        local names,ke=services.store:keys(kind.."/")
+        if not names then if explicit then self.screens:error(ke) end; return end
+        for _,name in ipairs(names) do add(name) end
     end
     if book_id then add(book_id) end
     table.sort(ids)

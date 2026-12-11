@@ -185,6 +185,20 @@ toc_ui.toc.toc[1].title="Changed TOC"
 xp="xp-unknown"; local intent_count=#intents; port:observe(toc_ui,"PageUpdate"); advance(3)
 check(#intents==intent_count, "unmatched TOC refuses guessed chapter mapping")
 port:observe(toc_ui,"CloseDocument")
+-- An intent whose outbox write failed is retried on the next dwell in the same chapter.
+local intent_attempts=0
+local retry_port=Reader.new{store=port_store,on_intent=function()
+        intent_attempts=intent_attempts+1
+        if intent_attempts==1 then return nil,{code="STORAGE_BUSY",retryable=true} end
+    end,on_notice=function() end,schedule=schedule,unschedule=unschedule,clock=function() return now end}
+xp="xp-r0"; retry_port:attach(ui,one); advance(3)
+xp="xp-r1"; retry_port:observe(ui,"PageUpdate"); advance(3)
+check(intent_attempts==1, "first dwell delivers an intent")
+xp="xp-r2"; retry_port:observe(ui,"PageUpdate"); advance(3)
+check(intent_attempts==2, "a failed intent is retried in the same chapter")
+xp="xp-r3"; retry_port:observe(ui,"PageUpdate"); advance(3)
+check(intent_attempts==2, "a delivered intent is not repeated in the same chapter")
+retry_port:observe(ui,"CloseDocument")
 -- New publication recovery is gated by stable chapter/content and checked DOM.
 local migration_store=memoryStore()
 local migration_xp="initial"
@@ -216,6 +230,23 @@ migration_xp="native-saved-position"
 migration_port:attach(migration_ui,newpub); advance(1)
 check(#notices==notice_count and migration_xp=="native-saved-position",
     "normal chapter navigation keeps native position without a false revision warning")
+-- A failed progress read must not unblock saves: the unknown position is restored on retry.
+migration_port:observe(migration_ui,"CloseDocument")
+migration_store:put("progress/migration",{chapter_key="stable-B",publication_revision="old",content_revision="changed",
+    xpointer="old",local_seq=9})
+local real_get,failed_reads=migration_store.get,1
+migration_store.get=function(self,key,default)
+    if key=="progress/migration" and failed_reads>0 then failed_reads=failed_reads-1; return nil,{code="STORAGE_BUSY",retryable=true} end
+    return real_get(self,key,default)
+end
+migration_xp="unrestored-native-position"
+migration_port:attach(migration_ui,newpub); advance(0.2)
+check(migration_port.capture_pending==true and migration_port:save(migration_ui)==false,
+    "saves stay blocked after a failed progress read")
+check(migration_store:get("progress/migration").xpointer=="old", "the saved position is not overwritten")
+advance(3)
+check(migration_xp=="chapter-B-start" and migration_port.capture_pending==false, "restoration is retried and then saves resume")
+migration_store.get=real_get
 migration_port:suspend()
 -- File-backed chapters are processed in bounded chunks by the ZIP writer.
 local fragment_path=root.."/large-fragment.xhtml"

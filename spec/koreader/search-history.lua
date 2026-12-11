@@ -56,7 +56,38 @@ UIManager:scheduleIn(0.1,function()
         assert(other:put("search/recent",{"另一个账号的记录"})); active=other
         view=screens:search(); tap("delete-history:另一个账号的记录")
         assert(#other:get("search/recent")==0 and #store:get("search/recent")==0)
-        view:close(); complete=true
+        view:close()
+        -- A failed read is never written back: that would erase history, update badges, cover URLs or settings.
+        local writes=0
+        local broken={get=function() return nil,{code="STORAGE_BUSY",retryable=true} end,
+            put=function() writes=writes+1; return true end}
+        active=broken; app.store=broken
+        screens:search("读失败时不覆盖历史")
+        screens:markSeen({book_id="9",latest_title="新章"})
+        screens:rememberCovers({{book_id="9",cover_url="https://example.invalid/c.png"}})
+        local prefs,pe=screens:preferences()
+        assert(type(prefs)=="table" and pe.code=="STORAGE_BUSY")
+        local saved,se=screens:savePreferences(prefs,pe)
+        assert(saved==nil and se.code=="STORAGE_BUSY")
+        assert(writes==0,"failed reads must not be written back")
+        -- A failed save restores the settings snapshot, so a later save cannot persist it.
+        app.store={get=function(_,_,d) return d end,put=function() return nil,{code="STORAGE_BUSY",retryable=true} end}
+        local committed,edited={covers=true},{covers=true}
+        edited.covers=false
+        assert(screens:savePreferences(edited,nil,committed)==nil and edited.covers==true)
+        -- Unreadable preferences are not consent to remember the password.
+        app.store=broken
+        local credential_writes=0
+        app.run=function() return {account_key="acct-alpha"} end
+        app.saveCredentials=function() credential_writes=credential_writes+1 end
+        local input,task,home=screens.input,screens.task,screens.home
+        screens.input=function(_,_,_,callback) callback("x") end
+        screens.task=function(_,fn) fn() end
+        screens.home=function() end
+        screens:login()
+        screens.input,screens.task,screens.home=input,task,home
+        assert(credential_writes==0,"credentials must not be saved when the opt-out is unreadable")
+        complete=true
         print("PASS ESJ search history: separate tap/delete, persisted deletion, no query on delete, no stacked menu, empty state and account stores")
         UIManager:quit(0)
     end,debug.traceback)

@@ -15,6 +15,11 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     key        TEXT PRIMARY KEY,
     value      TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS kv (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS preferences (
     key        TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
@@ -78,14 +83,30 @@ function GlobalDB.open(path, opts)
     })
     if not db then return nil, err end
 
-    local uv = db:userVersion()
+    local ok_uv, uv = pcall(db.userVersion, db)
+    if not ok_uv then
+        db:close()
+        return Db._failSqlite("DB_READ_FAILED", uv)
+    end
     if (opts.mode or "rwc") ~= "ro" then
-        if uv == 0 then
+        -- A file that was empty at the probe goes through the locked re-check even if another
+        -- process has initialized it since, so its identity is always verified.
+        if uv == 0 or db:isInitiallyEmpty() then
             if not db:isInitiallyEmpty() then
                 db:close()
                 return nil, {code = "DB_CORRUPT", message = "非空資料庫缺少 ESJReader 版本標記", retryable = false}
             end
             local ok, se = db:transaction(function(d)
+                -- Another process may have initialized the file since the probe; the owner and
+                -- schema checks below then apply to its result.
+                local current = d:userVersion()
+                if current == GlobalDB.SCHEMA_VERSION then
+                    if d:applicationId() == GlobalDB.APP_ID then return true end
+                    return nil, {code = "DB_CORRUPT", message = "database identity mismatch", retryable = false}
+                end
+                if current ~= 0 then
+                    return nil, {code = "SCHEMA_UNSUPPORTED", message = "unsupported schema " .. tostring(current), retryable = false}
+                end
                 local ok_s, e_s = d:execRaw(SCHEMA_SQL)
                 if not ok_s then return nil, e_s end
                 d:setSchemaMeta(GlobalDB.APP_ID, GlobalDB.SCHEMA_VERSION)
@@ -381,6 +402,40 @@ function GlobalDB:storageStats()
         anon_cache_count = p_row and p_row[1] or 0,
         anon_cache_bytes = p_row and p_row[2] or 0,
     }
+end
+
+-- Generic keyed records (JSON values) for state without a dedicated table yet.
+-- With max_bytes, an oversized value is reported (TOO_LARGE) without loading it into memory.
+function GlobalDB:getKv(key, max_bytes)
+    max_bytes = math.floor(tonumber(max_bytes) or 2147483647)
+    local row, err = self.db:queryOne(
+        "SELECT CASE WHEN length(CAST(value_json AS BLOB)) <= ? THEN value_json END FROM kv WHERE key = ?;",
+        {max_bytes, tostring(key)})
+    if err then return nil, err end
+    if not row then return nil end
+    if row[1] == nil then return nil, {code = "TOO_LARGE", message = "record exceeds " .. tostring(max_bytes) .. " bytes"} end
+    return row[1]
+end
+
+function GlobalDB:putKv(key, value_json)
+    return self.db:run(
+        "INSERT INTO kv(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;",
+        tostring(key), value_json, self.clock()
+    )
+end
+
+-- Keys starting with `prefix`, sorted. substr() compares bytes, so LIKE wildcards in keys are inert.
+function GlobalDB:listKvKeys(prefix)
+    prefix = tostring(prefix or "")
+    local rows, err = self.db:queryAll("SELECT key FROM kv WHERE substr(key, 1, ?) = ? ORDER BY key;", {#prefix, prefix})
+    if not rows then return nil, err end
+    local out = {}
+    for i = 1, #rows do out[i] = rows[i][1] end
+    return out
+end
+
+function GlobalDB:removeKv(key)
+    return self.db:run("DELETE FROM kv WHERE key = ?;", tostring(key))
 end
 
 return GlobalDB

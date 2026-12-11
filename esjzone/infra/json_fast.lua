@@ -37,7 +37,6 @@ local function normalize_decoded(value, depth, preserve_null)
 end
 
 local function prepare_encode(value, depth, seen)
-    if depth > MAX_DEPTH then error("JSON nesting limit", 0) end
     if value == nil or value == Codec.null or (rj_null ~= nil and value == rj_null) then
         return rj_null
     end
@@ -48,6 +47,8 @@ local function prepare_encode(value, depth, seen)
         return value
     end
     if typ ~= "table" or seen[value] then error("Invalid JSON value", 0) end
+    -- `depth` containers enclose this one; the decoder rejects more than MAX_DEPTH in total.
+    if depth >= MAX_DEPTH then error("JSON nesting limit", 0) end
     seen[value] = true
 
     local n, count, is_array = #value, 0, true
@@ -149,6 +150,8 @@ function JsonFast.encode(value, opts)
     if not rapidjson then
         local ok, raw = pcall(Codec.encode, value)
         if not ok then return err("JSON_INVALID", tostring(raw)) end
+        -- Codec counts depth differently; never write what decode() would refuse.
+        if not check_nesting_depth(raw, MAX_DEPTH) then return err("JSON_INVALID", "JSON nesting limit exceeded") end
         if #raw > max_bytes then return err("JSON_TOO_LARGE", "JSON output exceeds byte budget") end
         return raw
     end

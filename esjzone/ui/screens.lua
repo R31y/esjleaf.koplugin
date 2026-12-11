@@ -162,8 +162,25 @@ function Screens:input(title,hint,submit,password,initial,english,multiline)
     end
     return dialog
 end
+-- Read-modify-write callers must not save after a failed read: that would reset every setting.
 function Screens:preferences()
-    return self.app.store:get("ui/preferences",{}) or {}
+    local prefs,e=self.app.store:get("ui/preferences",{})
+    return prefs or {},e
+end
+-- `committed` is the last persisted state: a failed save restores `prefs` from it, so an earlier
+-- failed toggle is never persisted later by an unrelated successful one.
+local function replaceContents(target,source)
+    for k in pairs(target) do target[k]=nil end
+    for k,v in pairs(require("esjzone.domain.util").copy(source)) do target[k]=v end
+end
+function Screens:savePreferences(prefs,read_error,committed)
+    local ok,e
+    if read_error then e=read_error else ok,e=self.app.store:put("ui/preferences",prefs) end
+    if committed then
+        if ok then replaceContents(committed,prefs) else replaceContents(prefs,committed) end
+    end
+    if not ok then return nil,e end
+    return true
 end
 function Screens:coverService()
     if not self.cover_service then
@@ -171,12 +188,16 @@ function Screens:coverService()
     end
     return self.cover_service
 end
+-- Second value is false when the cache could not be read, so callers never write it back.
 function Screens:coverURLs()
-    return self.app.store:get("cache/cover-urls",{}) or {}
+    local urls=self.app.store:get("cache/cover-urls",{})
+    return urls or {},urls~=nil
 end
 -- Remember cover URLs seen on any listing so shelves rarely need a detail lookup.
 function Screens:rememberCovers(books)
-    local urls,changed=self:coverURLs(),false
+    local urls,readable=self:coverURLs()
+    if not readable then return end
+    local changed=false
     for _,book in ipairs(books or {}) do
         if book.book_id and book.cover_url and urls[book.book_id]~=book.cover_url then urls[book.book_id]=book.cover_url; changed=true end
     end
@@ -240,13 +261,14 @@ end
 function Screens:pollCovers()
     local ffiutil=require("ffi/util")
     local covers,urls,changed=self:coverService(),nil,false
+    local urls_readable=true
     local ready={}
     for id,job in pairs(self.cover_jobs) do
         if ffiutil.isSubProcessDone(job.pid) then
             local ok,packet=pcall(Codec.decode,ffiutil.readAllFromFD(job.fd) or "")
             local url=ok and type(packet)=="table" and type(packet.url)=="string" and packet.url or "!"
             self.cover_jobs[id]=nil
-            urls=urls or self:coverURLs()
+            if not urls then urls,urls_readable=self:coverURLs() end
             -- "!" means the lookup itself failed, so it remains eligible for a bounded retry.
             if url=="!" then self.cover_failed[id]=(self.cover_failed[id] or 0)+1; changed=changed or true; goto continue end
             if urls[id]~=(url~="" and url or false) then urls[id]=url~="" and url or false; changed="urls" end
@@ -259,7 +281,7 @@ function Screens:pollCovers()
         end
         ::continue::
     end
-    if changed=="urls" then self.app.store:put("cache/cover-urls",urls) end
+    if changed=="urls" and urls_readable then self.app.store:put("cache/cover-urls",urls) end
     local target=self.cover_target
     if changed and target and not target.view.closed then
         urls=self:coverURLs()
@@ -380,7 +402,8 @@ function Screens:home()
         empty_action={text="登录 ESJ Zone",callback=function() self:login() end}}
 end
 function Screens:more()
-    local prefs=self:preferences()
+    local prefs,prefs_err=self:preferences()
+    local prefs_committed=require("esjzone.domain.util").copy(prefs)
     local account=self.app:account()
     local K=require("esjzone.ui.kit")
     local function card(width)
@@ -399,27 +422,31 @@ function Screens:more()
         {section=true,text="设置"},
         {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
             prefs.covers=prefs.covers==false
-            local ok,e=self.app.store:put("ui/preferences",prefs)
-            if not ok then return self:error(e) end
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
+            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
+            if not ok then self:more(); return self:error(e) end
             self:more()
         end},
         {text="封面并发",value=(tonumber(prefs.cover_concurrency) or 16).." 张",callback=function()
             local next_value={[4]=8,[8]=16,[16]=4}
             prefs.cover_concurrency=next_value[tonumber(prefs.cover_concurrency) or 16] or 16
-            local ok,e=self.app.store:put("ui/preferences",prefs)
-            if not ok then return self:error(e) end
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
+            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
+            if not ok then self:more(); return self:error(e) end
             self:more()
         end},
         {text="预加载章节",value="前后各 "..(tonumber(prefs.preload) or 1).." 章",callback=function()
             prefs.preload=((tonumber(prefs.preload) or 1)+1)%4
-            local ok,e=self.app.store:put("ui/preferences",prefs)
-            if not ok then return self:error(e) end
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
+            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
+            if not ok then self:more(); return self:error(e) end
             self:more()
         end},
         {text="记住密码",value=prefs.remember_password==false and "关" or "开",callback=function()
             prefs.remember_password=prefs.remember_password==false
-            local ok,e=self.app.store:put("ui/preferences",prefs)
-            if not ok then return self:error(e) end
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
+            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
+            if not ok then self:more(); return self:error(e) end
             if not prefs.remember_password then self.app:clearCredentials() end
             self:more()
         end},
@@ -455,7 +482,9 @@ function Screens:login()
         self:input("密码","",function(password)
             self:task(function()
                 local value,e=self.app:run("登录中…",function(c) return c:login(email,password,true) end)
-                if value and self:preferences().remember_password~=false then self.app:saveCredentials(email,password) end
+                -- Unreadable preferences must not count as consent to store the password.
+                local login_prefs,login_prefs_err=self:preferences()
+                if value and not login_prefs_err and login_prefs.remember_password~=false then self.app:saveCredentials(email,password) end
                 password=nil; email=nil
                 if value then self:home() else self:error(e) end
             end)
@@ -626,8 +655,10 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
                 local keyword=q
                 items[#items+1]={text=keyword,callback=function() view:close(); self:search(keyword) end,
                     remove_callback=function()
+                        local saved_list,re=store:get("search/recent",{})
+                        if not saved_list then self:error(re); return end
                         local remaining={}
-                        for _,saved in ipairs(store:get("search/recent",{}) or {}) do
+                        for _,saved in ipairs(saved_list) do
                             if saved~=keyword then remaining[#remaining+1]=saved end
                         end
                         local ok,e=store:put("search/recent",remaining)
@@ -641,9 +672,13 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
         return view
     end
     local store=self.app:accountStore() or self.app.store
-    local recent=store:get("search/recent",{}) or {}; local next_recent={query}
-    for _,q in ipairs(recent) do if q~=query and #next_recent<12 then next_recent[#next_recent+1]=q end end
-    store:put("search/recent",next_recent)
+    -- Unreadable history is left alone rather than replaced by this single query.
+    local recent=store:get("search/recent",{})
+    if recent then
+        local next_recent={query}
+        for _,q in ipairs(recent) do if q~=query and #next_recent<12 then next_recent[#next_recent+1]=q end end
+        store:put("search/recent",next_recent)
+    end
     self:task(function()
         local page,e=self.app:cached("search",query..tostring(cursor),function(c) return c:search(query,opts or {},cursor) end,{quiet=self.extending_quiet})
         if not page then
@@ -692,10 +727,12 @@ end
 -- Opening a book counts as seeing its latest chapter: its shelf update badge clears.
 function Screens:markSeen(book)
     if not book.book_id or not book.latest_title then return end
-    local seen=self.app.store:get("ui/seen-updates",{}) or {}
-    if seen[book.book_id]==book.latest_title then return end
-    seen[book.book_id]=book.latest_title
-    self.app.store:put("ui/seen-updates",seen)
+    local seen=self.app.store:get("ui/seen-updates",{})
+    if seen and seen[book.book_id]==book.latest_title then return end
+    if seen then
+        seen[book.book_id]=book.latest_title
+        self.app.store:put("ui/seen-updates",seen)
+    end
     if book.has_update then book.has_update=false; if self.library and not self.library.closed then self.library:refresh() end end
 end
 function Screens:detail(book,fallback,refresh)

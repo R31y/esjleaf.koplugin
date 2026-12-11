@@ -87,4 +87,23 @@ return function(t)
         end)
         t.eq(e.code,"CANCELLED"); t.eq(next(stores.b),nil)
     end)
+    t.test("Switching accounts closes the previous account store at once",function()
+        local app=fixture()
+        -- Like a forked task: the operation's client changes never leak into the parent directly.
+        app.worker={run=function(_,fn)
+            local saved=Util.copy(app.client.state)
+            local result=fn()
+            app.client.state=saved
+            return result
+        end,cancel=function() end}
+        local closed={}
+        app.account_store_factory=function(_,key) return {root=key,close=function() closed[#closed+1]=key end} end
+        app.client.state.account={account_key="acct-a"}
+        t.ok(app:accountStore())
+        t.ok(app:run("test",function(c) c.state.account={account_key="acct-b"}; return true end))
+        t.eq(closed[1],"acct-a")
+        t.ok(app:accountStore()); t.eq(#closed,1)
+        t.ok(app:run("test",function() return true end)); t.eq(#closed,1)
+        t.ok(app:logout()); t.eq(closed[2],"acct-b")
+    end)
 end

@@ -78,6 +78,14 @@ function Download:commitRemoval(plan)
     -- Native sidecars, exact progress, pending sync and reusable source caches remain.
     return true
 end
+-- Keep only jobs for which keep(job) is true. A failed read is never written back as an empty list.
+function Download:retain(keep)
+    local jobs, e = self:list()
+    if not jobs then return nil, e end
+    local kept = {}
+    for _, job in ipairs(jobs) do if keep(job) then kept[#kept + 1] = job end end
+    return self.store:put("jobs/index", kept)
+end
 function Download:_save(job)
     local owned, oe=self:_owned(job)
     if not owned then return nil,oe end
