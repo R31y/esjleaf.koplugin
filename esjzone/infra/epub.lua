@@ -154,10 +154,13 @@ function Epub.build(options)
     end
     if exists(options.path) then return err("PUBLICATION_EXISTS", "Existing EPUB is immutable") end
     local id = "urn:esjzone:" .. tostring(options.book_id or "unknown") .. ":" .. tostring(options.revision or "1")
+    -- Include a deterministic revision marker in the first 1 KiB of the EPUB (after mimetype and
+    -- container.xml) so KOReader's util.partialMD5() hash-mode sidecars never collide across updates.
+    local css_rev = tostring(options.revision or "1"):gsub("[^%w_.:-]", "_")
     local entries = {
         {name="mimetype", data="application/epub+zip"},
         {name="META-INF/container.xml", data='<?xml version="1.0" encoding="UTF-8"?>\n<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'},
-        {name="OEBPS/style.css",data="body { line-height: 1.5; } img { max-width: 100%; max-height: 68vh; width: auto; height: auto; } pre { white-space: pre-wrap; } rt { font-size: 0.6em; } .esj-summary { font-weight: bold; margin: 1em 0 0.3em; border-bottom: 1px solid #000; } .esj-details { margin-bottom: 1em; }"},
+        {name="OEBPS/style.css",data="/* esj-rev:" .. css_rev .. " */\nbody { line-height: 1.5; } img { max-width: 100%; max-height: 68vh; width: auto; height: auto; } pre { white-space: pre-wrap; } rt { font-size: 0.6em; } .esj-summary { font-weight: bold; margin: 1em 0 0.3em; border-bottom: 1px solid #000; } .esj-details { margin-bottom: 1em; }"},
     }
     local manifest, spine, nav, ncx, chapter_to_href, chapter_to_spine, published = {}, {}, {}, {}, {}, {}, {}
     local prefix = '<?xml version="1.0" encoding="UTF-8"?>\n'

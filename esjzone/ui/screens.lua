@@ -747,12 +747,22 @@ function Screens:continueLocal(book)
                 exists=Epub.exists,
             })
             if chosen then
-                -- Resume without forcing chapter_index so native saved XPointer (same revision) or
-                -- verified same-content migration (updated revision) preserves the exact breakpoint.
+                -- Resume without forcing chapter_index so native saved XPointer (same rendition) or
+                -- verified same-content migration (updated/recovered rendition) preserves exact breakpoint.
                 local ok,e=self.plugin:readerPort():open(chosen,{user_initiated=true})
                 if not ok then self:error(e) end
                 return
             end
+            -- Saved breakpoint exists, but that chapter is not in any active local EPUB (e.g. it
+            -- was removed or its slice vanished). Never silently fall back to chapter 1 and overwrite
+            -- the preserved breakpoint: open the saved catalog chapter or ask the user to pick.
+            for _,entry in ipairs(book.entries or {}) do
+                if entry.kind=="chapter" and entry.chapter_key==progress.chapter_key then
+                    return self:read(book,{entry},false,{preferred_rend_id=progress.rend_id,
+                        preferred_revision=progress.publication_revision})
+                end
+            end
+            return self:info("上次阅读的章节已不在离线书库中，请从目录选择章节。")
         end
         -- No saved progress (or saved chapter not in local files): resolve the first readable catalog
         -- chapter so a newly downloaded multi-slice book starts at slice 1 rather than the newest slice.

@@ -432,5 +432,38 @@ return function(t)
         reading.epub=Epub
         t.eq(stepped.state,"FAILED"); t.eq(stepped.last_error,"DISK_FULL")
         t.ok(slice1_path and not Epub.exists(slice1_path),"newly built earlier slice cleaned up on failure")
+
+        -- 4. 3->2 offline_volume slice contraction reconciles the disjoint obsolete 3rd slice.
+        downloads.limits={max_chapters=1,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
+        local b44={book_id="44",title="ContractVol"}
+        local j_3=run_job(assert(downloads:enqueue({book=b44,entries={c1,c2,c3}},
+            {pub_kind="offline_volume",volume_key="vol:c1",volume_title="卷一",pinned=true})))
+        t.eq(#j_3.publications,3); t.eq(#store:listPublications("44"),3)
+        local slice3_path=j_3.publications[3].epub_path
+        local j_2=run_job(assert(downloads:enqueue({book=b44,entries={c1,c2}},
+            {pub_kind="offline_volume",volume_key="vol:c1",volume_title="卷一",pinned=true})))
+        t.eq(#j_2.publications,2)
+        t.eq(#store:listPublications("44"),2,"3->2 volume contraction removes disjoint obsolete 3rd slice")
+        t.ok(not Epub.exists(slice3_path))
+
+        -- 5. Re-downloading an exact archived rendition reactivates it instead of creating .recovered-1.epub.
+        local b45={book_id="45",title="Reactivate"}
+        downloads.limits={max_chapters=10,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
+        local j_a=run_job(assert(downloads:enqueue({book=b45,entries={c1,c2}},
+            {pub_kind="offline_book",pinned=true})))
+        local orig_path=j_a.publication.epub_path
+        downloads.has_sidecar=function(p) return p==orig_path end
+        local rm_plan=assert(downloads:prepareRemoval({["45"]={[c1.chapter_key]=true,[c2.chapter_key]=true}}))
+        assert(downloads:commitRemoval(rm_plan))
+        t.eq(#store:listPublications("45"),0); t.eq(#store:listArchivedPublications("45"),1)
+        local j_b=run_job(assert(downloads:enqueue({book=b45,entries={c1,c2}},
+            {pub_kind="offline_book",pinned=true})))
+        t.eq(j_b.publication.epub_path,orig_path,"re-downloading archived exact rendition reactivates original path")
+        t.eq(#store:listPublications("45"),1); t.eq(#store:listArchivedPublications("45"),0)
+
+        -- 6. Renamed catalog chapter packages with its new title when reusing CAS bytes.
+        local renamed_c1={kind="chapter",chapter_key=c1.chapter_key,title="Renamed Chapter One"}
+        local pub_renamed=assert(reading:prepare(b45,{renamed_c1},{offline=true,pub_kind="offline_volume",volume_key="vol:ren",pinned=true}))
+        t.eq(pub_renamed.entries[1].title,"Renamed Chapter One","reused CAS packages with current catalog title")
     end)
 end

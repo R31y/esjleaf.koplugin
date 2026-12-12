@@ -422,6 +422,49 @@ bad_port:attach(back_ui, perf_store:findPublicationByPath(vol_pub.epub_path))
 advance(0.2)
 check(goto_page_val == 6, "backward start_at_end into chapter 1 lands on page before chapter 2: " .. tostring(goto_page_val))
 bad_port:observe(back_ui, "CloseDocument")
+
+-- P0-2: Equal revision with a DIFFERENT rend_id (e.g. .recovered-1.epub) must run _restoreProgress
+-- instead of trusting the new file's empty native sidecar, and save() persists the new rend_id.
+local rec_store = memoryStore()
+local rec_xp = "xp-ch1-start"
+local rec_ui = {
+    document = {
+        file = root .. "/recovered.epub",
+        isXPointerInDocument = function(_, v) return v == "/body/DocFragment[2]/body/p/text().9" end,
+        getTextFromXPointer = function() return "chapter B mid paragraph" end,
+    },
+    rolling = {
+        getLastProgress = function() return rec_xp end,
+        onGotoXPointer = function(_, v) rec_xp = v end,
+    },
+    toc = {
+        toc = {{title="ChA", xpointer="xp-a"}, {title="ChB", xpointer="xp-b"}},
+        getTocIndexByPage = function() return rec_xp == "/body/DocFragment[2]/body/p/text().9" and 2 or 1 end,
+    },
+}
+rec_store:saveProgress({
+    book_id = "rec", chapter_key = "ch-b", content_revision = "rev-b",
+    rend_id = "rend:original", publication_revision = "same-rev",
+    xpointer = "/body/DocFragment[2]/body/p/text().9",
+    paragraph_digest = Epub.digest("chapter B mid paragraph"), local_seq = 5,
+})
+local rec_pub = {
+    book_id = "rec", rend_id = "rend:recovered", revision = "same-rev",
+    epub_path = root .. "/recovered.epub",
+    entries = {
+        {chapter_key = "ch-a", title = "ChA", content_revision = "rev-a", spine_index = 1},
+        {chapter_key = "ch-b", title = "ChB", content_revision = "rev-b", spine_index = 2},
+    },
+}
+local rec_port = Reader.new{store = rec_store, on_intent = function() end, on_notice = function() end,
+    schedule = schedule, unschedule = unschedule, clock = function() return now end}
+rec_port:attach(rec_ui, rec_pub); advance(0.2)
+check(rec_xp == "/body/DocFragment[2]/body/p/text().9" and rec_port.resume_precision == "same-content-xpointer",
+    "same revision at a different rend_id runs verified restoration instead of starting at chapter 1")
+local rec_saved = assert(rec_port:save(rec_ui))
+check(rec_saved.rend_id == "rend:recovered" and rec_store:getProgress("rec").rend_id == "rend:recovered",
+    "save() persists the new rend_id even when revision and xpointer match")
+rec_port:observe(rec_ui, "CloseDocument")
 os.remove(vol_pub.epub_path)
 
 print("PASS reading: EPUB, immutable updates, offline cache, resumable jobs, reader lifecycle, high-perf ReaderPort")

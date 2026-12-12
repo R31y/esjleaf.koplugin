@@ -764,6 +764,61 @@ end)()
     assert(#rec_info.deleted_paths == 1 and rec_info.deleted_paths[1] == p_s2)
     assert(#assert(store:listPublications("91")) == 1 and store:listPublications("91")[1].epub_path == p_one)
     assert(#assert(store:listArchivedPublications("91")) == 1 and store:listArchivedPublications("91")[1].epub_path == p_s1)
+
+    -- 12. Real KOReader util.partialMD5() hash-sidecar isolation across updated EPUBs +
+    -- relative-path separate-directory ("dir") + legacy <basename>.lua sidecar protection!
+    local ko_util = require("util")
+    local DocSettings = require("docsettings")
+    local big_a = "<p>" .. string.rep("same-prefix-text-", 1300) .. "</p>" -- ~22 KiB
+    local ep1 = assert(Epub.build{path = fam_root .. "/publications/hash-1.epub", book_id = "92",
+        title = "HashIso", revision = "rev-ab",
+        chapters = {{chapter_key = "a", title = "A", xhtml = big_a}, {chapter_key = "b", title = "B", xhtml = "<p>B</p>"}}})
+    local ep2 = assert(Epub.build{path = fam_root .. "/publications/hash-2.epub", book_id = "92",
+        title = "HashIso", revision = "rev-axb",
+        chapters = {{chapter_key = "a", title = "A", xhtml = big_a}, {chapter_key = "x", title = "X", xhtml = "<p>X</p>"},
+            {chapter_key = "b", title = "B", xhtml = "<p>B</p>"}}})
+    local md5_1, md5_2 = assert(ko_util.partialMD5(ep1.epub_path)), assert(ko_util.partialMD5(ep2.epub_path))
+    assert(md5_1 ~= md5_2, "distinct updated EPUBs must never share KOReader partialMD5 hash sidecars")
+
+    -- Relative-path DocSettings "dir" location + legacy <basename>.lua inside .sdr/
+    local rel_epub = "./rel-sidecar-test.epub"
+    local dir_for_rel = DocSettings:getSidecarDir(rel_epub, "dir")
+    assert(Epub.mkdir(dir_for_rel))
+    assert(Epub.atomicWrite(dir_for_rel .. "/metadata.epub.lua", "return {bookmarks = {}}"))
+    assert(dl_check:_shouldPreserve(rel_epub) == true,
+        "relative-path separate-directory ('dir') metadata must be detected")
+    os.remove(dir_for_rel .. "/metadata.epub.lua")
+    local leg_epub = fam_root .. "/publications/legacy-name.epub"
+    assert(Epub.atomicWrite(leg_epub, "epub"))
+    assert(Epub.mkdir(fam_root .. "/publications/legacy-name.sdr"))
+    assert(Epub.atomicWrite(fam_root .. "/publications/legacy-name.sdr/legacy-name.epub.lua", "return {p=1}"))
+    assert(dl_check:_shouldPreserve(leg_epub) == true,
+        "legacy <basename>.lua sidecar must protect EPUB from deletion")
+
+    -- SQLite 3->2 offline_volume contraction reconciles disjoint trailing slice 3.
+    local vp1 = {book_id = "93", revision = "v1", epub_path = fam_root .. "/publications/vc1.epub", title = "V (1/3)",
+        kind = "offline_volume", volume_key = "vol:93", slice_key = "vol:93#part-1", pinned = true,
+        entries = {{chapter_key = "/f/93/1.html", title = "1", href = "c1.xhtml", spine_index = 1}}}
+    local vp2 = {book_id = "93", revision = "v2", epub_path = fam_root .. "/publications/vc2.epub", title = "V (2/3)",
+        kind = "offline_volume", volume_key = "vol:93", slice_key = "vol:93#part-2", pinned = true,
+        entries = {{chapter_key = "/f/93/2.html", title = "2", href = "c1.xhtml", spine_index = 1}}}
+    local vp3 = {book_id = "93", revision = "v3", epub_path = fam_root .. "/publications/vc3.epub", title = "V (3/3)",
+        kind = "offline_volume", volume_key = "vol:93", slice_key = "vol:93#part-3", pinned = true,
+        entries = {{chapter_key = "/f/93/3.html", title = "3", href = "c1.xhtml", spine_index = 1}}}
+    local vjob = {job_id = "vj-93", book_id = "93", book = {book_id = "93", title = "V"}, account_key = "acct-j",
+        pub_kind = "offline_volume", volume_key = "vol:93", selected_chapters = {}, completed = {}, failed = {}, state = "READY"}
+    assert(store:saveDownloadJob(vjob))
+    assert(store:commitJobStep(vjob, {}, {vp1, vp2, vp3}))
+    assert(#assert(store:listPublications("93")) == 3)
+    local ok_vc, vc_info = store:commitJobStep(vjob, {}, {vp1, vp2}, {
+        reconcile_family = {
+            book_id = "93", kind = "offline_volume", volume_key = "vol:93",
+            incoming_chapters = {["/f/93/1.html"] = true, ["/f/93/2.html"] = true},
+            keep_archived = function() return false end,
+        },
+    })
+    assert(ok_vc and #vc_info.deleted_paths == 1 and vc_info.deleted_paths[1] == vp3.epub_path)
+    assert(#assert(store:listPublications("93")) == 2, "3->2 SQLite volume contraction removed disjoint slice 3")
     store:close()
 end)()
 

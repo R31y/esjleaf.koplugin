@@ -230,7 +230,13 @@ function Reading:prepare(book, entries, options)
             seen_chapters[entry.chapter_key] = true
             local content, e = self:fetch(book, entry, options)
             if not content then return nil, e end
-            chapters[#chapters + 1] = content
+            -- Overlay the current catalog entry's title/source_url onto a shallow copy so renamed
+            -- catalog chapters package with their current title while leaving CAS records untouched.
+            local packaged = {}
+            for k, v in pairs(content) do packaged[k] = v end
+            if type(entry.title) == "string" and entry.title ~= "" then packaged.title = entry.title end
+            if type(entry.source_url) == "string" and entry.source_url ~= "" then packaged.source_url = entry.source_url end
+            chapters[#chapters + 1] = packaged
             if content.fresh then fresh[entry.chapter_key] = true end
             revisions[#revisions + 1] = entry.chapter_key .. ":" .. content.content_revision .. ":" .. tostring(entry.title)
             for _, asset in ipairs(content.assets or {}) do
@@ -278,7 +284,7 @@ function Reading:_package(book, options, chapters, assets, revisions, fresh, cov
     if not publications then return nil, pe end
     for _, item in ipairs(publications) do
         if item.book_id == tostring(book.book_id) and item.revision == revision
-            and item.kind == kind and item.volume_key == volume_key
+            and item.is_active ~= false and item.kind == kind and item.volume_key == volume_key
             and (not options.pub_id or item.pub_id == options.pub_id)
             and Epub.exists(item.epub_path) then
             item.fresh = fresh
@@ -289,6 +295,35 @@ function Reading:_package(book, options, chapters, assets, revisions, fresh, cov
     local made, me = Epub.mkdir(directory)
     if not made then return nil, me end
     local path = directory .. "/esj-" .. key(book.book_id) .. "-" .. revision .. ".epub"
+    -- If an exact archived rendition already exists on disk at the deterministic path, reactivate
+    -- it (preserving its native sidecar & annotations) rather than building a .recovered-1 copy.
+    if Epub.exists(path) and type(self.store.findPublicationByPath) == "function" then
+        local existing_by_path, fe = self.store:findPublicationByPath(path)
+        if fe then return nil, fe end
+        if existing_by_path and existing_by_path.archived
+            and existing_by_path.book_id == tostring(book.book_id)
+            and existing_by_path.revision == revision
+            and existing_by_path.kind == kind and existing_by_path.volume_key == volume_key
+            and (not options.pub_id or existing_by_path.pub_id == options.pub_id)
+            and #(existing_by_path.entries or {}) == #chapters then
+            local spine_ok = true
+            for i, ch in ipairs(chapters) do
+                local ex = existing_by_path.entries[i]
+                if not ex or ex.chapter_key ~= ch.chapter_key or ex.title ~= (ch.title or ("Chapter " .. i))
+                    or ex.content_revision ~= ch.content_revision then
+                    spine_ok = false; break
+                end
+            end
+            if spine_ok then
+                existing_by_path.fresh = fresh
+                if not options.defer_commit then
+                    local saved, se = self:commit(existing_by_path)
+                    if not saved then return nil, se end
+                end
+                return existing_by_path
+            end
+        end
+    end
     -- A row registered for this path whose file is gone: the rebuild below replaces exactly that row.
     local supersedes
     for _, item in ipairs(publications) do

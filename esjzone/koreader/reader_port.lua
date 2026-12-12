@@ -7,6 +7,18 @@ local pending_open = {}
 local pending_open_seq = 0
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
 local function ui_manager() return require("ui/uimanager") end
+-- True when ui is not covered by a fullscreen widget above it on KOReader's window stack.
+local function is_reader_visible(ui)
+    local ok, mgr = pcall(ui_manager)
+    local stack = ok and type(mgr) == "table" and mgr._window_stack or nil
+    if type(stack) ~= "table" or #stack == 0 then return true end
+    for i = #stack, 1, -1 do
+        local w = stack[i] and stack[i].widget
+        if w == ui then return true end
+        if w and w.covers_fullscreen then return false end
+    end
+    return true
+end
 local function positionAtBoundary(reader,options)
     if not options or not reader.rolling then return false end
     if options.start_at_end then
@@ -305,7 +317,11 @@ function ReaderPort:_restoreProgress(ui)
     if not self.publication or not ui.document or not ui.rolling then return end
     local old, oe = self.store:getProgress(self.publication.book_id)
     if oe then return nil, oe end
-    if not old or old.publication_revision == self.publication.revision then return end
+    -- Delegate solely to native settings only when BOTH revision AND rendition identity match
+    -- (a recovery copy or re-download at a different path has its own empty native sidecar).
+    local same_rendition = old and old.publication_revision == self.publication.revision
+        and (not old.rend_id or not self.publication.rend_id or old.rend_id == self.publication.rend_id)
+    if not old or same_rendition then return end
     local index, entry
     for i, candidate in ipairs(self.publication.entries or {}) do
         if candidate.chapter_key == old.chapter_key then index,entry=i,candidate; break end
@@ -359,7 +375,7 @@ function ReaderPort:_queueCandidate(ui, xp)
     self.dwell_timer = function()
         self.dwell_timer = nil
         if generation ~= self.generation or self.suspended or self.suppressed or not ui.document
-            or self:_xpointer(ui) ~= xp then return end
+            or not is_reader_visible(ui) or self:_xpointer(ui) ~= xp then return end
         local saved, e = self:save(ui)
         if saved and self.last_intent_chapter ~= saved.chapter_key then
             -- Mark the chapter delivered only once the intent was durably recorded, so a failed
@@ -432,6 +448,7 @@ function ReaderPort:save(ui)
     if cached and cached.local_seq and cached.book_id == position.book_id
         and cached.xpointer == position.xpointer and cached.chapter_key == position.chapter_key
         and cached.content_revision == position.content_revision
+        and cached.rend_id == position.rend_id
         and cached.publication_revision == position.publication_revision then
         return cached.record
     end
@@ -439,12 +456,15 @@ function ReaderPort:save(ui)
     if oe then return nil, oe end
     old = old or {}
     local unchanged = old.xpointer == position.xpointer and old.chapter_key == position.chapter_key
-        and old.content_revision == position.content_revision and old.publication_revision == position.publication_revision
+        and old.content_revision == position.content_revision
+        and old.rend_id == position.rend_id
+        and old.publication_revision == position.publication_revision
     position.local_seq = (old.local_seq or 0) + (unchanged and 0 or 1)
     -- Unchanged position: nothing to write (suspend and periodic saves stay read-only).
     if unchanged and old.local_seq then
         self._last_saved = {book_id=position.book_id, xpointer=position.xpointer, chapter_key=position.chapter_key,
-            content_revision=position.content_revision, publication_revision=position.publication_revision,
+            content_revision=position.content_revision, rend_id=position.rend_id,
+            publication_revision=position.publication_revision,
             local_seq=position.local_seq, record=position}
         return position
     end
@@ -452,7 +472,8 @@ function ReaderPort:save(ui)
     local saved, e = self.store:saveProgress(position)
     if not saved then self._last_saved = nil; return nil, e end
     self._last_saved = {book_id=position.book_id, xpointer=position.xpointer, chapter_key=position.chapter_key,
-        content_revision=position.content_revision, publication_revision=position.publication_revision,
+        content_revision=position.content_revision, rend_id=position.rend_id,
+        publication_revision=position.publication_revision,
         local_seq=position.local_seq, record=position}
     return position
 end

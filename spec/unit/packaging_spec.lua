@@ -48,6 +48,46 @@ return function(t)
         t.eq(matched[1].volume_title, "第一卷")
         t.eq(matched[1].volume_key, "volume-1", "preserves the downloaded volume's stored volume_key")
         t.eq(#matched[1].entries, 3)
+
+        -- Boundary shift: old A = c1..c5, author moves c5 into new volume B (c5..c8).
+        -- Only A' (c1..c4, overlap 4) inherits A's stored key; B' (overlap 1) must NOT!
+        local shift_pubs = {{kind = "offline_volume", volume_key = "vol:A", archived = false,
+            entries = {{chapter_key="c1"},{chapter_key="c2"},{chapter_key="c3"},{chapter_key="c4"},{chapter_key="c5"}}}}
+        local shift_vols = Packaging.volumes({
+            {kind="chapter",chapter_key="c1",volume_id="v1",volume_title="卷A"},
+            {kind="chapter",chapter_key="c2",volume_id="v1",volume_title="卷A"},
+            {kind="chapter",chapter_key="c3",volume_id="v1",volume_title="卷A"},
+            {kind="chapter",chapter_key="c4",volume_id="v1",volume_title="卷A"},
+            {kind="chapter",chapter_key="c5",volume_id="v2",volume_title="卷B"},
+            {kind="chapter",chapter_key="c6",volume_id="v2",volume_title="卷B"},
+        })
+        local sm = Packaging.matchDownloadedVolumes(shift_pubs, shift_vols)
+        t.eq(#sm, 1, "boundary shift binds only the majority volume A', never B'")
+        t.eq(sm[1].volume_title, "卷A"); t.eq(sm[1].volume_key, "vol:A")
+
+        -- 50/50 split: tie in reverse direction -> neither rebinds automatically!
+        local split_pubs = {{kind = "offline_volume", volume_key = "vol:S", archived = false,
+            entries = {{chapter_key="s1"},{chapter_key="s2"},{chapter_key="s3"},{chapter_key="s4"}}}}
+        local split_vols = Packaging.volumes({
+            {kind="chapter",chapter_key="s1",volume_id="va",volume_title="上"},
+            {kind="chapter",chapter_key="s2",volume_id="va",volume_title="上"},
+            {kind="chapter",chapter_key="s3",volume_id="vb",volume_title="下"},
+            {kind="chapter",chapter_key="s4",volume_id="vb",volume_title="下"},
+        })
+        t.eq(#Packaging.matchDownloadedVolumes(split_pubs, split_vols), 0, "equal split refuses automatic rebind")
+
+        -- Merge of two equal downloaded volumes into one catalog volume: forward tie -> refuses rebind!
+        local merge_pubs = {
+            {kind="offline_volume",volume_key="vol:M1",archived=false,entries={{chapter_key="m1"},{chapter_key="m2"}}},
+            {kind="offline_volume",volume_key="vol:M2",archived=false,entries={{chapter_key="m3"},{chapter_key="m4"}}},
+        }
+        local merge_vols = Packaging.volumes({
+            {kind="chapter",chapter_key="m1",volume_id="vm",volume_title="合卷"},
+            {kind="chapter",chapter_key="m2",volume_id="vm",volume_title="合卷"},
+            {kind="chapter",chapter_key="m3",volume_id="vm",volume_title="合卷"},
+            {kind="chapter",chapter_key="m4",volume_id="vm",volume_title="合卷"},
+        })
+        t.eq(#Packaging.matchDownloadedVolumes(merge_pubs, merge_vols), 0, "equal merge refuses automatic rebind")
     end)
 
     t.test("Packaging.slice splits by chapter count, XHTML bytes, and deduplicated asset bytes", function()

@@ -897,49 +897,56 @@ end
 
 -- Reconcile all non-archived renditions in a logical publication family (offline_book or
 -- offline_volume) against the incoming set of committed rend_ids. Handles slice-count changes
--- (e.g. 1->2, 2->1, 3->2) atomically inside the same transaction. For offline_volume, refuses
--- destructive replacement of any old rendition that shares zero chapter_keys with incoming_chapters
--- so positional volume_key collisions can never delete an unrelated volume.
-local function reconcile_family(self, family, incoming_rend_ids)
-    local where, args
+-- (e.g. 1->2, 2->1, 3->2) atomically inside the same transaction. For offline_volume, checks
+-- whether the pre-existing family (snapshotted BEFORE inserting the incoming slices) shares at
+-- least one chapter_key with incoming_chapters: refuses destructive replacement on positional
+-- volume_key collisions while reconciling disjoint trailing slices on 3->2 contractions (whether
+-- surviving slices were reused or rebuilt).
+local function family_query(family)
     if family.kind == "offline_volume" and type(family.volume_key) == "string" and family.volume_key ~= "" then
-        where = " AND r.book_id = ? AND p.kind = 'offline_volume' AND p.volume_key = ?"
-        args = {tostring(family.book_id), family.volume_key}
+        return " AND r.book_id = ? AND p.kind = 'offline_volume' AND p.volume_key = ?",
+            {tostring(family.book_id), family.volume_key}
     elseif family.kind == "offline_book" then
-        where = " AND r.book_id = ? AND p.kind = 'offline_book'"
-        args = {tostring(family.book_id)}
-    else
-        return {deleted_paths = {}, archived_paths = {}}
+        return " AND r.book_id = ? AND p.kind = 'offline_book'", {tostring(family.book_id)}
     end
-    local existing, ee = records_from(self, where, args, false)
-    if not existing then return nil, ee end
-    local incoming_ch = family.incoming_chapters
+    return nil, nil
+end
+
+local function reconcile_family(self, family, preexisting, incoming_rend_ids)
     local deleted_paths, archived_paths = {}, {}
-    for _, old in ipairs(existing) do
-        if not incoming_rend_ids[old.rend_id] then
-            local related = true
-            if family.kind == "offline_volume" and type(incoming_ch) == "table" then
-                related = false
-                for _, entry in ipairs(old.entries or {}) do
-                    if incoming_ch[entry.chapter_key] then related = true; break end
-                end
+    if not preexisting or #preexisting == 0 then
+        return {deleted_paths = deleted_paths, archived_paths = archived_paths}
+    end
+    local incoming_ch = family.incoming_chapters
+    local family_related = true
+    if family.kind == "offline_volume" and type(incoming_ch) == "table" then
+        family_related = false
+        for _, old in ipairs(preexisting) do
+            for _, entry in ipairs(old.entries or {}) do
+                if incoming_ch[entry.chapter_key] then family_related = true; break end
             end
-            if related then
-                local archive = true
-                if type(family.keep_archived) == "function" then
-                    archive = family.keep_archived(old.epub_path, old.rend_id) ~= false
-                end
-                if archive then
-                    local aok, ae = self.db:run(
-                        "UPDATE publication_renditions SET archived = 1 WHERE rend_id = ?;", old.rend_id)
-                    if not aok then return nil, ae end
-                    archived_paths[#archived_paths + 1] = old.epub_path
-                else
-                    local dok, de = self.db:run(
-                        "DELETE FROM publication_renditions WHERE rend_id = ?;", old.rend_id)
-                    if not dok then return nil, de end
-                    deleted_paths[#deleted_paths + 1] = old.epub_path
-                end
+            if family_related then break end
+        end
+    end
+    if not family_related then
+        return {deleted_paths = deleted_paths, archived_paths = archived_paths}
+    end
+    for _, old in ipairs(preexisting) do
+        if not incoming_rend_ids[old.rend_id] then
+            local archive = true
+            if type(family.keep_archived) == "function" then
+                archive = family.keep_archived(old.epub_path, old.rend_id) ~= false
+            end
+            if archive then
+                local aok, ae = self.db:run(
+                    "UPDATE publication_renditions SET archived = 1 WHERE rend_id = ?;", old.rend_id)
+                if not aok then return nil, ae end
+                archived_paths[#archived_paths + 1] = old.epub_path
+            else
+                local dok, de = self.db:run(
+                    "DELETE FROM publication_renditions WHERE rend_id = ?;", old.rend_id)
+                if not dok then return nil, de end
+                deleted_paths[#deleted_paths + 1] = old.epub_path
             end
         end
     end
@@ -959,6 +966,15 @@ function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
             local deleted_paths, archived_paths = {}, {}
             local incoming_rend_ids = {}
             local family_spec = type(publication_opts) == "table" and publication_opts.reconcile_family or nil
+            local preexisting
+            if family_spec then
+                local fwhere, fargs = family_query(family_spec)
+                if fwhere then
+                    local pe
+                    preexisting, pe = records_from(self, fwhere, fargs, false)
+                    if not preexisting then return nil, pe end
+                end
+            end
             for i, pub in ipairs(list) do
                 local opts
                 if type(publication_opts) == "function" then
@@ -978,8 +994,8 @@ function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
                     for _, p in ipairs(cinfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
                 end
             end
-            if family_spec then
-                local finfo, fe = reconcile_family(self, family_spec, incoming_rend_ids)
+            if family_spec and preexisting then
+                local finfo, fe = reconcile_family(self, family_spec, preexisting, incoming_rend_ids)
                 if not finfo then return nil, fe end
                 for _, p in ipairs(finfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
                 for _, p in ipairs(finfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end

@@ -36,48 +36,85 @@ local function normalize_path(path)
     return joined
 end
 
-local function non_empty_file(path)
+-- Check whether `path` is a non-empty file. Distinguishes missing file (returns false) from I/O
+-- or permission errors (raises so default_has_sidecar fails closed and preserves annotations).
+local function probe_non_empty_file(path)
     if type(path) ~= "string" or path == "" then return false end
-    local f = io.open(path, "rb")
-    if not f then return false end
-    local sz = f:seek("end") or 0
+    local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok_lfs then ok_lfs, lfs = pcall(require, "lfs") end
+    if ok_lfs and type(lfs.attributes) == "function" then
+        local attr, err, code = lfs.attributes(path)
+        if not attr then
+            -- ENOENT (2) or ENOTDIR (20) mean genuinely absent; any other error fails closed.
+            if code == 2 or code == 20 or (type(err) == "string" and (err:find("No such file", 1, true)
+                or err:find("Not a directory", 1, true))) then
+                return false
+            end
+            error("sidecar stat failed: " .. tostring(err))
+        end
+        return attr.mode == "file" and (tonumber(attr.size) or 0) > 0
+    end
+    local f, err, code = io.open(path, "rb")
+    if not f then
+        if code == 2 or code == 20 or (type(err) == "string" and (err:find("No such file", 1, true)
+            or err:find("Not a directory", 1, true))) then
+            return false
+        end
+        error("sidecar open failed: " .. tostring(err))
+    end
+    local sz, serr = f:seek("end")
     f:close()
+    if sz == nil then error("sidecar seek failed: " .. tostring(serr)) end
     return sz > 0
 end
 
--- Check KOReader's full recoverable metadata set: primary metadata.<ext>.lua, .old backups,
--- legacy metadata.lua, doc/dir/hash locations, history (+ .old), and .kpdfview.lua.
--- Fails closed (returns true) when DocSettings is loaded but raises an error.
-local function default_has_sidecar(path)
-    local canonical = normalize_path(path)
-    if type(canonical) ~= "string" or canonical == "" then return false end
-    local ok_mod, DocSettings = pcall(require, "docsettings")
-    if not ok_mod or type(DocSettings) ~= "table" then return false end
-    local ok, has = pcall(function()
-        if type(DocSettings.hasSidecarFile) == "function" and DocSettings:hasSidecarFile(canonical) then
-            return true
-        end
-        local fname = type(DocSettings.getSidecarFilename) == "function"
-            and DocSettings.getSidecarFilename(canonical) or "metadata.epub.lua"
-        if type(DocSettings.getSidecarDir) == "function" then
-            for _, loc in ipairs({"doc", "dir", "hash"}) do
-                local ok_dir, dir = pcall(DocSettings.getSidecarDir, DocSettings, canonical, loc)
-                if ok_dir and type(dir) == "string" and dir ~= "" then
-                    if non_empty_file(dir .. "/" .. fname)
-                        or non_empty_file(dir .. "/" .. fname .. ".old")
-                        or (loc == "doc" and non_empty_file(dir .. "/metadata.lua")) then
-                        return true
-                    end
+local function probe_sidecars_for(DocSettings, candidate_path)
+    if type(DocSettings.hasSidecarFile) == "function" and DocSettings:hasSidecarFile(candidate_path) then
+        return true
+    end
+    local fname = type(DocSettings.getSidecarFilename) == "function"
+        and DocSettings.getSidecarFilename(candidate_path) or "metadata.epub.lua"
+    local basename = candidate_path:match("([^/\\]+)$") or ""
+    if type(DocSettings.getSidecarDir) == "function" then
+        for _, loc in ipairs({"doc", "dir", "hash"}) do
+            -- Do not swallow errors: let outer pcall fail closed if DocSettings throws.
+            local dir = DocSettings:getSidecarDir(candidate_path, loc)
+            if type(dir) == "string" and dir ~= "" then
+                if probe_non_empty_file(dir .. "/" .. fname)
+                    or probe_non_empty_file(dir .. "/" .. fname .. ".old")
+                    or (loc == "doc" and basename ~= "" and probe_non_empty_file(dir .. "/" .. basename .. ".lua"))
+                    or (loc == "doc" and probe_non_empty_file(dir .. "/metadata.lua")) then
+                    return true
                 end
             end
         end
-        if type(DocSettings.getHistoryPath) == "function" then
-            local ok_h, hpath = pcall(DocSettings.getHistoryPath, DocSettings, canonical)
-            if ok_h and type(hpath) == "string" and hpath ~= "" then
-                if non_empty_file(hpath) or non_empty_file(hpath .. ".old") then return true end
-            end
+    end
+    if type(DocSettings.getHistoryPath) == "function" then
+        local hpath = DocSettings:getHistoryPath(candidate_path)
+        if type(hpath) == "string" and hpath ~= "" then
+            if probe_non_empty_file(hpath) or probe_non_empty_file(hpath .. ".old") then return true end
         end
-        if non_empty_file(canonical .. ".kpdfview.lua") then return true end
+    end
+    if probe_non_empty_file(candidate_path .. ".kpdfview.lua") then return true end
+    return false
+end
+
+-- Check KOReader's full recoverable metadata set for BOTH the supplied path (as opened in
+-- document_metadata_folder="dir" when DataStorage returned ".") and its canonical absolute path.
+-- Fails closed (returns true) if DocSettings is present and any lookup or stat probe raises.
+local function default_has_sidecar(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local ok_mod, DocSettings = pcall(require, "docsettings")
+    if not ok_mod or type(DocSettings) ~= "table" then return false end
+    local canonical = normalize_path(path)
+    local paths = {path}
+    if type(canonical) == "string" and canonical ~= "" and canonical ~= path then
+        paths[2] = canonical
+    end
+    local ok, has = pcall(function()
+        for _, candidate in ipairs(paths) do
+            if probe_sidecars_for(DocSettings, candidate) then return true end
+        end
         return false
     end)
     if not ok then return true end -- fail closed: keep potential annotations intact
@@ -274,7 +311,9 @@ function Download:enqueue(selection, options)
         local active_pubs, pe = self.store:listPublications(existing_job.book_id)
         if not active_pubs then return false, pe end
         local active_paths = {}
-        for _, ap in ipairs(active_pubs) do active_paths[ap.epub_path] = true end
+        for _, ap in ipairs(active_pubs) do
+            if ap.is_active ~= false then active_paths[ap.epub_path] = true end
+        end
         for _, rp in ipairs(list) do
             if type(rp.epub_path) ~= "string" or not active_paths[rp.epub_path] or not Epub.exists(rp.epub_path) then
                 return false

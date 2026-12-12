@@ -403,6 +403,27 @@ function M:commitJobStep(job, dirty, publication, opts)
         local deleted_paths, archived_paths = {}, {}
         local incoming_rend_ids = {}
         local family_spec = type(opts) == "table" and opts.reconcile_family or nil
+        local preexisting_ids = {}
+        local family_related = true
+        if family_spec then
+            local incoming_ch = family_spec.incoming_chapters
+            if family_spec.kind == "offline_volume" and type(incoming_ch) == "table" then
+                family_related = false
+            end
+            for _, old in ipairs(self.publications or {}) do
+                local in_family = not old.archived
+                    and old.book_id == tostring(family_spec.book_id) and old.kind == family_spec.kind
+                    and (family_spec.kind ~= "offline_volume" or old.volume_key == family_spec.volume_key)
+                if in_family then
+                    preexisting_ids[old.rend_id] = true
+                    if not family_related then
+                        for _, entry in ipairs(old.entries or {}) do
+                            if incoming_ch[entry.chapter_key] then family_related = true; break end
+                        end
+                    end
+                end
+            end
+        end
         for i, pub in ipairs(list) do
             local popts
             if type(opts) == "function" then popts = opts(pub, i)
@@ -417,33 +438,20 @@ function M:commitJobStep(job, dirty, publication, opts)
                 for _, p in ipairs(cinfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
             end
         end
-        if ok and family_spec then
-            local incoming_ch = family_spec.incoming_chapters
+        if ok and family_spec and family_related then
             for i = #self.publications, 1, -1 do
                 local old = self.publications[i]
-                local in_family = not old.archived and not incoming_rend_ids[old.rend_id]
-                    and old.book_id == tostring(family_spec.book_id) and old.kind == family_spec.kind
-                    and (family_spec.kind ~= "offline_volume" or old.volume_key == family_spec.volume_key)
-                if in_family then
-                    local related = true
-                    if family_spec.kind == "offline_volume" and type(incoming_ch) == "table" then
-                        related = false
-                        for _, entry in ipairs(old.entries or {}) do
-                            if incoming_ch[entry.chapter_key] then related = true; break end
-                        end
+                if preexisting_ids[old.rend_id] and not incoming_rend_ids[old.rend_id] and not old.archived then
+                    local archive = true
+                    if type(family_spec.keep_archived) == "function" then
+                        archive = family_spec.keep_archived(old.epub_path, old.rend_id) ~= false
                     end
-                    if related then
-                        local archive = true
-                        if type(family_spec.keep_archived) == "function" then
-                            archive = family_spec.keep_archived(old.epub_path, old.rend_id) ~= false
-                        end
-                        if archive then
-                            old.archived = true
-                            archived_paths[#archived_paths + 1] = old.epub_path
-                        else
-                            deleted_paths[#deleted_paths + 1] = old.epub_path
-                            table.remove(self.publications, i)
-                        end
+                    if archive then
+                        old.archived = true
+                        archived_paths[#archived_paths + 1] = old.epub_path
+                    else
+                        deleted_paths[#deleted_paths + 1] = old.epub_path
+                        table.remove(self.publications, i)
                     end
                 end
             end

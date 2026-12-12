@@ -55,14 +55,16 @@ function Packaging.volumes(entries)
     return groups
 end
 
--- Match catalog volumes to existing downloaded offline_volume publications strictly by chapter_key
--- overlap (never by HTML positional ID alone). Returns list of catalog volume copies whose
--- volume_key is bound to the matched downloaded volume's stored volume_key when unambiguous.
+-- Match catalog volumes to existing downloaded offline_volume publications strictly by bijective
+-- (two-way unambiguous) chapter_key overlap. A catalog volume inherits an existing stored volume_key
+-- ONLY if that stored volume is the unique best overlap for the catalog volume AND the catalog volume
+-- is the unique best overlap for that stored volume (preventing split/boundary shifts from binding
+-- two catalog volumes to the same downloaded volume family).
 function Packaging.matchDownloadedVolumes(publications, volumes)
     local pub_chapters = {}
     for _, pub in ipairs(publications or {}) do
-        if not pub.archived and pub.kind == "offline_volume" and type(pub.volume_key) == "string"
-            and pub.volume_key ~= "" then
+        if not pub.archived and pub.is_active ~= false and pub.kind == "offline_volume"
+            and type(pub.volume_key) == "string" and pub.volume_key ~= "" then
             local set = pub_chapters[pub.volume_key]
             if not set then set = {}; pub_chapters[pub.volume_key] = set end
             for _, entry in ipairs(pub.entries or {}) do
@@ -73,23 +75,38 @@ function Packaging.matchDownloadedVolumes(publications, volumes)
         end
     end
     if not next(pub_chapters) then return {} end
-    local matched = {}
-    for _, vol in ipairs(volumes or {}) do
-        local best_vkey, best_overlap, tied = nil, 0, false
+    -- Compute overlap matrix and best match in BOTH directions.
+    local vol_best = {}   -- vol_idx -> {vkey, overlap, tied}
+    local pub_best = {}   -- vkey -> {vol_idx, overlap, tied}
+    for idx, vol in ipairs(volumes or {}) do
+        local vb_key, vb_n, vb_tied = nil, 0, false
         for vkey, set in pairs(pub_chapters) do
             local overlap = 0
             for _, entry in ipairs(vol.entries or {}) do
                 if set[entry.chapter_key] then overlap = overlap + 1 end
             end
-            if overlap > best_overlap then
-                best_vkey, best_overlap, tied = vkey, overlap, false
-            elseif overlap > 0 and overlap == best_overlap then
-                tied = true
+            if overlap > 0 then
+                if overlap > vb_n then vb_key, vb_n, vb_tied = vkey, overlap, false
+                elseif overlap == vb_n then vb_tied = true end
+                local pb = pub_best[vkey]
+                if not pb or overlap > pb.overlap then
+                    pub_best[vkey] = {vol_idx = idx, overlap = overlap, tied = false}
+                elseif overlap == pb.overlap then
+                    pb.tied = true
+                end
             end
         end
-        if best_vkey and best_overlap > 0 and not tied then
+        if vb_key and not vb_tied then
+            vol_best[idx] = {vkey = vb_key, overlap = vb_n}
+        end
+    end
+    local matched = {}
+    for idx, vol in ipairs(volumes or {}) do
+        local vb = vol_best[idx]
+        local pb = vb and pub_best[vb.vkey]
+        if vb and pb and not pb.tied and pb.vol_idx == idx then
             matched[#matched + 1] = {
-                volume_key = best_vkey,
+                volume_key = vb.vkey,
                 raw_volume_id = vol.raw_volume_id,
                 volume_title = vol.volume_title,
                 entries = vol.entries,

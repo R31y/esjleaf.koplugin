@@ -52,7 +52,9 @@ function ESJ:init()
         local origin=test_mode and os.getenv("ESJ_TEST_ORIGIN") or "https://www.esjzone.cc"
         local http=Http.new{origin=origin or "https://www.esjzone.cc",test_mode=test_mode}
         local client=Client.new{http=http}
-        local data_root=DataStorage:getDataDir().."/esjzone"
+        local base_dir=type(DataStorage.getFullDataDir)=="function" and DataStorage:getFullDataDir()
+            or DataStorage:getDataDir()
+        local data_root=base_dir.."/esjzone"
         shared_app=App.new{root=data_root,client=client,worker=Worker}
         shared_source=EsjDataSource.new{client=client}
         shared_bus=WorkerBus.new{
@@ -109,17 +111,45 @@ function ESJ:currentIndex(context)
     local position=xp and port:_position(self.ui,xp)
     return position and chapterIndex(context.book.entries,position.chapter_key)
 end
+-- Shared verified-anchor + overlay-dismissal + in-place chapter jump helper used by both
+-- openNeighbor() (host menu) and screens.read() (catalog/remote continue), so an in-place jump
+-- never advances or syncs progress while ReaderUI is covered by an opaque ESJ screen.
+function ESJ:_jumpInPlace(open_ui, port, chapter_key, user_initiated)
+    if not (open_ui and port and port.publication and chapter_key) then return false end
+    local spine_index = port.publication.chapter_to_spine and port.publication.chapter_to_spine[chapter_key]
+    if not spine_index then return false end
+    local toc, valid = port:_ensureToc(open_ui)
+    local entry_ref = port.publication.entries and port.publication.entries[spine_index]
+    local item_ref = valid and toc and toc[spine_index]
+    if not (entry_ref and item_ref and item_ref.xpointer and item_ref.title == entry_ref.title) then
+        return false
+    end
+    -- Dismiss any ESJ overlays owned by this host (and the reader host if distinct) before jumping.
+    if self.screens and self.screens.dismissOverlays then self.screens:dismissOverlays() end
+    if open_ui.esjzone and open_ui.esjzone ~= self and open_ui.esjzone.screens
+        and open_ui.esjzone.screens.dismissOverlays then
+        open_ui.esjzone.screens:dismissOverlays()
+    end
+    if user_initiated == true then
+        return port:gotoChapter(open_ui, chapter_key) == true
+    end
+    local res = port:suppressAutomaticNavigation(function()
+        if not port:gotoChapter(open_ui, chapter_key) then error("no anchor") end
+        return true
+    end)
+    return res == true
+end
 function ESJ:openNeighbor(step,from_boundary)
     if self.switching then return true end
     local context=self:readingContext(); if not context then return false end
     local from=not from_boundary and self:currentIndex(context) or (step>0 and context.last or context.first)
     local entry=neighbor(context.book.entries,from,step)
     if not entry then self.screens:info(step>0 and "已是最后一章" or "已是第一章"); return true end
-    -- Within a multi-chapter volume/book EPUB, jump in-place without reloading the document.
+    -- Within a multi-chapter volume/book EPUB, dismiss any ESJ overlays and jump in-place (0 reload).
     if not from_boundary and context.publication and context.publication.chapter_to_spine
         and context.publication.chapter_to_spine[entry.chapter_key] then
         local port=self:readerPort()
-        if port and port:gotoChapter(self.ui,entry.chapter_key) then return true end
+        if self:_jumpInPlace(self.ui,port,entry.chapter_key,true) then return true end
     end
     self.switching=true
     self.screens:read(context.book,{entry},true,{neighbor=true,start_at_beginning=step>0,
@@ -340,27 +370,9 @@ function ESJ:bindScreens()
                 if open_ui and open_ui.document and open_ui.document.file==ready.epub_path
                     and #(ready.entries or {})>1 and spine_index and not options.start_at_end then
                     local port=(open_ui.esjzone and open_ui.esjzone.port) or self:readerPort()
-                    if port and port.publication and port.publication.epub_path==ready.epub_path then
-                        -- Reveal ReaderUI before jumping in-place so the target page is visibly
-                        -- on top before any foreground dwell/intent timer runs.
-                        local function jump_visible()
-                            if user_initiated==true then
-                                return port:gotoChapter(open_ui,entries[1].chapter_key)
-                            end
-                            local res=port:suppressAutomaticNavigation(function()
-                                if not port:gotoChapter(open_ui,entries[1].chapter_key) then error("no anchor") end
-                                return true
-                            end)
-                            return res==true
-                        end
-                        -- Verify the target anchor exists before dismissing overlays.
-                        local toc,valid=port:_ensureToc(open_ui)
-                        local entry_ref=port.publication.entries and port.publication.entries[spine_index]
-                        local item_ref=valid and toc and toc[spine_index]
-                        if entry_ref and item_ref and item_ref.xpointer and item_ref.title==entry_ref.title then
-                            if screens.dismissOverlays then screens:dismissOverlays() end
-                            if jump_visible() then return end
-                        end
+                    if port and port.publication and port.publication.epub_path==ready.epub_path
+                        and self:_jumpInPlace(open_ui,port,entries[1].chapter_key,user_initiated==true) then
+                        return
                     end
                 end
                 local ok,oe=self:readerPort():open(ready,{user_initiated=user_initiated==true,
@@ -484,13 +496,20 @@ function ESJ:bindScreens()
             {text=STATE[job.state] or job.state,bold=true,value=done.." / "..total.." 章"},
         }
         if job.last_error and job.state~="READY" then rows[#rows+1]={text="原因",value=job.last_error} end
+        local view
         local job_pubs=(type(job.publications)=="table" and #job.publications>0) and job.publications
             or (job.publication and {job.publication} or {})
         if #job_pubs>0 then
             rows[#rows+1]={section=true,text=#job_pubs>1 and ("保存位置（共 "..#job_pubs.." 卷）") or "保存位置"}
             for _,p in ipairs(job_pubs) do
                 if p.epub_path then
-                    rows[#rows+1]={text=p.epub_path:match("[^/]+$"),subtitle=p.epub_path:match("^(.*)/[^/]+$")}
+                    local target_pub=p
+                    rows[#rows+1]={text=p.epub_path:match("[^/]+$"),subtitle=p.epub_path:match("^(.*)/[^/]+$"),
+                        callback=job.state=="READY" and guarded(services,function()
+                            if view then view:close() end
+                            local ok,oe=self:readerPort():open(target_pub,{user_initiated=true})
+                            if not ok then screens:error(oe) end
+                        end) or nil}
                 end
             end
         end
@@ -500,12 +519,21 @@ function ESJ:bindScreens()
             rows[#rows+1]={text=entry.title or key,value=job.completed and job.completed[key] and "已下载"
                 or job.failed and job.failed[key] and "失败" or "等待"}
         end
-        local view
         local footer
         if job.state=="READY" then
             footer={text="阅读",callback=guarded(services,function()
                 view:close()
-                local ok,oe=self:readerPort():open(job.publication,{user_initiated=true}); if not ok then screens:error(oe) end
+                local target_pub=job_pubs[1] or job.publication
+                local progress=services.store:getProgress(job.book_id)
+                if progress and progress.chapter_key and #job_pubs>1 then
+                    local Packaging=require("esjzone.domain.packaging")
+                    local Epub=require("esjzone.infra.epub")
+                    local chosen=Packaging.choosePublication(job_pubs,progress.chapter_key,{
+                        preferred_rend_id=progress.rend_id,preferred_revision=progress.publication_revision,
+                        exists=Epub.exists})
+                    if chosen then target_pub=chosen end
+                end
+                local ok,oe=self:readerPort():open(target_pub,{user_initiated=true}); if not ok then screens:error(oe) end
             end)}
         elseif job.state=="QUEUED" or job.state=="FETCH_CHAPTERS" or job.state=="BUILD" or job.state=="RETRY_WAIT" then
             footer={text="暂停",callback=guarded(services,function()

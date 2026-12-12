@@ -180,11 +180,35 @@ local function wait_preloaded()
                                     end
                                     vp.screens:continueLocal(vol_book)
                                     vp.screens:continueLocal(sliced_book)
+                                    -- Saved chapter not in any active offline EPUB: never silently opens chapter 1!
+                                    local missing_book={book_id="779",title="RemovedSaved",entries={
+                                        {kind="chapter",chapter_key="/forum/779/1.html",title="Ch 1"},
+                                        {kind="chapter",chapter_key="/forum/779/2.html",title="Ch 2"},
+                                    }}
+                                    local only_ch1=assert(vol_services.reading:prepare(missing_book,{missing_book.entries[1]},
+                                        {pub_kind="offline_book",pinned=true}))
+                                    assert(only_ch1 and store:saveProgress({book_id="779",chapter_key="/forum/779/2.html",
+                                        publication_revision="old-rev",xpointer="saved-ch2",local_seq=3}))
+                                    local read_calls={}
+                                    local orig_read=vp.screens.read
+                                    vp.screens.read=function(_,b,es,ui_flag) read_calls[#read_calls+1]={b=b,es=es,ui=ui_flag} end
+                                    vp.screens:continueLocal(missing_book)
+                                    vp.screens.read=orig_read
                                     vp:readerPort().open=orig_open
                                     assert(seen_opens[1].pub.epub_path==vol1.epub_path and seen_opens[1].opts.chapter_index==nil,
                                         "continueLocal with saved progress must not force chapter_index (preserves exact breakpoint "..tostring(mid_xp)..")")
                                     assert(seen_opens[2].pub.epub_path==s1.epub_path,
                                         "continueLocal on a new sliced book must open slice 1, not the newest slice")
+                                    assert(#seen_opens==2 and #read_calls==1 and read_calls[1].es[1].chapter_key=="/forum/779/2.html"
+                                        and read_calls[1].ui==false,
+                                        "continueLocal with removed saved chapter must open saved chapter (not chapter 1)")
+                                    -- Host-menu openNeighbor(-1, false) with an ESJ overlay open above ReaderUI
+                                    -- must also dismiss the overlay before jumping in-place!
+                                    local overlay2=Rows:new{title="书架",rows={{text="Item",callback=function() end}}}
+                                    vp.screens:showWindow(overlay2)
+                                    assert(UIManager:getTopmostVisibleWidget()==overlay2)
+                                    assert(vp:openNeighbor(-1,false))
+                                    assert(UIManager:getTopmostVisibleWidget()==vr,"host-menu openNeighbor must dismiss ESJ overlay before jumping")
                                     -- End-of-volume boundary transitions directly to Volume 2 with 0 network/worker calls.
                                     local cross_runs=0
                                     local orig_run=host.app.run
