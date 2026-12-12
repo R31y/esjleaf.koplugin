@@ -46,17 +46,47 @@ function ReaderPort.new(options)
     return setmetatable({store=assert(options.store),on_intent=options.on_intent,on_notice=options.on_notice,
         schedule=options.schedule or function(delay, fn) ui_manager():scheduleIn(delay, fn) end,
         unschedule=options.unschedule or function(fn) ui_manager():unschedule(fn) end,
-        clock=options.clock or os.time, generation=0, save_interval=5, dwell_interval=2}, ReaderPort)
+        clock=options.clock or os.time, generation=0, save_interval=5, dwell_interval=2,
+        _path_cache={}, _path_cache_count=0, _path_cache_gen=nil,
+        _toc_ref=nil, _toc_valid=nil, _last_saved=nil}, ReaderPort)
 end
+function ReaderPort:invalidateCache()
+    self._path_cache = {}
+    self._path_cache_count = 0
+    self._path_cache_gen = nil
+end
+function ReaderPort:_storeGen()
+    if type(self.store.publicationGen) == "function" then return self.store:publicationGen() end
+    return nil
+end
+-- Positive + negative in-memory path cache keyed by (file, store:publicationGen()):
+-- non-ESJ books miss once per publication change, then perform 0 DB/disk reads on every turn.
 function ReaderPort:findPublication(file)
     if not file then return nil end
-    return self.store:findPublicationByPath(file)
+    local gen = self:_storeGen()
+    if gen ~= nil then
+        if self._path_cache_gen ~= gen then
+            self._path_cache, self._path_cache_count, self._path_cache_gen = {}, 0, gen
+        end
+        local cached = self._path_cache[file]
+        if cached then return cached.hit end
+    end
+    local pub, err = self.store:findPublicationByPath(file)
+    if err then return nil, err end
+    if gen ~= nil then
+        if self._path_cache_count >= 64 then self._path_cache, self._path_cache_count = {}, 0 end
+        self._path_cache[file] = pub and {hit = pub} or {miss = true}
+        self._path_cache_count = self._path_cache_count + 1
+    end
+    return pub
 end
 function ReaderPort.open(_, publication, options)
     options = options or {}
     if not publication or not publication.epub_path or not Epub.exists(publication.epub_path) then
         return failure("NOT_FOUND", "Offline publication is unavailable")
     end
+    local entry_count = #(publication.entries or {})
+    local use_boundary = not options.chapter_index or (options.start_at_end and options.chapter_index == entry_count)
     pending_open_seq = pending_open_seq + 1
     local open_id = pending_open_seq
     pending_open[publication.epub_path] = {open_id = open_id, user_initiated=options.user_initiated == true,
@@ -74,7 +104,7 @@ function ReaderPort.open(_, publication, options)
             end
             local release=holdReaderPage(original)
             local ok=pcall(original.switchDocument,original,publication.epub_path,true,function(reader)
-                positionAtBoundary(reader,options)
+                if use_boundary then positionAtBoundary(reader,options) end
                 ui_manager():nextTick(release)
             end)
             if not ok then
@@ -87,7 +117,7 @@ function ReaderPort.open(_, publication, options)
         end)
     else
         ReaderUI:showReader(publication.epub_path,nil,nil,nil,function(reader)
-            positionAtBoundary(reader,options)
+            if use_boundary then positionAtBoundary(reader,options) end
         end)
     end
     return true
@@ -113,7 +143,10 @@ function ReaderPort:_scheduleInitialCapture(ui)
         -- Only apply or clear pending_open when its open_id strictly matches THIS attach!
         local pending = (raw_pending and self.attached_open_id ~= nil and raw_pending.open_id == self.attached_open_id)
             and raw_pending or nil
-        if not positionAtBoundary(ui, pending) and not (pending and pending.chapter_index) then
+        local entry_count = #(self.publication and self.publication.entries or {})
+        local at_last_end = pending and pending.start_at_end and pending.chapter_index == entry_count
+        local jump_chapter = pending and pending.chapter_index and not at_last_end
+        if not jump_chapter and not positionAtBoundary(ui, pending) then
             local _, restore_error = self:_restoreProgress(ui)
             if restore_error then
                 -- Unknown saved position: keep saves blocked (a save now could overwrite the position
@@ -133,9 +166,9 @@ function ReaderPort:_scheduleInitialCapture(ui)
         if self.publication and pending then
             pending_open[self.publication.epub_path] = nil
         end
-        if pending and pending.chapter_index and ui.toc and ui.rolling then
-            ui.toc:fillToc()
-            local item = ui.toc.toc and ui.toc.toc[pending.chapter_index]
+        if jump_chapter and ui.toc and ui.rolling then
+            local toc = self:_ensureToc(ui)
+            local item = toc and toc[pending.chapter_index]
             if item and item.xpointer then ui.rolling:onGotoXPointer(item.xpointer); self.last_xpointer = self:_xpointer(ui) end
         end
         if pending and pending.user_initiated then self:_queueCandidate(ui, self.last_xpointer) end
@@ -150,11 +183,51 @@ function ReaderPort:attach(ui, publication)
     self.ui = ui
     self.publication = publication or self:findPublication(ui and ui.document and ui.document.file)
     self.last_xpointer, self.candidate, self.last_intent_chapter = nil, nil, nil
+    self._toc_ref, self._toc_valid, self._last_saved = nil, nil, nil
     self.suspended, self.suppressed, self.capture_pending = false, true, false
     local pending = self.publication and pending_open[self.publication.epub_path]
     self.attached_open_id = pending and pending.open_id or nil
     if not self.publication then return false end
     self:_scheduleInitialCapture(ui)
+    return true
+end
+-- Validate the document's TOC against our publication's spine ONCE per attached document (or if
+-- KOReader replaces the toc table), avoiding fillToc() and O(N) scans on every PageUpdate.
+function ReaderPort:_ensureToc(ui)
+    if not (ui and ui.toc) then return nil, false end
+    if not ui.toc.toc and type(ui.toc.fillToc) == "function" then ui.toc:fillToc() end
+    local toc = ui.toc.toc
+    if toc ~= nil and toc == self._toc_ref and self._toc_valid ~= nil then
+        return toc, self._toc_valid
+    end
+    local entries = self.publication and self.publication.entries or {}
+    local valid = type(toc) == "table" and #toc == #entries
+    if valid then
+        for i, entry in ipairs(entries) do
+            if toc[i].title ~= entry.title then valid = false; break end
+        end
+    end
+    self._toc_ref = toc
+    self._toc_valid = valid
+    return toc, valid
+end
+-- Jump directly to another chapter inside the currently open multi-chapter EPUB (0 document reload).
+function ReaderPort:gotoChapter(ui, chapter_key)
+    ui = ui or self.ui
+    if not (self.publication and ui and ui.rolling and type(ui.rolling.onGotoXPointer) == "function") then
+        return false
+    end
+    local index = self.publication.chapter_to_spine and self.publication.chapter_to_spine[chapter_key]
+    if not index then
+        for i, entry in ipairs(self.publication.entries or {}) do
+            if entry.chapter_key == chapter_key then index = i; break end
+        end
+    end
+    if not index then return false end
+    local toc, valid = self:_ensureToc(ui)
+    local item = valid and toc and toc[index]
+    if not (item and item.xpointer and item.title == self.publication.entries[index].title) then return false end
+    ui.rolling:onGotoXPointer(item.xpointer)
     return true
 end
 function ReaderPort._xpointer(_, ui)
@@ -165,29 +238,32 @@ end
 function ReaderPort:_position(ui, xp)
     if not self.publication or not xp then return nil end
     local entries, index = self.publication.entries or {}, nil
-    if ui.toc and type(ui.toc.fillToc) == "function" then ui.toc:fillToc() end
-    if #entries == 1 then index = 1
+    local toc, toc_valid
+    if #entries == 1 then
+        index = 1
+        if ui.toc then toc = ui.toc.toc or (type(ui.toc.fillToc) == "function" and select(1, self:_ensureToc(ui)) or nil) end
     elseif ui.toc and type(ui.toc.getTocIndexByPage) == "function" then
-        local toc = ui.toc.toc
-        -- Only our generated, unchanged chapter sequence is safe to map.
-        local matches = type(toc) == "table" and #toc == #entries
-        if matches then
-            for i, entry in ipairs(entries) do
-                if toc[i].title ~= entry.title then matches = false; break end
+        toc, toc_valid = self:_ensureToc(ui)
+        if toc_valid then
+            local candidate = ui.toc:getTocIndexByPage(xp)
+            -- O(1) guard against in-place TOC mutation while avoiding an O(N) scan on every turn.
+            if candidate and entries[candidate] and toc[candidate]
+                and toc[candidate].title == entries[candidate].title then
+                index = candidate
             end
         end
-        if matches then index = ui.toc:getTocIndexByPage(xp) end
     end
     local entry = index and entries[index]
     if not entry then return nil end
     local position = {book_id=self.publication.book_id, chapter_key=entry.chapter_key,
-        content_revision=entry.content_revision, publication_revision=self.publication.revision,
+        content_revision=entry.content_revision, rend_id=self.publication.rend_id,
+        publication_revision=self.publication.revision,
         xpointer=xp, source_url=entry.source_url, spine_index=index, updated_at=self.clock()}
     if type(ui.document.getTextFromXPointer) == "function" then
         local text = ui.document:getTextFromXPointer(xp)
         if type(text) == "string" and #text > 0 and #text <= 65536 then position.paragraph_digest = Epub.digest(text) end
     end
-    local document, toc = ui.document, ui.toc and ui.toc.toc
+    local document = ui.document
     if document and type(document.getPosFromXPointer) == "function" and toc and toc[index] then
         local start = document:getPosFromXPointer(toc[index].xpointer)
         local finish = toc[index+1] and document:getPosFromXPointer(toc[index+1].xpointer)
@@ -291,6 +367,7 @@ function ReaderPort:observe(ui, event)
         self.publication = nil
         self.attached_open_id = nil
         self.capture_pending = false
+        self._toc_ref, self._toc_valid, self._last_saved = nil, nil, nil
         return true
     end
     if event == "Suspend" then self:save(ui); self:suspend(); return true end
@@ -330,6 +407,13 @@ function ReaderPort:save(ui)
     ui = ui or self.ui
     local position = self:_position(ui, self:_xpointer(ui))
     if not position then return false end
+    local cached = self._last_saved
+    if cached and cached.local_seq and cached.book_id == position.book_id
+        and cached.xpointer == position.xpointer and cached.chapter_key == position.chapter_key
+        and cached.content_revision == position.content_revision
+        and cached.publication_revision == position.publication_revision then
+        return cached.record
+    end
     local old, oe = self.store:getProgress(position.book_id)
     if oe then return nil, oe end
     old = old or {}
@@ -337,10 +421,18 @@ function ReaderPort:save(ui)
         and old.content_revision == position.content_revision and old.publication_revision == position.publication_revision
     position.local_seq = (old.local_seq or 0) + (unchanged and 0 or 1)
     -- Unchanged position: nothing to write (suspend and periodic saves stay read-only).
-    if unchanged and old.local_seq then return position end
+    if unchanged and old.local_seq then
+        self._last_saved = {book_id=position.book_id, xpointer=position.xpointer, chapter_key=position.chapter_key,
+            content_revision=position.content_revision, publication_revision=position.publication_revision,
+            local_seq=position.local_seq, record=position}
+        return position
+    end
     -- No network and no implicit new reading event here.
     local saved, e = self.store:saveProgress(position)
-    if not saved then return nil, e end
+    if not saved then self._last_saved = nil; return nil, e end
+    self._last_saved = {book_id=position.book_id, xpointer=position.xpointer, chapter_key=position.chapter_key,
+        content_revision=position.content_revision, publication_revision=position.publication_revision,
+        local_seq=position.local_seq, record=position}
     return position
 end
 function ReaderPort:suppressAutomaticNavigation(callback)
@@ -349,6 +441,7 @@ function ReaderPort:suppressAutomaticNavigation(callback)
     self.generation = self.generation + 1
     local ok, result = pcall(callback)
     self.last_xpointer = self:_xpointer(self.ui)
+    self._last_saved = nil
     self.capture_pending = false
     self.suppressed = false
     if not ok then return failure("POSITION_UNAVAILABLE", "Cannot navigate to the requested position") end

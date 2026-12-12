@@ -19,8 +19,9 @@ AccountDB.STORE_METHODS = {
     getOutbox = true, saveOutbox = true, clearOutbox = true, listOutboxBookIds = true,
     getSyncBase = true, saveSyncBase = true, saveSyncBaseIfIdle = true, confirmSync = true,
     getChapterBlob = true, upsertChapterBlob = true,
-    listPublications = true, findPublicationByPath = true, listPublicationBookIds = true,
-    commitPublication = true, replacePublications = true,
+    listPublications = true, listArchivedPublications = true, findPublicationByPath = true,
+    listPublicationBookIds = true, commitPublication = true, replacePublications = true,
+    archiveRenditions = true, purgeArchivedRendition = true, publicationGen = true,
     saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
     applyLibraryRemoval = true, commitJobStep = true,
     getSearchHistory = true, setSearchHistory = true, getCacheEntry = true, putCacheEntry = true,
@@ -80,8 +81,9 @@ CREATE TABLE IF NOT EXISTS chapter_blobs_meta (
     assets_json      TEXT NOT NULL DEFAULT '[]',
     completeness     TEXT NOT NULL DEFAULT 'complete',
     updated_at       INTEGER NOT NULL,
-    PRIMARY KEY (book_id, chapter_key)
+    PRIMARY KEY (book_id, chapter_key, content_revision)
 );
+CREATE INDEX IF NOT EXISTS idx_cbm_latest ON chapter_blobs_meta(book_id, chapter_key, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS download_jobs (
     job_id           TEXT PRIMARY KEY,
@@ -260,7 +262,7 @@ function AccountDB.open(path, opts)
             message = "帳號資料庫不屬於此帳號：" .. tostring(opts.account_key)}
     end
 
-    return setmetatable({db = db, account_key = owner[1], clock = opts.clock or os.time}, AccountDB)
+    return setmetatable({db = db, account_key = owner[1], clock = opts.clock or os.time, _pub_gen = 0}, AccountDB)
 end
 
 function AccountDB:close()
@@ -477,21 +479,31 @@ function AccountDB:listRenditions(book_id, include_archived)
     return out
 end
 
+function AccountDB:publicationGen()
+    return self._pub_gen or 0
+end
+
+local function bump_pub_gen(self)
+    self._pub_gen = (self._pub_gen or 0) + 1
+end
+
 -- Publication records as the services use them: one record per EPUB file (a rendition), with its
--- chapter entries in spine order. Records are listed newest first.
+-- chapter entries in spine order and logical publication metadata. Records are listed newest first.
 local REND_COLUMNS = [[r.rend_id, r.pub_id, r.book_id, r.revision, r.epub_path, r.title, r.book_title, r.author,
-    r.source_url, r.created_at]]
+    r.source_url, r.created_at, p.kind, p.volume_key, p.pinned, p.active_rend_id, r.archived]]
 
 local function short_id(value) return Hash.sha256(value):sub(1, 32) end
 
-local function records_from(self, where, args)
-    local rows, err = self.db:queryAll("SELECT " .. REND_COLUMNS .. " FROM publication_renditions r WHERE r.archived = 0"
-        .. where .. " ORDER BY r.created_at DESC, r.rowid DESC;", args)
+local function records_from(self, where, args, include_archived)
+    local base_where = include_archived and "1 = 1" or "r.archived = 0"
+    local rows, err = self.db:queryAll("SELECT " .. REND_COLUMNS
+        .. " FROM publication_renditions r JOIN publications p ON p.pub_id = r.pub_id WHERE "
+        .. base_where .. where .. " ORDER BY r.created_at DESC, r.rowid DESC;", args)
     if not rows then return nil, err end
     if #rows == 0 then return {} end
     local chapters, ce = self.db:queryAll([[SELECT c.rend_id, c.spine_index, c.chapter_key, c.title, c.source_url, c.href,
             c.content_revision FROM rendition_chapters c JOIN publication_renditions r ON r.rend_id = c.rend_id
-            WHERE r.archived = 0]] .. where .. " ORDER BY c.rend_id, c.spine_index;", args)
+            WHERE ]] .. base_where .. where .. " ORDER BY c.rend_id, c.spine_index;", args)
     if not chapters then return nil, ce end
     local by_rend = {}
     for _, c in ipairs(chapters) do
@@ -509,19 +521,28 @@ local function records_from(self, where, args)
             to_href[entry.chapter_key], to_spine[entry.chapter_key] = entry.href, entry.spine_index
         end
         out[i] = {rend_id = r[1], pub_id = r[2], book_id = r[3], revision = r[4], epub_path = r[5], title = r[6],
-            book_title = r[7], author = r[8], source_url = r[9], created_at = r[10], completeness = "complete",
-            entries = entries, chapter_to_href = to_href, chapter_to_spine = to_spine}
+            book_title = r[7], author = r[8], source_url = r[9], created_at = r[10], kind = r[11],
+            volume_key = r[12], pinned = r[13] == 1, is_active = r[14] == r[1], archived = r[15] == 1,
+            completeness = "complete", entries = entries, chapter_to_href = to_href, chapter_to_spine = to_spine}
     end
     return out
 end
 
 function AccountDB:listPublications(book_id)
-    if book_id ~= nil then return records_from(self, " AND r.book_id = ?", {tostring(book_id)}) end
-    return records_from(self, "", {})
+    if book_id ~= nil then return records_from(self, " AND r.book_id = ?", {tostring(book_id)}, false) end
+    return records_from(self, "", {}, false)
 end
 
+function AccountDB:listArchivedPublications(book_id)
+    if book_id ~= nil then
+        return records_from(self, " AND r.archived = 1 AND r.book_id = ?", {tostring(book_id)}, true)
+    end
+    return records_from(self, " AND r.archived = 1", {}, true)
+end
+
+-- Looks up archived renditions too so an open EPUB archived by a background update remains tracked.
 function AccountDB:findPublicationByPath(epub_path)
-    local list, err = records_from(self, " AND r.epub_path = ?", {tostring(epub_path)})
+    local list, err = records_from(self, " AND r.epub_path = ?", {tostring(epub_path)}, true)
     if not list then return nil, err end
     return list[1]
 end
@@ -535,52 +556,177 @@ function AccountDB:listPublicationBookIds()
     return out
 end
 
--- Register a built EPUB. The logical publication is the book's chapter selection, so rebuilding
--- the same selection adds a new rendition to the same publication. Registering a path again writes
--- nothing when the record is the same rendition (Rendition.signature) and is refused otherwise,
--- except when opts.supersede is the signature of the row currently registered there: the caller
--- observed that row as stale (its file was gone) and rebuilt the file. A replayed or concurrent
--- result whose expectation no longer matches the row is refused, so it cannot undo a newer rebuild.
+local function pub_identity(record)
+    local kind = record.kind or "custom_selection"
+    local volume_key = record.volume_key
+    local pinned
+    if record.pinned ~= nil then
+        pinned = record.pinned == true
+    else
+        pinned = (kind == "offline_volume" or kind == "offline_book")
+    end
+    local pub_id = record.pub_id
+    if type(pub_id) ~= "string" or pub_id == "" then
+        local book_id = tostring(record.book_id)
+        if kind == "online_chapter" and #(record.entries or {}) == 1 then
+            pub_id = "ch:" .. book_id .. ":" .. short_id(tostring(record.entries[1].chapter_key))
+        elseif kind == "offline_volume" then
+            local vkey = tostring(volume_key or "default")
+            pub_id = "vol:" .. book_id .. ":" .. short_id(vkey)
+                .. (record.slice_key and (":" .. short_id(tostring(record.slice_key))) or "")
+        elseif kind == "offline_book" then
+            pub_id = "book:" .. book_id
+                .. (record.slice_key and (":" .. short_id(tostring(record.slice_key))) or "")
+        else
+            local keys = {book_id}
+            for i, entry in ipairs(record.entries or {}) do keys[i + 1] = tostring(entry.chapter_key) end
+            pub_id = "sel:" .. book_id .. ":" .. short_id(table.concat(keys, "\n"))
+        end
+    end
+    return pub_id, kind, volume_key, pinned
+end
+
+local function repair_active_renditions(self)
+    local ok, e = self.db:run(
+        "DELETE FROM publications WHERE pub_id NOT IN (SELECT pub_id FROM publication_renditions);")
+    if not ok then return nil, e end
+    return self.db:run([[UPDATE publications SET active_rend_id = (
+            SELECT r.rend_id FROM publication_renditions r
+            WHERE r.pub_id = publications.pub_id AND r.archived = 0
+            ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
+        WHERE active_rend_id IS NULL
+           OR active_rend_id NOT IN (SELECT rend_id FROM publication_renditions WHERE archived = 0);]])
+end
+
+-- Register a built EPUB. Registering a path again writes nothing when the record is the same
+-- non-archived rendition (Rendition.signature) and is refused otherwise, except when opts.supersede
+-- is the signature of the row currently registered there (observed stale because its file was gone).
+-- When opts.replace_active is true (volume/book update), prior non-archived renditions of the same
+-- logical pub_id are either archived (default, fail-closed) or deleted when opts.keep_archived(path, rend_id)
+-- returns false; returns true, {deleted_paths = ..., archived_paths = ...}.
 function AccountDB:commitPublication(record, opts)
     if type(record) ~= "table" or not record.book_id or type(record.epub_path) ~= "string"
         or type(record.entries) ~= "table" then
         return nil, {code = "INVALID_PUBLICATION", message = "invalid publication record", retryable = false}
     end
-    local keys = {tostring(record.book_id)}
-    for i, entry in ipairs(record.entries) do keys[i + 1] = tostring(entry.chapter_key) end
-    return self.db:transaction(function()
-        local current, ce = records_from(self, " AND r.epub_path = ?", {record.epub_path})
+    local pub_id, kind, volume_key, pinned = pub_identity(record)
+    local new_rend_id = "rend:" .. short_id(record.epub_path)
+    local ok, info = self.db:transaction(function()
+        local current, ce = records_from(self, " AND r.epub_path = ?", {record.epub_path}, true)
         if not current then return nil, ce end
         local existing = current[1]
+        local skipped_upsert = false
         if existing then
             local have = Rendition.signature(existing)
-            if have == Rendition.signature(record) then return true end
-            if not (opts and opts.supersede == have) then
+            if have == Rendition.signature(record) then
+                if existing.archived then
+                    local uok, ue = self.db:run(
+                        "UPDATE publication_renditions SET archived = 0 WHERE rend_id = ?;", existing.rend_id)
+                    if not uok then return nil, ue end
+                    uok, ue = self.db:run(
+                        "UPDATE publications SET active_rend_id = ?, updated_at = ? WHERE pub_id = ?;",
+                        existing.rend_id, self.clock(), existing.pub_id)
+                    if not uok then return nil, ue end
+                    pub_id, new_rend_id = existing.pub_id, existing.rend_id
+                    skipped_upsert = true
+                elseif opts and opts.replace_active then
+                    local uok, ue = self.db:run(
+                        "UPDATE publications SET active_rend_id = ?, updated_at = ? WHERE pub_id = ?;",
+                        existing.rend_id, self.clock(), existing.pub_id)
+                    if not uok then return nil, ue end
+                    pub_id, new_rend_id = existing.pub_id, existing.rend_id
+                    skipped_upsert = true
+                else
+                    return true
+                end
+            elseif not (opts and opts.supersede == have) then
                 return nil, {code = "RENDITION_CONFLICT", retryable = false,
                     message = "该路径已登记为其他版本：" .. record.epub_path}
+            else
+                local dok, de = self.db:run("DELETE FROM publication_renditions WHERE rend_id = ?;", existing.rend_id)
+                if not dok then return nil, de end
+                dok, de = self.db:run(
+                    "DELETE FROM publications WHERE pub_id = ? AND pub_id NOT IN (SELECT pub_id FROM publication_renditions);",
+                    existing.pub_id)
+                if not dok then return nil, de end
             end
-            local ok, de = self.db:run("DELETE FROM publication_renditions WHERE rend_id = ?;", existing.rend_id)
-            if not ok then return nil, de end
-            ok, de = self.db:run(
-                "DELETE FROM publications WHERE pub_id = ? AND pub_id NOT IN (SELECT pub_id FROM publication_renditions);",
-                existing.pub_id)
-            if not ok then return nil, de end
         end
-        return self:upsertPublication(
-            {pub_id = "sel:" .. tostring(record.book_id) .. ":" .. short_id(table.concat(keys, "\n")),
-                book_id = record.book_id, kind = "custom_selection"},
-            {rend_id = "rend:" .. short_id(record.epub_path), revision = tostring(record.revision or ""),
-                epub_path = record.epub_path, title = record.title, book_title = record.book_title,
-                author = record.author, source_url = record.source_url},
-            record.entries)
+        if not skipped_upsert then
+            local uok, ue = self:upsertPublication(
+                {pub_id = pub_id, book_id = record.book_id, kind = kind, volume_key = volume_key, pinned = pinned},
+                {rend_id = new_rend_id, revision = tostring(record.revision or ""),
+                    epub_path = record.epub_path, title = record.title, book_title = record.book_title,
+                    author = record.author, source_url = record.source_url},
+                record.entries)
+            if not uok then return nil, ue end
+        end
+        if opts and opts.replace_active then
+            local siblings, se = self.db:queryAll(
+                "SELECT rend_id, epub_path FROM publication_renditions WHERE pub_id = ? AND rend_id != ? AND archived = 0;",
+                {pub_id, new_rend_id})
+            if not siblings then return nil, se end
+            local deleted_paths, archived_paths = {}, {}
+            for _, sib in ipairs(siblings) do
+                local old_id, old_path = sib[1], sib[2]
+                local archive = true
+                if type(opts.keep_archived) == "function" then
+                    archive = opts.keep_archived(old_path, old_id) ~= false
+                end
+                if archive then
+                    local aok, ae = self.db:run(
+                        "UPDATE publication_renditions SET archived = 1 WHERE rend_id = ?;", old_id)
+                    if not aok then return nil, ae end
+                    archived_paths[#archived_paths + 1] = old_path
+                else
+                    local dok, de = self.db:run(
+                        "DELETE FROM publication_renditions WHERE rend_id = ?;", old_id)
+                    if not dok then return nil, de end
+                    deleted_paths[#deleted_paths + 1] = old_path
+                end
+            end
+            return true, {deleted_paths = deleted_paths, archived_paths = archived_paths}
+        end
+        return true
     end)
+    if ok then bump_pub_gen(self) end
+    return ok, info
 end
 
--- Make the listed records the whole library in one transaction: renditions not listed are removed
--- (their EPUB files are the caller's to delete), new ones are registered. check(current) guards
--- against concurrent changes; when it returns false nothing changes and false is returned.
-function AccountDB:replacePublications(records, check)
-    return self.db:transaction(function()
+function AccountDB:archiveRenditions(rend_ids)
+    local ok, err = self.db:transaction(function()
+        for _, rend_id in ipairs(rend_ids or {}) do
+            local uok, ue = self.db:run(
+                "UPDATE publication_renditions SET archived = 1 WHERE rend_id = ?;", tostring(rend_id))
+            if not uok then return nil, ue end
+        end
+        return repair_active_renditions(self)
+    end)
+    if ok then bump_pub_gen(self) end
+    return ok, err
+end
+
+function AccountDB:purgeArchivedRendition(rend_id)
+    local path, err = self.db:transaction(function()
+        local row, qe = self.db:queryOne(
+            "SELECT epub_path, archived FROM publication_renditions WHERE rend_id = ?;", {tostring(rend_id)})
+        if qe then return nil, qe end
+        if not row or row[2] ~= 1 then return false end
+        local dok, de = self.db:run("DELETE FROM publication_renditions WHERE rend_id = ? AND archived = 1;",
+            tostring(rend_id))
+        if not dok then return nil, de end
+        local rok, re = repair_active_renditions(self)
+        if not rok then return nil, re end
+        return row[1]
+    end)
+    if path then bump_pub_gen(self) end
+    return path, err
+end
+
+-- Make the listed records the active library in one transaction: renditions not listed are either
+-- archived (when in archive_paths, preserving .sdr/open files) or removed (caller unlinks files).
+-- check(current) guards against concurrent changes; when it returns false nothing changes.
+function AccountDB:replacePublications(records, check, archive_paths)
+    local ok, err = self.db:transaction(function()
         local current, le = self:listPublications()
         if not current then return nil, le end
         if check and not check(current) then return false end
@@ -588,25 +734,25 @@ function AccountDB:replacePublications(records, check)
         for _, record in ipairs(records) do keep[record.epub_path] = true end
         for _, old in ipairs(current) do
             if not keep[old.epub_path] then
-                local ok, e = self.db:run("DELETE FROM publication_renditions WHERE epub_path = ?;", old.epub_path)
-                if not ok then return nil, e end
+                local rok, re
+                if archive_paths and archive_paths[old.epub_path] then
+                    rok, re = self.db:run(
+                        "UPDATE publication_renditions SET archived = 1 WHERE epub_path = ?;", old.epub_path)
+                else
+                    rok, re = self.db:run(
+                        "DELETE FROM publication_renditions WHERE epub_path = ?;", old.epub_path)
+                end
+                if not rok then return nil, re end
             end
         end
         for i = #records, 1, -1 do
-            local ok, e = self:commitPublication(records[i])
-            if not ok then return nil, e end
+            local cok, ce = self:commitPublication(records[i])
+            if not cok then return nil, ce end
         end
-        local ok, e = self.db:run(
-            "DELETE FROM publications WHERE pub_id NOT IN (SELECT pub_id FROM publication_renditions);")
-        if not ok then return nil, e end
-        -- A surviving publication whose active rendition was removed points at its newest one.
-        ok, e = self.db:run([[UPDATE publications SET active_rend_id = (
-                SELECT r.rend_id FROM publication_renditions r WHERE r.pub_id = publications.pub_id
-                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
-            WHERE active_rend_id IS NULL OR active_rend_id NOT IN (SELECT rend_id FROM publication_renditions);]])
-        if not ok then return nil, e end
-        return true
+        return repair_active_renditions(self)
     end)
+    if ok then bump_pub_gen(self) end
+    return ok, err
 end
 
 -- Chapter blob metadata
@@ -629,12 +775,22 @@ function AccountDB:upsertChapterBlob(meta)
     )
 end
 
-function AccountDB:getChapterBlob(book_id, chapter_key)
-    local row, err = self.db:queryOne(
-        [[SELECT content_revision, title, source_url, xhtml_path, assets_json, completeness, updated_at
-          FROM chapter_blobs_meta WHERE book_id = ? AND chapter_key = ?;]],
-        {tostring(book_id), tostring(chapter_key)}
-    )
+function AccountDB:getChapterBlob(book_id, chapter_key, content_revision)
+    local row, err
+    if type(content_revision) == "string" and content_revision ~= "" then
+        row, err = self.db:queryOne(
+            [[SELECT content_revision, title, source_url, xhtml_path, assets_json, completeness, updated_at
+              FROM chapter_blobs_meta WHERE book_id = ? AND chapter_key = ? AND content_revision = ?;]],
+            {tostring(book_id), tostring(chapter_key), content_revision}
+        )
+    else
+        row, err = self.db:queryOne(
+            [[SELECT content_revision, title, source_url, xhtml_path, assets_json, completeness, updated_at
+              FROM chapter_blobs_meta WHERE book_id = ? AND chapter_key = ?
+              ORDER BY updated_at DESC, rowid DESC LIMIT 1;]],
+            {tostring(book_id), tostring(chapter_key)}
+        )
+    end
     if err or not row then return nil, err end
     local assets, ae = JsonFast.decode(row[5])
     if ae then return nil, ae end
@@ -739,17 +895,36 @@ function AccountDB:saveDownloadJob(job, dirty_keys)
 end
 
 -- Commit one download step: the touched items (job must still exist) and, for a finished job,
--- its publication, in one transaction, so a removed job neither returns nor registers its EPUB.
+-- its publication(s) (one record or a list of capacity-sliced records), in one transaction.
 function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
-    return self.db:transaction(function()
-        local ok, e = self:saveDownloadJob(job, dirty_keys or {})
-        if not ok then return nil, e end
+    local ok, info = self.db:transaction(function()
+        local sok, se = self:saveDownloadJob(job, dirty_keys or {})
+        if not sok then return nil, se end
         if publication then
-            ok, e = self:commitPublication(publication, publication_opts)
-            if not ok then return nil, e end
+            local list = publication.epub_path and {publication} or publication
+            local deleted_paths, archived_paths = {}, {}
+            for i, pub in ipairs(list) do
+                local opts
+                if type(publication_opts) == "function" then
+                    opts = publication_opts(pub, i)
+                elseif type(publication_opts) == "table" and publication_opts[i] ~= nil then
+                    opts = publication_opts[i]
+                else
+                    opts = publication_opts
+                end
+                local cok, cinfo = self:commitPublication(pub, opts)
+                if not cok then return nil, cinfo end
+                if type(cinfo) == "table" then
+                    for _, p in ipairs(cinfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
+                    for _, p in ipairs(cinfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
+                end
+            end
+            return true, {deleted_paths = deleted_paths, archived_paths = archived_paths}
         end
         return true
     end)
+    if ok and publication then bump_pub_gen(self) end
+    return ok, info
 end
 
 local function hydrate_jobs(self, rows, items)
@@ -833,20 +1008,22 @@ function AccountDB:retainDownloadJobs(keep_ids)
 end
 
 -- Chapter removal in one transaction: re-check the library and jobs with check(pubs, jobs), then
--- replace the publications and keep only the listed jobs. Returns false if check fails.
-function AccountDB:applyLibraryRemoval(records, keep_job_ids, check)
-    return self.db:transaction(function()
+-- replace the publications (archiving any in archive_paths) and keep only the listed jobs.
+function AccountDB:applyLibraryRemoval(records, keep_job_ids, check, archive_paths)
+    local ok, err = self.db:transaction(function()
         local pubs, pe = self:listPublications()
         if not pubs then return nil, pe end
         local jobs, je = self:listDownloadJobs()
         if not jobs then return nil, je end
         if check and not check(pubs, jobs) then return false end
-        local ok, e = self:replacePublications(records)
-        if not ok then return nil, e end
-        ok, e = self:retainDownloadJobs(keep_job_ids)
-        if not ok then return nil, e end
+        local rok, re = self:replacePublications(records, nil, archive_paths)
+        if not rok then return nil, re end
+        rok, re = self:retainDownloadJobs(keep_job_ids)
+        if not rok then return nil, re end
         return true
     end)
+    if ok then bump_pub_gen(self) end
+    return ok, err
 end
 
 function AccountDB:saveProgress(progress, outbox)

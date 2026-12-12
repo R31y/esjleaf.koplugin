@@ -1,11 +1,48 @@
 local Epub = require("esjzone.infra.epub")
+local Packaging = require("esjzone.domain.packaging")
 local Download = {}
 Download.__index = Download
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
+
+local function default_has_sidecar(path)
+    local ok_mod, DocSettings = pcall(require, "docsettings")
+    if not ok_mod or type(DocSettings) ~= "table" or type(DocSettings.hasSidecarFile) ~= "function" then
+        return false
+    end
+    local ok, has = pcall(DocSettings.hasSidecarFile, DocSettings, path)
+    if not ok then return true end -- fail closed: keep potential annotations intact
+    return has == true
+end
+
+local function default_active_doc_path()
+    local ReaderUI = package.loaded["apps/reader/readerui"]
+    local inst = type(ReaderUI) == "table" and ReaderUI.instance
+    return inst and inst.document and inst.document.file or nil
+end
+
+local function revision_bytes(rev)
+    if type(rev) ~= "string" then return 0 end
+    return tonumber(rev:match("%-(%d+)$")) or 0
+end
+
 function Download.new(options)
     assert(options.store and options.reading, "Download needs store and reading service")
     local account_key=options.account_key or options.store.root and options.store.root:match("[/\\]([^/\\]+)$")
-    return setmetatable({store=options.store, reading=options.reading,account_key=account_key}, Download)
+    return setmetatable({
+        store=options.store,
+        reading=options.reading,
+        account_key=account_key,
+        has_sidecar=options.has_sidecar or default_has_sidecar,
+        active_doc_path=options.active_doc_path or default_active_doc_path,
+        limits=options.limits or Packaging.limits(options.mem_mib),
+    }, Download)
+end
+
+function Download:_shouldPreserve(path)
+    if type(path) ~= "string" or path == "" then return false end
+    if self.active_doc_path and self.active_doc_path() == path then return true end
+    if self.has_sidecar and self.has_sidecar(path) then return true end
+    return false
 end
 function Download:_owned(job)
     if self.account_key and job.account_key~=self.account_key then
@@ -24,12 +61,13 @@ local function selectedEntries(selection,id,entries)
     return keep,affected
 end
 -- Build replacements in a cancellable worker before the parent removes anything.
--- A multi-chapter EPUB must retain every unselected chapter without network I/O.
+-- A multi-chapter EPUB retains every unselected chapter strictly from its locked CAS revision
+-- without network I/O; annotated or currently open old EPUBs are archived instead of deleted.
 function Download:prepareRemoval(selection)
     local pubs,e=self.store:listPublications(); if not pubs then return nil,e end
     local jobs,je=self:list(); if not jobs then return nil,je end
     local plan={account_key=self.account_key,index_signature=signature(pubs),jobs_signature=signature(jobs),
-        publications={},jobs={},paths={}}
+        publications={},jobs={},paths={},archive_paths={},archived_list={}}
     local seen={}
     for _,pub in ipairs(pubs) do
         local entries,affected=selectedEntries(selection,pub.book_id,pub.entries)
@@ -40,11 +78,24 @@ function Download:prepareRemoval(selection)
             if path:sub(1,#prefix)~=prefix or not path:sub(#prefix+1):match("^[%w_.%-]+%.epub$") then
                 return failure("INVALID_PATH","下载文件不在本账号的出版物目录中")
             end
-            plan.paths[#plan.paths+1]=path; retained=nil
+            if self:_shouldPreserve(path) then
+                plan.archive_paths[path]=true
+                plan.archived_list[#plan.archived_list+1]=path
+            else
+                plan.paths[#plan.paths+1]=path
+            end
+            retained=nil
             if #entries>0 then
+                local pinned_revisions={}
+                for _,entry in ipairs(entries) do
+                    if type(entry.content_revision)=="string" and entry.content_revision~="" then
+                        pinned_revisions[entry.chapter_key]=entry.content_revision
+                    end
+                end
                 retained,e=self.reading:prepare({book_id=pub.book_id,title=pub.book_title or pub.title,
                     author=pub.author,canonical_url=pub.source_url},entries,
-                    {offline=true,defer_commit=true,skip_cover_fetch=true})
+                    {offline=true,defer_commit=true,skip_cover_fetch=true,pinned_revisions=pinned_revisions,
+                        pub_kind=pub.kind,volume_key=pub.volume_key,pinned=pub.pinned})
                 if not retained then return nil,e end
             end
         end
@@ -61,22 +112,40 @@ end
 function Download:commitRemoval(plan)
     if plan.account_key~=self.account_key then return failure("ACCOUNT_CHANGED","账号已切换，未删除文件") end
     -- Library and jobs change in one transaction, and only if both are still what the plan saw.
+    -- Re-check active/sidecar right before commit so a document opened or annotated during planning
+    -- is archived rather than unlinked.
+    local archive_paths={}
+    local archived_list={}
+    local seen_archived={}
+    local function mark_archived(path)
+        if not seen_archived[path] then
+            seen_archived[path]=true
+            archive_paths[path]=true
+            archived_list[#archived_list+1]=path
+        end
+    end
+    for path in pairs(plan.archive_paths or {}) do mark_archived(path) end
+    local unlink_paths={}
+    for _,path in ipairs(plan.paths or {}) do
+        if self:_shouldPreserve(path) then mark_archived(path)
+        else unlink_paths[#unlink_paths+1]=path end
+    end
     local keep_jobs={}
     for _,job in ipairs(plan.jobs) do keep_jobs[job.job_id]=true end
     local applied,ae=self.store:applyLibraryRemoval(plan.publications,keep_jobs,function(pubs,jobs)
         return signature(pubs)==plan.index_signature and signature(jobs)==plan.jobs_signature
-    end)
+    end,archive_paths)
     if ae then return nil,ae end
     if not applied then return failure("LIBRARY_CHANGED","下载列表已变化，请重新选择") end
     local kept={}
     for _,pub in ipairs(plan.publications) do kept[pub.epub_path]=true end
-    for _,path in ipairs(plan.paths) do
-        if not kept[path] and Epub.exists(path) and not os.remove(path) then
+    for _,path in ipairs(unlink_paths) do
+        if not kept[path] and not archive_paths[path] and Epub.exists(path) and not os.remove(path) then
             return failure("STORAGE_WRITE","目录已更新，但部分旧 EPUB 文件未能删除")
         end
     end
     -- Native sidecars, exact progress, pending sync and reusable source caches remain.
-    return true
+    return true, {archived_paths=archived_list}
 end
 -- Keep only jobs for which keep(job) is true. A failed read is never written back as an empty list.
 function Download:retain(keep)
@@ -98,8 +167,14 @@ function Download:enqueue(selection, options)
         return failure("INVALID_SELECTION", "Select chapters to download")
     end
     local catalog_revision=selection.catalog_revision or selection.book.catalog_revision
+    local pub_kind=options.pub_kind or "custom_selection"
+    local volume_key=options.volume_key
+    local volume_title=options.volume_title
     local ids = {tostring(selection.book.book_id), tostring(selection.book.title),
         tostring(catalog_revision or "derived"), options.image_policy or "all"}
+    if pub_kind ~= "custom_selection" or volume_key then
+        ids[#ids + 1] = "kind:" .. tostring(pub_kind) .. ":" .. tostring(volume_key or "")
+    end
     local entries, seen = {}, {}
     for _, entry in ipairs(selection.entries) do
         -- External/unsupported chapters remain selected and fail explicitly.
@@ -136,6 +211,7 @@ function Download:enqueue(selection, options)
     if options.refresh then refresh_generation=refresh_generation+1; job_id=dedup_id .. "-" .. refresh_generation end
     local job = {job_id=job_id, book_id=tostring(selection.book.book_id), book=selection.book,account_key=self.account_key,
         dedup_id=dedup_id,refresh_generation=refresh_generation,refresh=options.refresh==true,
+        pub_kind=pub_kind,volume_key=volume_key,volume_title=volume_title,pinned=options.pinned ~= false,
         selected_chapters=entries, catalog_revision=catalog_revision or Epub.digest(table.concat(ids, "\n")),
         completed={}, failed={}, blocked={}, state="QUEUED", image_policy=options.image_policy or "all"}
     local saved, e = self:_save(job)
@@ -228,10 +304,39 @@ function Download:step(value, options)
     end
     if missing then job.state = "FETCH_CHAPTERS"; return job end
     job.state = "BUILD"
-    local publication, e = self.reading:prepare(job.book, job.selected_chapters,
-        {offline=true,defer_commit=true,verified=verified})
-    if not publication then job.state = "FAILED"; job.last_error = e and e.code; return job end
-    job.publication, job.state = publication, "READY"
+    local slice_items = {}
+    for _, entry in ipairs(job.selected_chapters) do
+        local rec = verified[entry.chapter_key]
+        local assets = {}
+        for _, asset in ipairs(rec and rec.assets or {}) do
+            assets[#assets + 1] = {name = asset.name, bytes = tonumber(asset.bytes) or revision_bytes(asset.content_revision)}
+        end
+        slice_items[#slice_items + 1] = {
+            entry = entry,
+            xhtml_bytes = tonumber(rec and rec.bytes) or revision_bytes(rec and rec.content_revision),
+            assets = assets,
+        }
+    end
+    local slices = Packaging.slice(slice_items, self.limits)
+    local pubs = {}
+    local pub_kind = job.pub_kind or "custom_selection"
+    local pinned = job.pinned ~= false
+    for idx, chunk in ipairs(slices) do
+        local chunk_entries = {}
+        for j, item in ipairs(chunk) do chunk_entries[j] = item.entry end
+        local slice_key = #slices > 1 and ((job.volume_key or pub_kind) .. "#part-" .. idx) or nil
+        local publication, e = self.reading:prepare(job.book, chunk_entries, {
+            offline = true, defer_commit = true, verified = verified,
+            pub_kind = pub_kind, volume_key = job.volume_key, volume_title = job.volume_title,
+            pinned = pinned, slice_key = slice_key, slice_index = idx, slice_count = #slices,
+        })
+        if not publication then job.state = "FAILED"; job.last_error = e and e.code; return job end
+        pubs[#pubs + 1] = publication
+    end
+    job.publications = pubs
+    job.publication = pubs[1]
+    job.sliced = #pubs > 1
+    job.state = "READY"
     return job
 end
 function Download:commitStep(job)
@@ -241,9 +346,29 @@ function Download:commitStep(job)
     -- on the job, so committing it again can never turn into a full save that recreates it.
     local dirty = job._dirty or {}
     job._dirty = nil
-    local options = job.publication and self.reading.commitOptions and self.reading:commitOptions(job.publication) or nil
-    local ok, e = self.store:commitJobStep(job, dirty, job.publication, options)
-    if not ok then job._dirty = dirty; return nil, e end
-    return true
+    local pubs = (type(job.publications) == "table" and #job.publications > 0) and job.publications or job.publication
+    local replace_active = job.pub_kind == "offline_volume" or job.pub_kind == "offline_book"
+    local function opts_for(pub)
+        local o = self.reading.commitOptions and self.reading:commitOptions(pub) or {}
+        if replace_active then
+            o.replace_active = true
+            o.keep_archived = function(old_path) return self:_shouldPreserve(old_path) end
+        end
+        return o
+    end
+    local ok, info = self.store:commitJobStep(job, dirty, pubs, pubs and opts_for or nil)
+    if not ok then job._dirty = dirty; return nil, info end
+    -- Unlink unannotated, closed superseded EPUBs only after the SQLite transaction succeeded.
+    if type(info) == "table" and type(info.deleted_paths) == "table" then
+        local active = {}
+        local list = pubs and (pubs.epub_path and {pubs} or pubs) or {}
+        for _, pub in ipairs(list) do if pub.epub_path then active[pub.epub_path] = true end end
+        for _, old_path in ipairs(info.deleted_paths) do
+            if not active[old_path] and not self:_shouldPreserve(old_path) and Epub.exists(old_path) then
+                os.remove(old_path)
+            end
+        end
+    end
+    return true, type(info) == "table" and {archived_paths = info.archived_paths or {}} or nil
 end
 return Download

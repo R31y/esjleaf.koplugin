@@ -98,13 +98,21 @@ function M:saveSyncBase(base)
     return true
 end
 
--- Chapter cache (chapter_blobs_meta)
+-- Chapter cache (chapter_blobs_meta): keyed by (book_id, chapter_key, content_revision) so older
+-- revisions remain addressable for CAS-pinned offline rebuilds after a later refresh.
 local CHAPTER_FIELDS = {"book_id", "chapter_key", "content_revision", "title", "source_url", "xhtml_path", "assets",
     "completeness", "updated_at"}
-function M:getChapterBlob(book_id, chapter_key)
+function M:getChapterBlob(book_id, chapter_key, content_revision)
     self.chapters = self.chapters or {}
-    local row = self.chapters[tostring(book_id) .. "\0" .. tostring(chapter_key)]
-    return row and Util.copy(row) or nil
+    local list = self.chapters[tostring(book_id) .. "\0" .. tostring(chapter_key)]
+    if not list or #list == 0 then return nil end
+    if type(content_revision) == "string" and content_revision ~= "" then
+        for i = #list, 1, -1 do
+            if list[i].content_revision == content_revision then return Util.copy(list[i]) end
+        end
+        return nil
+    end
+    return Util.copy(list[#list])
 end
 function M:upsertChapterBlob(meta)
     self.chapters = self.chapters or {}
@@ -113,20 +121,65 @@ function M:upsertChapterBlob(meta)
     row.assets = Util.copy(meta.assets or {})
     row.completeness = row.completeness or "complete"
     row.updated_at = row.updated_at or self.clock()
-    self.chapters[row.book_id .. "\0" .. row.chapter_key] = row
+    local k = row.book_id .. "\0" .. row.chapter_key
+    local list = self.chapters[k]
+    if not list then list = {}; self.chapters[k] = list end
+    for i = #list, 1, -1 do
+        if list[i].content_revision == row.content_revision then table.remove(list, i) end
+    end
+    list[#list + 1] = row
     return true
 end
-function M:removeChapterBlob(book_id, chapter_key)
-    if self.chapters then self.chapters[tostring(book_id) .. "\0" .. tostring(chapter_key)] = nil end
+function M:removeChapterBlob(book_id, chapter_key, content_revision)
+    if not self.chapters then return true end
+    local k = tostring(book_id) .. "\0" .. tostring(chapter_key)
+    if content_revision == nil then
+        self.chapters[k] = nil
+    else
+        local list = self.chapters[k] or {}
+        for i = #list, 1, -1 do
+            if list[i].content_revision == content_revision then table.remove(list, i) end
+        end
+    end
     return true
 end
 
 -- Publications: one record per EPUB file, newest first
 local ENTRY_FIELDS = {"spine_index", "chapter_key", "title", "source_url", "href", "content_revision"}
+local Hash = require("esjzone.infra.hash")
+local function short_id(value) return Hash.sha256(value):sub(1, 32) end
+local function pub_identity(record)
+    local kind = record.kind or "custom_selection"
+    local volume_key = record.volume_key
+    local pinned
+    if record.pinned ~= nil then pinned = record.pinned == true
+    else pinned = (kind == "offline_volume" or kind == "offline_book") end
+    local pub_id = record.pub_id
+    if type(pub_id) ~= "string" or pub_id == "" then
+        local book_id = tostring(record.book_id)
+        if kind == "online_chapter" and #(record.entries or {}) == 1 then
+            pub_id = "ch:" .. book_id .. ":" .. short_id(tostring(record.entries[1].chapter_key))
+        elseif kind == "offline_volume" then
+            pub_id = "vol:" .. book_id .. ":" .. short_id(tostring(volume_key or "default"))
+                .. (record.slice_key and (":" .. short_id(tostring(record.slice_key))) or "")
+        elseif kind == "offline_book" then
+            pub_id = "book:" .. book_id
+                .. (record.slice_key and (":" .. short_id(tostring(record.slice_key))) or "")
+        else
+            local keys = {book_id}
+            for i, entry in ipairs(record.entries or {}) do keys[i + 1] = tostring(entry.chapter_key) end
+            pub_id = "sel:" .. book_id .. ":" .. short_id(table.concat(keys, "\n"))
+        end
+    end
+    return pub_id, kind, volume_key, pinned
+end
 local function publication_row(record)
-    local row = {book_id = tostring(record.book_id), title = record.title, revision = record.revision,
-        epub_path = record.epub_path, book_title = record.book_title, author = record.author,
-        source_url = record.source_url, completeness = "complete", entries = {}}
+    local pub_id, kind, volume_key, pinned = pub_identity(record)
+    local rend_id = record.rend_id or ("rend:" .. short_id(record.epub_path))
+    local row = {rend_id = rend_id, pub_id = pub_id, book_id = tostring(record.book_id), title = record.title,
+        revision = record.revision, epub_path = record.epub_path, book_title = record.book_title,
+        author = record.author, source_url = record.source_url, kind = kind, volume_key = volume_key,
+        pinned = pinned, is_active = true, archived = record.archived == true, completeness = "complete", entries = {}}
     row.chapter_to_href, row.chapter_to_spine = {}, {}
     for i, entry in ipairs(record.entries or {}) do
         row.entries[i] = pick(entry, ENTRY_FIELDS)
@@ -134,10 +187,32 @@ local function publication_row(record)
     end
     return row
 end
+function M:publicationGen() return self._pub_gen or 0 end
+local function bump_pub_gen(self) self._pub_gen = (self._pub_gen or 0) + 1 end
+local function sync_active_flags(self)
+    local newest = {}
+    for _, row in ipairs(self.publications or {}) do
+        if not row.archived and not newest[row.pub_id] then newest[row.pub_id] = row.rend_id end
+    end
+    for _, row in ipairs(self.publications or {}) do
+        row.is_active = (not row.archived) and (newest[row.pub_id] == row.rend_id)
+    end
+end
 function M:listPublications(book_id)
     local out = {}
     for _, row in ipairs(self.publications or {}) do
-        if book_id == nil or row.book_id == tostring(book_id) then out[#out + 1] = Util.copy(row) end
+        if not row.archived and (book_id == nil or row.book_id == tostring(book_id)) then
+            out[#out + 1] = Util.copy(row)
+        end
+    end
+    return out
+end
+function M:listArchivedPublications(book_id)
+    local out = {}
+    for _, row in ipairs(self.publications or {}) do
+        if row.archived and (book_id == nil or row.book_id == tostring(book_id)) then
+            out[#out + 1] = Util.copy(row)
+        end
     end
     return out
 end
@@ -148,7 +223,7 @@ function M:findPublicationByPath(path)
 end
 function M:listPublicationBookIds()
     local seen = {}
-    for _, row in ipairs(self.publications or {}) do seen[row.book_id] = true end
+    for _, row in ipairs(self.publications or {}) do if not row.archived then seen[row.book_id] = true end end
     return sorted_ids(seen)
 end
 -- Same rules as AccountDB:commitPublication (Rendition.signature identity, observed-stale supersede).
@@ -161,19 +236,76 @@ end
 function M:commitPublication(record, opts)
     self.publications = self.publications or {}
     local row = publication_row(record)
+    local inserted = false
     for i, old in ipairs(self.publications) do
         if old.epub_path == record.epub_path then
             local how, e = check_repeat(old, row, opts)
             if not how then return nil, e end
-            if how == "same" then return true end
+            if how == "same" then
+                if old.archived then
+                    old.archived = false
+                    row = old
+                    inserted = true
+                    break
+                elseif opts and opts.replace_active then
+                    row = old
+                    inserted = true
+                    break
+                end
+                return true
+            end
             table.remove(self.publications, i)
             break
         end
     end
-    table.insert(self.publications, 1, row)
+    if not inserted then table.insert(self.publications, 1, row) end
+    local info
+    if opts and opts.replace_active then
+        local deleted_paths, archived_paths = {}, {}
+        for i = #self.publications, 1, -1 do
+            local sib = self.publications[i]
+            if sib.pub_id == row.pub_id and sib.rend_id ~= row.rend_id and not sib.archived then
+                local archive = true
+                if type(opts.keep_archived) == "function" then
+                    archive = opts.keep_archived(sib.epub_path, sib.rend_id) ~= false
+                end
+                if archive then
+                    sib.archived = true
+                    archived_paths[#archived_paths + 1] = sib.epub_path
+                else
+                    deleted_paths[#deleted_paths + 1] = sib.epub_path
+                    table.remove(self.publications, i)
+                end
+            end
+        end
+        info = {deleted_paths = deleted_paths, archived_paths = archived_paths}
+    end
+    sync_active_flags(self)
+    bump_pub_gen(self)
+    return true, info
+end
+function M:archiveRenditions(rend_ids)
+    local set = {}
+    for _, id in ipairs(rend_ids or {}) do set[tostring(id)] = true end
+    for _, row in ipairs(self.publications or {}) do
+        if set[row.rend_id] then row.archived = true end
+    end
+    sync_active_flags(self)
+    bump_pub_gen(self)
     return true
 end
-function M:replacePublications(records, check)
+function M:purgeArchivedRendition(rend_id)
+    for i, row in ipairs(self.publications or {}) do
+        if row.rend_id == tostring(rend_id) and row.archived then
+            table.remove(self.publications, i)
+            sync_active_flags(self)
+            bump_pub_gen(self)
+            return row.epub_path
+        end
+    end
+    return false
+end
+function M:replacePublications(records, check, archive_paths)
     if check and not check(self:listPublications()) then return false end
     local by_path = {}
     for _, old in ipairs(self.publications or {}) do by_path[old.epub_path] = old end
@@ -185,11 +317,22 @@ function M:replacePublications(records, check)
                 local how, e = check_repeat(by_path[record.epub_path], row)
                 if not how then return nil, e end
                 row = by_path[record.epub_path]
+                row.archived = false
             end
             next_rows[#next_rows + 1] = row; seen[record.epub_path] = true
         end
     end
+    -- Preserve already-archived renditions plus any removed renditions explicitly marked archive_paths.
+    for _, old in ipairs(self.publications or {}) do
+        if not seen[old.epub_path] and (old.archived or (archive_paths and archive_paths[old.epub_path])) then
+            old.archived = true
+            next_rows[#next_rows + 1] = old
+            seen[old.epub_path] = true
+        end
+    end
     self.publications = next_rows
+    sync_active_flags(self)
+    bump_pub_gen(self)
     return true
 end
 
@@ -243,19 +386,40 @@ function M:retainDownloadJobs(keep_ids)
     self.jobs = kept
     return true
 end
-function M:applyLibraryRemoval(records, keep_job_ids, check)
+function M:applyLibraryRemoval(records, keep_job_ids, check, archive_paths)
     if check and not check(self:listPublications(), self:listDownloadJobs()) then return false end
     local before = Util.copy(self.publications or {})
-    local ok, e = self:replacePublications(records)
+    local ok, e = self:replacePublications(records, nil, archive_paths)
     if not ok then self.publications = before; return nil, e end
     return self:retainDownloadJobs(keep_job_ids)
 end
 function M:commitJobStep(job, dirty, publication, opts)
     local jobs_before, pubs_before = Util.copy(self.jobs or {}), Util.copy(self.publications or {})
+    local gen_before = self._pub_gen or 0
     local ok, e = self:saveDownloadJob(job, dirty or {})
-    if ok and publication then ok, e = self:commitPublication(publication, opts) end
-    if not ok then self.jobs, self.publications = jobs_before, pubs_before; return nil, e end
-    return true
+    local info
+    if ok and publication then
+        local list = publication.epub_path and {publication} or publication
+        local deleted_paths, archived_paths = {}, {}
+        for i, pub in ipairs(list) do
+            local popts
+            if type(opts) == "function" then popts = opts(pub, i)
+            elseif type(opts) == "table" and opts[i] ~= nil then popts = opts[i]
+            else popts = opts end
+            local cok, cinfo = self:commitPublication(pub, popts)
+            if not cok then ok, e = nil, cinfo; break end
+            if type(cinfo) == "table" then
+                for _, p in ipairs(cinfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
+                for _, p in ipairs(cinfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
+            end
+        end
+        info = {deleted_paths = deleted_paths, archived_paths = archived_paths}
+    end
+    if not ok then
+        self.jobs, self.publications, self._pub_gen = jobs_before, pubs_before, gen_before
+        return nil, e
+    end
+    return true, info
 end
 
 -- Global-store cover methods (same names and semantics as GlobalDB)

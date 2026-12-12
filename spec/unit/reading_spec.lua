@@ -259,7 +259,89 @@ large_file:close()
 local streamed=assert(Epub.build{path=root.."/streamed.epub",title="Large synthetic",book_id="stream",revision="1",
     chapters={{chapter_key="large-A",title="A",path=fragment_path},{chapter_key="large-B",title="B",path=fragment_path}}})
 check(Epub.exists(streamed.epub_path), "file-backed multichapter streaming EPUB built")
-print("PASS reading: EPUB, immutable updates, offline cache, resumable jobs, reader lifecycle")
+
+-- High-performance ReaderPort: positive/negative path cache (0 DB reads on non-ESJ books),
+-- one-time TOC validation + intra-volume gotoChapter (0 reload), and zero-read unchanged save().
+local perf_store = memoryStore()
+local find_calls, get_prog_calls, save_prog_calls = 0, 0, 0
+local real_find = perf_store.findPublicationByPath
+local real_getp = perf_store.getProgress
+local real_savep = perf_store.saveProgress
+perf_store.findPublicationByPath = function(self, p) find_calls = find_calls + 1; return real_find(self, p) end
+perf_store.getProgress = function(self, id) get_prog_calls = get_prog_calls + 1; return real_getp(self, id) end
+perf_store.saveProgress = function(self, ...) save_prog_calls = save_prog_calls + 1; return real_savep(self, ...) end
+local vol_pub = {book_id="500", revision="vol1", epub_path=root.."/vol1.epub", kind="offline_volume",
+    volume_key="v1", pinned=true, entries={
+        {chapter_key="/forum/500/1.html", title="VolCh1", href="c1.xhtml", spine_index=1, content_revision="r1"},
+        {chapter_key="/forum/500/2.html", title="VolCh2", href="c2.xhtml", spine_index=2, content_revision="r2"},
+    }}
+perf_store:commitPublication(vol_pub)
+local perf_port = Reader.new{store=perf_store, schedule=schedule, unschedule=unschedule, clock=function() return now end}
+-- Non-ESJ book: misses once, then 0 DB lookups across repeated checks until publicationGen changes.
+check(perf_port:findPublication("/non-esj/book.epub") == nil and find_calls == 1, "first non-ESJ miss queries store")
+for _ = 1, 10 do check(perf_port:findPublication("/non-esj/book.epub") == nil) end
+check(find_calls == 1, "subsequent non-ESJ lookups hit negative cache with 0 DB reads")
+-- Positive cache hit for ESJ book:
+check(perf_port:findPublication(vol_pub.epub_path).revision == "vol1" and find_calls == 2)
+for _ = 1, 10 do check(perf_port:findPublication(vol_pub.epub_path).revision == "vol1") end
+check(find_calls == 2, "repeated ESJ path lookups hit positive cache")
+-- Transient DB error must NOT be negative-cached:
+local busy_once = true
+perf_store.findPublicationByPath = function(self, p)
+    find_calls = find_calls + 1
+    if busy_once then busy_once = false; return nil, {code="STORAGE_BUSY", retryable=true} end
+    return real_find(self, p)
+end
+local _, busy_e = perf_port:findPublication("/transient/book.epub")
+check(busy_e and busy_e.code == "STORAGE_BUSY")
+check(perf_port:findPublication("/transient/book.epub") == nil and find_calls == 4, "busy error is not cached")
+perf_store.findPublicationByPath = function(self, p) find_calls = find_calls + 1; return real_find(self, p) end
+-- Committing a new publication invalidates the path cache automatically via publicationGen().
+perf_store:commitPublication({book_id="501", revision="r501", epub_path="/non-esj/book.epub",
+    entries={{chapter_key="/forum/501/1.html", title="New", href="c1.xhtml", spine_index=1}}})
+check(perf_port:findPublication("/non-esj/book.epub").book_id == "501" and find_calls == 5,
+    "publicationGen invalidates path cache automatically")
+
+-- One-time TOC verification + intra-volume gotoChapter (0 reload) + zero-read unchanged save():
+local fill_calls, goto_xp, perf_xp, perf_idx = 0, nil, "v-xp-1", 1
+local perf_ui = {
+    document = {file = vol_pub.epub_path},
+    rolling = {
+        getLastProgress = function() return perf_xp end,
+        onGotoXPointer = function(_, target) goto_xp = target; perf_xp = target end,
+    },
+    toc = {
+        fillToc = function(self)
+            fill_calls = fill_calls + 1
+            self.toc = {{title="VolCh1", xpointer="xp-vol-1"}, {title="VolCh2", xpointer="xp-vol-2"}}
+        end,
+        getTocIndexByPage = function() return perf_idx end,
+    },
+}
+perf_port:attach(perf_ui, perf_store:findPublicationByPath(vol_pub.epub_path))
+advance(0.2)
+for i = 1, 5 do
+    perf_xp = "v-xp-" .. (i + 1)
+    perf_port:observe(perf_ui, "PageUpdate")
+    advance(0.2)
+end
+check(fill_calls == 1, "fillToc runs once per attached document, not on every page turn: " .. fill_calls)
+-- Intra-volume chapter jump via gotoChapter (0 document reload):
+check(perf_port:gotoChapter(perf_ui, "/forum/500/2.html") == true and goto_xp == "xp-vol-2",
+    "intra-volume gotoChapter jumps directly to spine anchor")
+check(perf_port:gotoChapter(perf_ui, "/forum/500/999.html") == false, "missing chapter returns false")
+-- Zero-read & zero-write dedup on unchanged save():
+perf_idx = 2
+local first_saved = assert(perf_port:save(perf_ui))
+local reads_after, writes_after = get_prog_calls, save_prog_calls
+for _ = 1, 5 do
+    local again = assert(perf_port:save(perf_ui))
+    check(again.local_seq == first_saved.local_seq)
+end
+check(get_prog_calls == reads_after and save_prog_calls == writes_after,
+    "unchanged save() performs 0 DB reads and 0 DB writes")
+
+print("PASS reading: EPUB, immutable updates, offline cache, resumable jobs, reader lifecycle, high-perf ReaderPort")
 print("EPUB_FIXTURE="..pub.epub_path)
 end)
 end

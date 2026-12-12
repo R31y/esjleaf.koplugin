@@ -112,10 +112,62 @@ local function wait_preloaded()
                         assert(notices==0,"backward boundary showed migration notice")
                         UIManager:forceRePaint()
                         Device.screen:shot(evidence.."/backward-boundary-last-page.png")
-                        complete=true
                         print("PASS native backward swipe: first page -> previous chapter last page, overriding saved page 2")
-                        previous_end:onClose()
-                        UIManager:quit(0)
+                        -- Tiered multi-chapter offline volumes: intra-volume jump = 0 reloads,
+                        -- cross-volume boundary opens Volume 2 directly without creating single-chapter EPUBs,
+                        -- and non-ESJ book path lookups hit the negative cache with 0 DB reads.
+                        local vol_book={book_id="777",title="Tiered Volume Book",entries={}}
+                        for i=1,4 do
+                            local v=i<=2 and 1 or 2
+                            vol_book.entries[i]={kind="chapter",chapter_key="/forum/777/"..i..".html",
+                                title="Vol "..v.." Ch "..i,volume_id="v"..v,volume_title="第"..v.."卷"}
+                        end
+                        assert(store:putCacheEntry(host.app:cacheKey("detail",vol_book.book_id),"detail",vol_book,os.time()))
+                        local vol_services=assert(active():services())
+                        local vol1=assert(vol_services.reading:prepare(vol_book,{vol_book.entries[1],vol_book.entries[2]},
+                            {pub_kind="offline_volume",volume_key="v1",volume_title="第1卷",pinned=true}))
+                        local vol2=assert(vol_services.reading:prepare(vol_book,{vol_book.entries[3],vol_book.entries[4]},
+                            {pub_kind="offline_volume",volume_key="v2",volume_title="第2卷",pinned=true}))
+                        assert(active():readerPort():open(vol1,{user_initiated=true}))
+                        later(0.35,function()
+                            local vr=assert(ReaderUI.instance)
+                            assert(vr.document.file==vol1.epub_path,"Volume 1 did not open")
+                            local vp=active()
+                            -- Non-ESJ negative cache: first lookup queries SQLite, next 5 do 0 DB reads.
+                            local vport=vp:readerPort()
+                            local real_find_db=vport.store.findPublicationByPath
+                            local db_lookups=0
+                            vport.store.findPublicationByPath=function(s,...) db_lookups=db_lookups+1; return real_find_db(s,...) end
+                            assert(vport:findPublication("/tmp/unrelated-non-esj.epub")==nil and db_lookups==1)
+                            for _=1,5 do assert(vport:findPublication("/tmp/unrelated-non-esj.epub")==nil) end
+                            assert(db_lookups==1,"non-ESJ book must hit negative cache with 0 DB reads")
+                            vport.store.findPublicationByPath=real_find_db
+                            -- Intra-volume chapter switch: 0 document reloads.
+                            local before_doc=vr.document
+                            local xp_before=vr.rolling:getLastProgress()
+                            assert(vp:openNeighbor(1,false))
+                            later(0.2,function()
+                                assert(ReaderUI.instance==vr and vr.document==before_doc,"intra-volume chapter switch must not reload document")
+                                assert(vr.rolling:getLastProgress()~=xp_before,"intra-volume gotoChapter did not advance XPointer")
+                                -- End-of-volume boundary transitions directly to Volume 2 with 0 network/worker calls.
+                                local cross_runs=0
+                                local orig_run=host.app.run
+                                host.app.run=function(...) cross_runs=cross_runs+1; return orig_run(...) end
+                                assert(vp:openNeighbor(1,true))
+                                later(0.35,function()
+                                    host.app.run=orig_run
+                                    local vr2=assert(ReaderUI.instance)
+                                    assert(vr2.document.file==vol2.epub_path,"cross-volume boundary did not open Volume 2 directly")
+                                    assert(cross_runs==0,"cross-volume boundary to offline Volume 2 must not trigger worker/network")
+                                    assert(#store:listPublications("777")==2,"must not create duplicate single-chapter EPUB for Volume 2")
+                                    print("PASS tiered offline volumes: intra-volume 0 reloads, cross-volume 0 network, non-ESJ 0 DB reads")
+                                    print("VOLUME_EPUB="..vol1.epub_path)
+                                    complete=true
+                                    vr2:onClose()
+                                    UIManager:quit(0)
+                                end)
+                            end)
+                        end)
                     end)
                 end)
             end)

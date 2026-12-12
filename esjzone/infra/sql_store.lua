@@ -46,6 +46,11 @@ local function translate(e)
     return nil, e
 end
 
+local PUB_MUTATORS = {
+    commitPublication = true, replacePublications = true, applyLibraryRemoval = true,
+    commitJobStep = true, archiveRenditions = true, purgeArchivedRendition = true,
+}
+
 function SqlStore.new(opts)
     assert(type(opts.open) == "function", "SqlStore needs an open() repository factory")
     assert(type(opts.root) == "string" and #opts.root > 0, "SqlStore root required")
@@ -57,7 +62,13 @@ function SqlStore.new(opts)
         methods = opts.methods,
         _repo = nil,
         _pid = nil,
+        _pub_gen = 0,
     }, SqlStore)
+end
+
+-- In-process monotonic counter bumped on every publication write (0 SQLite queries to read).
+function SqlStore:publicationGen()
+    return self._pub_gen or 0
 end
 
 function SqlStore:_isSecret(key)
@@ -97,6 +108,9 @@ function SqlStore:_call(name, ...)
         return translate(classified)
     end
     if results[2] == nil and results[3] ~= nil then return translate(results[3]) end
+    if PUB_MUTATORS[name] and results[2] then
+        self._pub_gen = (self._pub_gen or 0) + 1
+    end
     return unpack(results, 2, table.maxn(results))
 end
 
@@ -108,6 +122,7 @@ end
 -- book) gets ACCOUNT_CHANGED instead of silently reopening a connection nobody tracks.
 function SqlStore:retire()
     self.retired = true
+    self._pub_gen = (self._pub_gen or 0) + 1
     self:close()
 end
 

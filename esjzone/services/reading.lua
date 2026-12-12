@@ -1,5 +1,6 @@
 local Epub = require("esjzone.infra.epub")
 local Rendition = require("esjzone.domain.rendition")
+local Packaging = require("esjzone.domain.packaging")
 local Reading = {}
 Reading.__index = Reading
 local function failure(code, message, retryable)
@@ -69,16 +70,18 @@ function Reading.new(options)
         max_image_pixels=40000000}, Reading)
 end
 -- Chapter cache rows live in chapter_blobs_meta; the XHTML and assets stay files under the account.
-function Reading:cacheRecord(book_id, chapter_key)
-    local row, e = self.store:getChapterBlob(book_id, chapter_key)
+-- Passing content_revision looks up that exact CAS revision (for pinned offline rebuilds).
+function Reading:cacheRecord(book_id, chapter_key, content_revision)
+    local row, e = self.store:getChapterBlob(book_id, chapter_key, content_revision)
     if not row then return nil, e end
     row.path = row.xhtml_path
     return row
 end
-function Reading:cached(book_id, chapter_key)
-    local cached, e = self:cacheRecord(book_id, chapter_key)
+function Reading:cached(book_id, chapter_key, content_revision)
+    local cached, e = self:cacheRecord(book_id, chapter_key, content_revision)
     if e then return nil, e end
     if cached and cached.path and Epub.exists(cached.path) and cached.completeness == "complete" then
+        if content_revision and cached.content_revision ~= content_revision then return nil end
         if Epub.fileDigest(cached.path) ~= cached.content_revision then return nil end
         for _, asset in ipairs(cached.assets or {}) do
             if not Epub.exists(asset.path) or Epub.fileDigest(asset.path) ~= asset.content_revision then return nil end
@@ -117,6 +120,15 @@ function Reading:_asset(ref)
 end
 function Reading:fetch(book, entry, options)
     options = options or {}
+    -- Strict CAS-pinned offline lookup (partial removal / locked rebuild): never fetch from network
+    -- and never substitute a newer cached revision for the locked content_revision.
+    local pinned_rev = options.pinned_revisions and options.pinned_revisions[entry.chapter_key]
+    if type(pinned_rev) == "string" and pinned_rev ~= "" then
+        local cached, ce = self:cached(book.book_id, entry.chapter_key, pinned_rev)
+        if ce then return nil, ce end
+        if cached then return cached end
+        return failure("NOT_CACHED", "Chapter revision is not available offline")
+    end
     if not options.refresh then
         -- options.verified: chapter records the caller has just verified (no second checksum pass).
         local verified = options.verified and options.verified[entry.chapter_key]
@@ -194,6 +206,17 @@ function Reading:ready(book,entries)
         if matches and Epub.exists(publication.epub_path) then return publication end
     end
 end
+-- Tiered chapter resolution: saved revision -> active pinned offline volume/book -> online chapter.
+function Reading:resolveChapter(book, chapter_key, opts)
+    local items, err = self.store:listPublications(book.book_id)
+    if not items then return nil, err end
+    opts = opts or {}
+    return Packaging.choosePublication(items, chapter_key, {
+        preferred_rend_id = opts.preferred_rend_id,
+        preferred_revision = opts.preferred_revision,
+        exists = Epub.exists,
+    })
+end
 function Reading:prepare(book, entries, options)
     options = options or {}
     if not book or not book.book_id or type(entries) ~= "table" or #entries == 0 then
@@ -227,8 +250,30 @@ end
 function Reading:_package(book, options, chapters, assets, revisions, fresh, cover_path)
     if cover_path then revisions[#revisions + 1] = "cover:" .. Epub.fileDigest(cover_path) end
     local cover = cover_path and {path=cover_path, media_type="image/png"} or nil
+    local kind = options.pub_kind or options.kind or (#chapters == 1 and "online_chapter" or "custom_selection")
+    local volume_key = options.volume_key
+    local slice_key = options.slice_key
+    local pinned
+    if options.pinned ~= nil then pinned = options.pinned == true
+    else pinned = (kind == "offline_volume" or kind == "offline_book") end
     -- One-chapter files are named after the chapter so they stay distinct in KOReader's history.
-    local title = #chapters == 1 and (tostring(book.title) .. " · " .. tostring(chapters[1].title or "")) or book.title
+    local title = options.title
+    if not title or title == "" then
+        if #chapters == 1 then
+            title = tostring(book.title) .. " · " .. tostring(chapters[1].title or "")
+        elseif kind == "offline_volume" and type(options.volume_title) == "string" and options.volume_title ~= "" then
+            title = tostring(book.title) .. " · " .. options.volume_title
+        else
+            title = book.title
+        end
+        if options.slice_count and options.slice_count > 1 and options.slice_index then
+            title = title .. string.format(" (%d/%d)", options.slice_index, options.slice_count)
+        end
+    end
+    if volume_key or slice_key or options.title then
+        revisions[#revisions + 1] = "meta:" .. tostring(kind) .. ":" .. tostring(volume_key or "")
+            .. ":" .. tostring(slice_key or "") .. ":" .. tostring(title)
+    end
     local revision = Epub.digest(table.concat(revisions, "\n"))
     local publications, pe = self.store:listPublications(book.book_id)
     if not publications then return nil, pe end
@@ -249,8 +294,12 @@ function Reading:_package(book, options, chapters, assets, revisions, fresh, cov
     end
     local publication, e = self.epub.build{path=path, title=title, book_id=book.book_id, revision=revision,
         source_url=book.canonical_url, chapters=chapters, assets=assets, cover=cover, author=book.author}
-    if publication then publication.book_title, publication.author = book.title, book.author end
-    if publication then publication.fresh, publication.supersedes = fresh, supersedes end
+    if publication then
+        publication.book_title, publication.author = book.title, book.author
+        publication.kind, publication.volume_key, publication.slice_key = kind, volume_key, slice_key
+        publication.pinned, publication.pub_id = pinned, options.pub_id
+        publication.fresh, publication.supersedes = fresh, supersedes
+    end
     if not publication then
         -- Interrupted after ZIP rename but before publication index commit:
         -- preserve the valid old output and build a distinct recovery version.
@@ -260,6 +309,12 @@ function Reading:_package(book, options, chapters, assets, revisions, fresh, cov
             publication, e = self.epub.build{path=path .. ".recovered-" .. suffix .. ".epub", title=title,
                 book_id=book.book_id, revision=revision, source_url=book.canonical_url, chapters=chapters, assets=assets,
                 cover=cover, author=book.author}
+            if publication then
+                publication.book_title, publication.author = book.title, book.author
+                publication.kind, publication.volume_key, publication.slice_key = kind, volume_key, slice_key
+                publication.pinned, publication.pub_id = pinned, options.pub_id
+                publication.fresh, publication.supersedes = fresh, supersedes
+            end
         end
         if not publication then return nil, e end
     end

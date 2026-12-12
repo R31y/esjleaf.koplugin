@@ -115,6 +115,12 @@ function ESJ:openNeighbor(step,from_boundary)
     local from=not from_boundary and self:currentIndex(context) or (step>0 and context.last or context.first)
     local entry=neighbor(context.book.entries,from,step)
     if not entry then self.screens:info(step>0 and "已是最后一章" or "已是第一章"); return true end
+    -- Within a multi-chapter volume/book EPUB, jump in-place without reloading the document.
+    if not from_boundary and context.publication and context.publication.chapter_to_spine
+        and context.publication.chapter_to_spine[entry.chapter_key] then
+        local port=self:readerPort()
+        if port and port:gotoChapter(self.ui,entry.chapter_key) then return true end
+    end
     self.switching=true
     self.screens:read(context.book,{entry},true,{neighbor=true,start_at_beginning=step>0,
         start_at_end=step<0 and from_boundary==true,
@@ -157,9 +163,11 @@ function ESJ:schedulePreload()
             local complete=true
             for _,entry in ipairs(pending) do
                 if self.suspended or self.switching or not self.ui.document then return end
-                if services.reading:ready(context.book,{entry}) then goto continue end
+                local has_local=(services.reading.resolveChapter and services.reading:resolveChapter(context.book,entry.chapter_key))
+                    or services.reading:ready(context.book,{entry})
+                if has_local then goto continue end
                 local publication,e=self.app:run("预加载",function()
-                    return services.reading:prepare(context.book,{entry},{defer_commit=true,skip_cover_fetch=true})
+                    return services.reading:prepare(context.book,{entry},{defer_commit=true,skip_cover_fetch=true,pub_kind="online_chapter",pinned=false})
                 end,{quiet=true})
                 if not self:guardContext(services.context) then return end
                 if publication then
@@ -219,6 +227,19 @@ function ESJ:boundSnapshot()
     end
     return snap
 end
+local cached_mem_mib
+local function device_mem_mib()
+    if cached_mem_mib ~= nil then return cached_mem_mib or nil end
+    local f = io.open("/proc/meminfo", "r")
+    if f then
+        local first = f:read("*l")
+        f:close()
+        local kb = first and tonumber(first:match("MemTotal:%s*(%d+)"))
+        if kb and kb > 0 then cached_mem_mib = math.floor(kb / 1024); return cached_mem_mib end
+    end
+    cached_mem_mib = false
+    return nil
+end
 function ESJ:services()
     local store,e=self.app:accountStore(); if not store then return nil,e end
     local snapshot,se=self:boundSnapshot(); if not snapshot then return nil,se end
@@ -226,7 +247,8 @@ function ESJ:services()
     local Download=require("esjzone.services.download")
     local reading=Reading.new{store=store,data_source=self.data_source,client=self.app.client,root=store.root,
         cover=function(book,options) return self:coverFor(book,options) end}
-    local download=Download.new{store=store,reading=reading,account_key=snapshot.account.account_key}
+    local download=Download.new{store=store,reading=reading,account_key=snapshot.account.account_key,
+        mem_mib=device_mem_mib()}
     return {store=store,reading=reading,download=download,
         context={account_key=snapshot.account.account_key,generation=snapshot.generation}}
 end
@@ -301,18 +323,47 @@ function ESJ:bindScreens()
         options=options or {}
         screens:task(function()
             local services,e=self:services(); if not services then return screens:error(e) end
-            -- A prepared neighbor has no network, cover lookup, or rebuild on the
-            -- page-turn path. Remote reconciliation runs after reading begins.
-            local ready=not options.password and not options.refresh and services.reading:ready(book,entries)
+            -- Tiered resolution: prefer a pinned offline volume/book containing the chapter, then
+            -- a ready online single-chapter EPUB (no network, cover lookup, or rebuild on turn).
+            local ready,spine_index
+            if not options.password and not options.refresh then
+                if #entries==1 and services.reading.resolveChapter then
+                    ready,spine_index=services.reading:resolveChapter(book,entries[1].chapter_key,
+                        {preferred_rend_id=options.preferred_rend_id,preferred_revision=options.preferred_revision})
+                else
+                    ready=services.reading:ready(book,entries)
+                end
+            end
             if ready then
+                local ReaderUI=package.loaded["apps/reader/readerui"]
+                local open_ui=type(ReaderUI)=="table" and ReaderUI.instance or nil
+                if open_ui and open_ui.document and open_ui.document.file==ready.epub_path
+                    and #(ready.entries or {})>1 and spine_index and not options.start_at_end then
+                    local port=(open_ui.esjzone and open_ui.esjzone.port) or self:readerPort()
+                    if port and port.publication and port.publication.epub_path==ready.epub_path then
+                        local jumped
+                        if user_initiated==true then
+                            jumped=port:gotoChapter(open_ui,entries[1].chapter_key)
+                        else
+                            local res=port:suppressAutomaticNavigation(function()
+                                if not port:gotoChapter(open_ui,entries[1].chapter_key) then error("no anchor") end
+                                return true
+                            end)
+                            jumped=res==true
+                        end
+                        if jumped then return end
+                    end
+                end
                 local ok,oe=self:readerPort():open(ready,{user_initiated=user_initiated==true,
+                    chapter_index=#(ready.entries or {})>1 and spine_index or nil,
                     start_at_beginning=options.start_at_beginning,start_at_end=options.start_at_end})
                 if not ok then screens:error(oe) end
                 return
             end
             -- Local reading is authoritative; opening/preloading needs no extra
             -- website-history request just to establish a conflict baseline.
-            local read_options={defer_commit=true,skip_cover_fetch=true,password=options.password,refresh=options.refresh}
+            local read_options={defer_commit=true,skip_cover_fetch=true,password=options.password,refresh=options.refresh,
+                pub_kind=#entries==1 and "online_chapter" or "custom_selection",pinned=#entries>1}
             local publication,err=self.app:run("加载中…",function()
                 return services.reading:prepare(book,entries,read_options)
             end)
@@ -395,6 +446,9 @@ function ESJ:bindScreens()
                         active,ae=self:guardContext(services.context); if not active then return screens:error(ae) end
                         local ok,ce=services.download:commitRemoval(plan); if not ok then return screens:error(ce) end
                         view:close(); screens:localLibrary()
+                        if type(ce)=="table" and #(ce.archived_paths or {})>0 then
+                            screens:info("旧版本含标注，已归档保留")
+                        end
                     end)
                 end})
         end)
@@ -512,6 +566,7 @@ function ESJ:runDownload(job,options)
         local services,e=self:services(); if not services then return self.screens:error(e) end
         if job.account_key~=services.context.account_key then return self.screens:error{code="ACCOUNT_CHANGED",message="该任务属于其他账号"} end
         local current=job
+        local archived_count=0
         -- Each chapter is a cancellable subprocess transaction; completed cache survives cancellation.
         while current and current.state~="READY" do
             local active,ae=self:guardContext(services.context); if not active then return self.screens:error(ae) end
@@ -519,6 +574,9 @@ function ESJ:runDownload(job,options)
             local updated,err=self.app:run("下载中…",function() return services.download:step(current,step_options) end)
             if not updated then return self.screens:error(err) end
             local ok,ce=services.download:commitStep(updated); if not ok then return self.screens:error(ce) end
+            if type(ce)=="table" and type(ce.archived_paths)=="table" then
+                archived_count=archived_count+#ce.archived_paths
+            end
             current=updated
             if current.state=="WAITING_PASSWORD" then
                 return self.screens:input("章节密码","",function(password)
@@ -532,7 +590,13 @@ function ESJ:runDownload(job,options)
                 return self.screens:info("下载已暂停")
             end
         end
-        self.screens:info("下载完成")
+        if archived_count>0 then
+            self.screens:info("下载完成（旧版本含标注已归档保留）")
+        elseif current and current.sliced then
+            self.screens:info("下载完成（已按容量自动分卷）")
+        else
+            self.screens:info("下载完成")
+        end
     end)
 end
 function ESJ:canAutoSync(id)

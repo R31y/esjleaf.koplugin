@@ -678,6 +678,43 @@ end)()
     assert(#assert(store:listPublications()) == pubs_before and store:getDownloadJob(job.job_id) ~= nil, "removal rolled back")
     assert(store:applyLibraryRemoval({}, {}, function() return true end) == true)
     assert(#assert(store:listPublications()) == 0 and #assert(store:listDownloadJobs()) == 0)
+
+    -- 10. Multi-revision CAS chapter_blobs_meta, tiered publications, archiving, and publicationGen()
+    local gen0 = store:publicationGen()
+    assert(store:upsertChapterBlob({book_id = "90", chapter_key = "/forum/90/1.html", content_revision = "rev-1",
+        title = "C1", xhtml_path = "/tmp/r1.xhtml", assets = {{name = "a1.png", content_revision = "a-1"}}, updated_at = 100}))
+    assert(store:upsertChapterBlob({book_id = "90", chapter_key = "/forum/90/1.html", content_revision = "rev-2",
+        title = "C1", xhtml_path = "/tmp/r2.xhtml", assets = {{name = "a2.png", content_revision = "a-2"}}, updated_at = 200}))
+    assert(assert(store:getChapterBlob("90", "/forum/90/1.html")).content_revision == "rev-2", "latest revision returned by default")
+    assert(assert(store:getChapterBlob("90", "/forum/90/1.html", "rev-1")).xhtml_path == "/tmp/r1.xhtml", "locked old revision remains addressable")
+
+    local vol_old = {book_id = "90", revision = "v1-old", epub_path = "/x/v1-old.epub", title = "B · V1",
+        kind = "offline_volume", volume_key = "v1", pinned = true,
+        entries = {{chapter_key = "/forum/90/1.html", title = "C1", href = "c1.xhtml", spine_index = 1, content_revision = "rev-1"}}}
+    local vol_new = {book_id = "90", revision = "v1-new", epub_path = "/x/v1-new.epub", title = "B · V1",
+        kind = "offline_volume", volume_key = "v1", pinned = true,
+        entries = {{chapter_key = "/forum/90/1.html", title = "C1", href = "c1.xhtml", spine_index = 1, content_revision = "rev-2"}}}
+    assert(store:commitPublication(vol_old))
+    assert(store:publicationGen() > gen0, "publicationGen bumps on commit")
+    local ok_upd, upd_info = store:commitPublication(vol_new, {replace_active = true, keep_archived = function() return true end})
+    assert(ok_upd and #upd_info.archived_paths == 1 and upd_info.archived_paths[1] == "/x/v1-old.epub")
+    assert(#assert(store:listPublications("90")) == 1 and store:listPublications("90")[1].epub_path == "/x/v1-new.epub")
+    assert(store:listPublications("90")[1].kind == "offline_volume" and store:listPublications("90")[1].pinned == true)
+    assert(#assert(store:listArchivedPublications("90")) == 1)
+    local found_arch = assert(store:findPublicationByPath("/x/v1-old.epub"))
+    assert(found_arch.archived == true, "findPublicationByPath still recognizes archived open EPUBs")
+    assert(store:purgeArchivedRendition(found_arch.rend_id) == "/x/v1-old.epub")
+    assert(#assert(store:listArchivedPublications("90")) == 0)
+
+    -- applyLibraryRemoval archives protected paths while deleting unprotected ones.
+    local keep_me = {book_id = "90", revision = "keep", epub_path = "/x/keep.epub", title = "Keep",
+        kind = "offline_volume", volume_key = "v2", pinned = true,
+        entries = {{chapter_key = "/forum/90/2.html", title = "C2", href = "c1.xhtml", spine_index = 1}}}
+    assert(store:commitPublication(keep_me))
+    assert(store:applyLibraryRemoval({}, {}, function() return true end, {["/x/v1-new.epub"] = true}) == true)
+    assert(#assert(store:listPublications("90")) == 0)
+    assert(#assert(store:listArchivedPublications("90")) == 1 and store:listArchivedPublications("90")[1].epub_path == "/x/v1-new.epub")
+    assert(store:findPublicationByPath("/x/keep.epub") == nil)
     store:close()
 end)()
 

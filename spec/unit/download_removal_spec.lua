@@ -171,4 +171,152 @@ return function(t)
         reading.epub={build=function() error("disk failure") end}
         t.ok(not pcall(reading.prepare,reading,{book_id="8",title="Fails"},entries)); t.eq(released,3)
     end)
+
+    t.test("Partial removal rebuilds strictly from the locked CAS revision, never a newer refreshed cache",function()
+        serial=serial+1
+        local root=".work/test-cas-pin/"..os.time().."-"..math.floor(os.clock()*1000000).."-"..serial
+        local store=require("spec.helpers.memory_store").new{root=root}
+        local entries={
+            {kind="chapter",chapter_key="/forum/20/1.html",title="Ch1"},
+            {kind="chapter",chapter_key="/forum/20/2.html",title="Ch2"},
+        }
+        local body="REVISION-ONE-TEXT"
+        local client={chapter=function(_,entry)
+            return {xhtml="<p>"..entry.title.." "..body.."</p>",asset_refs={},completeness="complete"}
+        end}
+        local reading=Reading.new{root=root,store=store,client=client}
+        local book={book_id="20",title="CAS Pin"}
+        local pub=assert(reading:prepare(book,entries,{pub_kind="offline_volume",volume_key="v1",pinned=true}))
+        local r1_rev=pub.entries[1].content_revision
+        local r1_path=assert(reading:cacheRecord("20",entries[1].chapter_key,r1_rev)).path
+        -- Refresh chapter 1 to a newer revision R2; latest cache is now R2, while pub locks R1.
+        body="REVISION-TWO-TEXT"
+        local refreshed=assert(reading:fetch(book,entries[1],{refresh=true}))
+        t.ok(refreshed.content_revision~=r1_rev)
+        t.eq(store:getChapterBlob("20",entries[1].chapter_key).content_revision,refreshed.content_revision)
+        -- Delete chapter 2: remaining chapter 1 must rebuild from R1, never R2.
+        client.chapter=function() error("must not touch network") end
+        local downloads=Download.new{store=store,reading=reading,account_key="synthetic"}
+        local plan=assert(downloads:prepareRemoval({["20"]={[entries[2].chapter_key]=true}}))
+        t.ok(downloads:commitRemoval(plan))
+        local pubs=store:listPublications("20")
+        t.eq(#pubs,1)
+        t.eq(pubs[1].entries[1].content_revision,r1_rev,"rebuilt EPUB keeps locked R1 revision")
+        local f=assert(io.open(pubs[1].epub_path,"rb")); local zip=f:read("*a"); f:close()
+        t.ok(zip:find("REVISION-ONE-TEXT",1,true) and not zip:find("REVISION-TWO-TEXT",1,true),
+            "rebuilt EPUB bytes come strictly from R1")
+        -- If the locked R1 CAS file vanishes on disk, partial removal must fail closed (NOT_CACHED)
+        -- rather than silently substituting R2.
+        local pub2=assert(reading:prepare(book,entries,{pub_kind="offline_volume",volume_key="v2",pinned=true}))
+        -- Wait: pub2 used R2 (latest), so build a pub locked to R1 first:
+        local pub_r1=assert(reading:prepare(book,entries,{offline=true,pinned_revisions={[entries[1].chapter_key]=r1_rev,
+            [entries[2].chapter_key]=pub.entries[2].content_revision},pub_kind="offline_volume",volume_key="v3",pinned=true}))
+        t.ok(pub2 and pub_r1)
+        os.remove(r1_path)
+        local failed,fe=downloads:prepareRemoval({["20"]={[entries[2].chapter_key]=true}})
+        t.eq(failed,nil); t.eq(fe.code,"NOT_CACHED","missing locked CAS fails closed")
+    end)
+
+    t.test("Annotated or currently open old EPUBs are archived instead of unlinked on removal",function()
+        local downloads,_,pub,_,entries,store=fixture()
+        downloads.has_sidecar=function(path) return path==pub.epub_path end
+        local plan=assert(downloads:prepareRemoval({["1"]={[entries[2].chapter_key]=true}}))
+        local ok,info=downloads:commitRemoval(plan)
+        t.ok(ok)
+        t.eq(#(info.archived_paths or {}),1); t.eq(info.archived_paths[1],pub.epub_path)
+        t.ok(Epub.exists(pub.epub_path),"annotated old EPUB stays on disk")
+        local archived=store:listArchivedPublications("1")
+        t.eq(#archived,1); t.eq(archived[1].epub_path,pub.epub_path)
+        -- ReaderPort can still look up the archived EPUB by path while active list excludes it.
+        t.ok(store:findPublicationByPath(pub.epub_path).archived)
+        for _,active_pub in ipairs(store:listPublications("1")) do
+            t.ok(active_pub.epub_path~=pub.epub_path)
+        end
+    end)
+
+    t.test("Volume update reuses unchanged CAS chapters, switches active rendition, and archives annotated/open old EPUB",function()
+        serial=serial+1
+        local root=".work/test-vol-update/"..os.time().."-"..math.floor(os.clock()*1000000).."-"..serial
+        local store=require("spec.helpers.memory_store").new{root=root}
+        local fetches=0
+        local client={chapter=function(_,entry)
+            fetches=fetches+1
+            return {xhtml="<p>"..entry.title.."</p>",asset_refs={},completeness="complete"}
+        end}
+        local reading=Reading.new{root=root,store=store,client=client}
+        local open_path=nil
+        local sidecars={}
+        local downloads=Download.new{store=store,reading=reading,account_key="synthetic",
+            has_sidecar=function(p) return sidecars[p]==true end,
+            active_doc_path=function() return open_path end}
+        local book={book_id="30",title="VolBook"}
+        local e1={kind="chapter",chapter_key="/forum/30/1.html",title="C1",volume_id="v1",volume_title="第一卷"}
+        local e2={kind="chapter",chapter_key="/forum/30/2.html",title="C2",volume_id="v1",volume_title="第一卷"}
+        local e3={kind="chapter",chapter_key="/forum/30/3.html",title="C3",volume_id="v1",volume_title="第一卷"}
+        local function run_job(j)
+            local last_info
+            while j.state~="READY" do
+                j=assert(downloads:step(j))
+                local ok,info=downloads:commitStep(j); assert(ok,info); last_info=info
+            end
+            return j,last_info
+        end
+        -- Initial Volume 1 download (2 chapters)
+        local j1=assert(downloads:enqueue({book=book,entries={e1,e2}},
+            {pub_kind="offline_volume",volume_key="v1",volume_title="第一卷",pinned=true}))
+        j1=run_job(j1)
+        t.eq(fetches,2)
+        local old_epub=j1.publication.epub_path
+        t.ok(Epub.exists(old_epub))
+        -- Mark old volume as currently open in ReaderUI, then update Volume 1 with C3 added.
+        open_path=old_epub
+        local j2=assert(downloads:enqueue({book=book,entries={e1,e2,e3}},
+            {pub_kind="offline_volume",volume_key="v1",volume_title="第一卷",pinned=true}))
+        local info2
+        j2,info2=run_job(j2)
+        t.eq(fetches,3,"unchanged C1 and C2 reused from CAS without refetching")
+        t.ok(j2.publication.epub_path~=old_epub,"new immutable file built alongside open old EPUB")
+        t.ok(Epub.exists(old_epub),"open old EPUB is archived, never hot-replaced")
+        t.eq(#(info2.archived_paths or {}),1); t.eq(info2.archived_paths[1],old_epub)
+        t.eq(#store:listPublications("30"),1); t.eq(store:listPublications("30")[1].epub_path,j2.publication.epub_path)
+        t.eq(#store:listArchivedPublications("30"),1)
+        -- Unannotated closed volume update removes the superseded file cleanly after commit.
+        open_path=nil
+        local e4={kind="chapter",chapter_key="/forum/30/4.html",title="C4",volume_id="v1",volume_title="第一卷"}
+        local mid_epub=j2.publication.epub_path
+        local j3=assert(downloads:enqueue({book=book,entries={e1,e2,e3,e4}},
+            {pub_kind="offline_volume",volume_key="v1",volume_title="第一卷",pinned=true}))
+        local info3
+        j3,info3=run_job(j3)
+        t.eq(fetches,4)
+        t.eq(#(info3.archived_paths or {}),0)
+        t.ok(not Epub.exists(mid_epub),"unannotated closed superseded EPUB removed")
+        t.ok(Epub.exists(j3.publication.epub_path))
+    end)
+
+    t.test("Capacity-exceeding download slices into multiple valid EPUBs committed atomically",function()
+        serial=serial+1
+        local root=".work/test-slice/"..os.time().."-"..math.floor(os.clock()*1000000).."-"..serial
+        local store=require("spec.helpers.memory_store").new{root=root}
+        local client={chapter=function(_,entry)
+            return {xhtml="<p>"..entry.title.."</p>",asset_refs={},completeness="complete"}
+        end}
+        local reading=Reading.new{root=root,store=store,client=client}
+        local downloads=Download.new{store=store,reading=reading,account_key="synthetic",
+            limits={max_chapters=2,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}}
+        local book={book_id="40",title="BigBook"}
+        local entries={}
+        for i=1,5 do entries[i]={kind="chapter",chapter_key="/forum/40/"..i..".html",title="Ch "..i} end
+        local job=assert(downloads:enqueue({book=book,entries=entries},{pub_kind="offline_book",pinned=true}))
+        while job.state~="READY" do
+            job=assert(downloads:step(job)); assert(downloads:commitStep(job))
+        end
+        t.ok(job.sliced,"5 chapters with max_chapters=2 produces slices")
+        t.eq(#job.publications,3)
+        t.eq(#store:listPublications("40"),3)
+        for i=1,5 do
+            local pub,idx=reading:resolveChapter(book,entries[i].chapter_key)
+            t.ok(pub and idx and Epub.exists(pub.epub_path),"chapter "..i.." resolves to its slice")
+        end
+    end)
 end

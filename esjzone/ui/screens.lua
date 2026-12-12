@@ -727,17 +727,29 @@ end
 function Screens:continueLocal(book)
     local store=self.app:accountStore()
     if store then
+        local Packaging=require("esjzone.domain.packaging")
+        local Epub=require("esjzone.infra.epub")
         local publications=store:listPublications(book.book_id) or {}
         local progress=store:getProgress(book.book_id)
-        local chosen
-        for _,pub in ipairs(publications) do
-            if pub.book_id==book.book_id then
-                chosen=chosen or pub
-                if progress and pub.revision==progress.publication_revision then chosen=pub; break end
+        local chosen,spine_index
+        if progress and progress.chapter_key then
+            chosen,spine_index=Packaging.choosePublication(publications,progress.chapter_key,{
+                preferred_rend_id=progress.rend_id,
+                preferred_revision=progress.publication_revision,
+                exists=Epub.exists,
+            })
+        end
+        if not chosen then
+            for _,pub in ipairs(publications) do
+                if pub.book_id==book.book_id and Epub.exists(pub.epub_path) then
+                    chosen=chosen or pub
+                    if progress and pub.revision==progress.publication_revision then chosen=pub; break end
+                end
             end
         end
         if chosen then
-            local ok,e=self.plugin:readerPort():open(chosen,{user_initiated=true})
+            local ok,e=self.plugin:readerPort():open(chosen,{user_initiated=true,
+                chapter_index=#(chosen.entries or {})>1 and spine_index or nil})
             if not ok then self:error(e) end
             return
         end
@@ -745,18 +757,65 @@ function Screens:continueLocal(book)
     for _,entry in ipairs(book.entries or {}) do if entry.kind=="chapter" then return self:read(book,{entry},true) end end
     self:error{code="NOT_FOUND",message="暂无可读章节"}
 end
+function Screens:pickVolume(book,vols)
+    local downloaded=self:downloadedKeys(book.book_id)
+    local items={}
+    for _,vol in ipairs(vols or {}) do
+        local done=0
+        for _,entry in ipairs(vol.entries) do if downloaded[entry.chapter_key] then done=done+1 end end
+        items[#items+1]={
+            text=vol.volume_title,
+            value=done.."/"..#vol.entries.." 章",
+            callback=function()
+                self:download(book,vol.entries,{pub_kind="offline_volume",volume_key=vol.volume_key,
+                    volume_title=vol.volume_title,pinned=true})
+            end,
+        }
+    end
+    self:menu("按卷下载",items,{caption=book.title})
+end
+function Screens:updateDownloaded(book)
+    local Packaging=require("esjzone.domain.packaging")
+    local store=self.app:accountStore()
+    local pubs=store and store:listPublications(book.book_id) or {}
+    local vol_set={}
+    for _,pub in ipairs(pubs) do
+        if pub.kind=="offline_volume" and pub.volume_key then vol_set[pub.volume_key]=true end
+    end
+    if next(vol_set) then
+        local vols=Packaging.volumes(book.entries)
+        local targets={}
+        for _,vol in ipairs(vols) do
+            if vol_set[vol.volume_key] then targets[#targets+1]=vol end
+        end
+        if #targets==1 then
+            local vol=targets[1]
+            return self:download(book,vol.entries,{pub_kind="offline_volume",volume_key=vol.volume_key,
+                volume_title=vol.volume_title,pinned=true,refresh=false})
+        elseif #targets>1 then
+            return self:pickVolume(book,targets)
+        end
+    end
+    self:download(book,book.entries,{pub_kind="offline_book",pinned=true,refresh=true})
+end
 function Screens:detailActions(book)
-    self:menu(book.title,{
+    local Packaging=require("esjzone.domain.packaging")
+    local vols=Packaging.volumes(book.entries)
+    local items={
         {text="刷新目录与详情",callback=function() self:detail(book,nil,true) end},
         {section=true,text="同步"},
         {text="从网站进度继续",callback=function() self:continueRemote(book) end},
         {text="阅读进度",callback=function() self:syncStatus(book) end},
         {section=true,text="下载"},
-        {text="下载整本 EPUB",callback=function() self:download(book,book.entries) end},
-        {text="更新已下载内容",callback=function() self:download(book,book.entries,{refresh=true}) end},
-        {section=true,text="收藏"},
-        {text=book.is_favorite==true and "取消收藏" or "加入收藏",callback=function() self:favorite(book,book.is_favorite~=true) end},
-    })
+    }
+    if #vols>1 then
+        items[#items+1]={text="按卷下载",callback=function() self:pickVolume(book,vols) end}
+    end
+    items[#items+1]={text="下载整本 EPUB",callback=function() self:download(book,book.entries,{pub_kind="offline_book",pinned=true}) end}
+    items[#items+1]={text="更新已下载内容",callback=function() self:updateDownloaded(book) end}
+    items[#items+1]={section=true,text="收藏"}
+    items[#items+1]={text=book.is_favorite==true and "取消收藏" or "加入收藏",callback=function() self:favorite(book,book.is_favorite~=true) end}
+    self:menu(book.title,items)
 end
 function Screens:favorite(book,desired)
     self:task(function()

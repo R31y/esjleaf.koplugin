@@ -98,27 +98,27 @@ later(0.1, function()
                             end))
                             reopened_plugin.screens:continueRemote(book)
                             local started = os.time()
-                            local function verify_remote()
+                            local function verify_remote_in_place()
                                 local remote_reader = ReaderUI.instance
                                 local remote_plugin = PluginLoader:getPluginInstance("esjzone")
-                                if not remote_reader or not remote_plugin or not remote_plugin.port or not remote_plugin.port.publication
-                                    or remote_plugin.port.publication.epub_path == publication.epub_path then
-                                    assert(os.time()-started < 15, "website continue did not open remote publication")
-                                    return later(0.5, verify_remote)
+                                local xp = remote_reader and remote_plugin and remote_plugin.port and remote_plugin.port:_xpointer(remote_reader)
+                                local pos = xp and remote_plugin.port:_position(remote_reader, xp)
+                                if not pos or pos.chapter_key ~= "/forum/1/3.html" then
+                                    assert(os.time()-started < 15, "website continue did not jump to chapter 3 in open multi-chapter EPUB")
+                                    return later(0.25, verify_remote_in_place)
                                 end
-                                remote_plugin.suspended = true
-                                local remote_pub = remote_plugin.port.publication
-                                assert(remote_pub.entries[1].chapter_key == "/forum/1/3.html", "website continue selected incorrect chapter")
+                                assert(remote_reader.document.file == publication.epub_path,
+                                    "continuing to chapter 3 inside the open 3-chapter EPUB should jump in-place without reload")
                                 later(2.8, function()
                                     local remote_store = check(remote_plugin.app:accountStore())
-                                    assert(remote_store:getOutbox("1") == nil, "website continue generated false reading intent")
+                                    assert(remote_store:getOutbox("1") == nil, "in-place website continue generated false reading intent")
                                     Device.screen:shot(evidence .. "/remote-continue.png")
                                     remote_reader:onClose()
-                                    print("PASS L2/L3 mock roundtrip: real login/session, favorites/catalog, signed-in 3-chapter EPUB, main ReaderReady, native TOC mapping, dwell/outbox, visit+server readback, native exact reopen, website chapter continue without automatic intent")
+                                    print("PASS L2/L3 mock roundtrip: real login/session, favorites/catalog, signed-in 3-chapter EPUB, main ReaderReady, native TOC mapping, dwell/outbox, visit+server readback, native exact reopen, in-place website chapter continue without automatic intent")
                                     UIManager:quit(0)
                                 end)
                             end
-                            later(0.5, verify_remote)
+                            later(0.25, verify_remote_in_place)
                         end)
                     end)
                 end)
