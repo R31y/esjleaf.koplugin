@@ -22,6 +22,25 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local K = require("esjzone.ui.kit")
 local T = require("esjzone.ui.tokens")
+
+-- The body viewport only receives gestures that start inside its painted rectangle (bottom edge
+-- exclusive). KOReader does not clip child gesture regions, so a row or cover card taller than
+-- the viewport would otherwise take taps meant for the pager below it.
+local Viewport = TopContainer:extend{}
+function Viewport:paintTo(bb, x, y)
+    self._painted = Geom:new{x=x, y=y, w=self.dimen.w, h=self.dimen.h}
+    TopContainer.paintTo(self, bb, x, y)
+end
+function Viewport:propagateEvent(event)
+    local r = self._painted
+    if r and event.handler == "onGesture" then
+        local pos = event.args[1] and event.args[1].pos
+        if pos and (pos.x < r.x or pos.x >= r.x + r.w or pos.y < r.y or pos.y >= r.y + r.h) then
+            return false
+        end
+    end
+    return TopContainer.propagateEvent(self, event)
+end
 local Screen = Device.screen
 
 local Shell = FocusManager:extend{covers_fullscreen=true, dithered=false, name="esjzone_shell", page=1}
@@ -244,7 +263,7 @@ function Shell:rebuild()
     self._top_h, self._body_h, self._pager_h = top_h, body_height, pager_height
     local body = self:renderBody(width, body_height)
     self.page = math.max(1, math.min(self.page, self:pageCount()))
-    self._viewport = TopContainer:new{dimen=Geom:new{w=width, h=body_height}, body}
+    self._viewport = Viewport:new{dimen=Geom:new{w=width, h=body_height}, body}
     self._pager_blank = K.vspace(pager_height)
     self._pager_slot = TopContainer:new{dimen=Geom:new{w=width, h=pager_height}, self._pager_blank}
     if self:_hasPager() then

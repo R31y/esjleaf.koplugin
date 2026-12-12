@@ -144,11 +144,15 @@ manage:close(); paint()
 print("PASS header action buttons dispatch the current callback (select all, then deselect all)")
 
 -- 5. Focus stays on an existing target when the next page is shorter.
+-- Size the fixture from the measured page capacity so the last page holds exactly one row.
+local probe = Rows:new{title = "焦点", back = true, rows = {{text = "行", callback = function() end}}}
+local per = math.floor(probe._body_h / probe.pages[1][1].h)
+probe:free()
 local frows = {}
-for i = 1, 30 do frows[i] = {text = "行 " .. i, callback = function() end} end
+for i = 1, per * 2 + 1 do frows[i] = {text = "行 " .. i, callback = function() end} end
 local fview = Rows:new{title = "焦点", back = true, rows = frows}
 UIManager:show(fview); paint()
-local per = #fview.pages[1]
+per = #fview.pages[1]
 local last_rows = #fview.pages[#fview.pages]
 fview.selected = {x = 1, y = #fview.layout - 1}
 for _ = 2, #fview.pages do fview:onNextPage(); paint() end
@@ -220,6 +224,47 @@ assert(replies == 0, "a tap on 下一页 opened the comment reply")
 assert(cview.page == 2, "a tap on 下一页 did not turn the page")
 cview:close(); paint()
 print("PASS long comments are shortened to the viewport; the pager keeps its taps")
+
+-- 8. The viewport only takes gestures inside its rectangle: a discovery block taller than the
+-- viewport (wide, short windows) must not take taps on 上一页 / 下一页.
+local Feed = require("esjzone.ui.feed")
+local Geom = require("ui/geometry")
+local picked = 0
+local TallFeed = Feed:extend{}
+function TallFeed:_block(_, width)
+    local h = (self._body_h or 400) + K.px(80)
+    local cell = K.tap(require("ui/widget/verticalgroup"):new{align="left", K.text("封面卡片"),
+        K.vspace(h), K.rule(width)}, function() picked = picked + 1 end)
+    cell.book = {book_id = "tall"}
+    return require("ui/widget/verticalgroup"):new{align="left", cell}, {{cell}}, {}
+end
+local tfeed = TallFeed:new{title = "发现", sections = {{title = "一", kind = "covers", items = {}},
+    {title = "二", kind = "covers", items = {}}}}
+UIManager:show(tfeed); tfeed:refreshBody(); paint()
+assert(tfeed:pageCount() == 2, "fixture needs two pages")
+local function tap_at(widget)
+    local d = widget.dimen
+    UIManager:sendEvent(Event:new("Gesture", {ges = "tap", pos = Geom:new{x = d.x + math.floor(d.w / 2),
+        y = d.y + math.floor(d.h / 3), w = 0, h = 0}, time = require("ui/time").now()}))
+    paint()
+end
+tap_at(tfeed.next_button)
+assert(picked == 0 and tfeed.page == 2, "a tap on 下一页 went to the oversized card")
+tap_at(tfeed.prev_button)
+assert(picked == 0 and tfeed.page == 1, "a tap on 上一页 went to the oversized card")
+-- Taps inside the viewport still reach the card.
+local vp = tfeed._viewport._painted
+UIManager:sendEvent(Event:new("Gesture", {ges = "tap", pos = Geom:new{x = vp.x + 10, y = vp.y + 10, w = 0, h = 0},
+    time = require("ui/time").now()}))
+paint()
+assert(picked == 1, "a tap inside the viewport did not reach the card")
+-- The first pager pixel row belongs to the pager (Geom:contains includes the bottom edge).
+UIManager:sendEvent(Event:new("Gesture", {ges = "tap", pos = Geom:new{x = tfeed.next_button.dimen.x + 10,
+    y = vp.y + vp.h, w = 0, h = 0}, time = require("ui/time").now()}))
+paint()
+assert(picked == 1 and tfeed.page == 2, "a tap on the viewport's bottom edge went to the card")
+tfeed:close(); paint()
+print("PASS gestures outside the viewport go to the pager, not to oversized content")
 
 TextWidget.new = orig_text
 UIManager.setDirty = orig_dirty
