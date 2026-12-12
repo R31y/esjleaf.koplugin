@@ -201,6 +201,7 @@ local fbus={isPaused=function() return false end,
 local lq=Covers.new{store=cold.store,bus=fbus,max_in_flight=1,schedule=function(_,fn) fn() end}
 screens.cover_service=lq
 Shell.after_close=function() lq:wakeSoon() end
+Shell.after_paint=function(v) lq:painted(tostring(v)) end
 local function shelf(start_id)
     local list={}
     for n=start_id,start_id+2 do list[#list+1]={book_id=tostring(n),title="队列 "..n,cover_url="https://covers.invalid/q"..n..".png"} end
@@ -222,13 +223,24 @@ UIManager:show(reader)
 local before=submitted
 for _=1,#jobs do table.remove(jobs,1).cb(nil,{code="COVER_FETCH_FAILED"}) end
 assert(lq._target==nil and submitted==before,"nothing runs behind a fullscreen reader")
-UIManager:close(reader); lq:wake()
+-- A non-ESJ fullscreen window closing sends no event; repainting the uncovered shelf wakes it.
+UIManager:close(reader); UIManager:forceRePaint()
 assert(lq._target and lq._target.owner==tostring(under),"the shelf continues once the reader closes")
+-- Exiting another ESJReader host closes only its own views; this shelf keeps its queue.
+local screens2=Screens.new{app=screens.app}
+screens2.cover_service=lq
+local other=Library:new{title="另一宿主",books={{book_id="700",title="x",cover_url="https://covers.invalid/q700.png"}},
+    cover_path=function(book) return lq:token(book) end}
+screens2:showWindow(other); UIManager:forceRePaint()
+screens2:loadCovers(other:visibleBooks(),other)
+assert(lq._target.owner==tostring(other))
+screens2:exit(); UIManager:forceRePaint()
+assert(not lq._stopped and lq._target and lq._target.owner==tostring(under),"another host's exit leaves this shelf served")
 local queued=0
 local real_queue=under.queueCovers
 under.queueCovers=function(self) queued=queued+1; return real_queue(self) end
 under:onSetDimensions()
 assert(queued==1,"a resize registers the cover queue again")
-lq:stop(); under:close(); Shell.after_close=nil
-print("PASS native cover queue follows the window stack: top view served, fullscreen reader pauses, close wakes, resize requeues")
+lq:stop(); under:close(); Shell.after_close=nil; Shell.after_paint=nil
+print("PASS native cover queue follows the window stack: top view served, fullscreen reader pauses, uncover repaint wakes, other host's exit scoped, resize requeues")
 UIManager:quit(0)

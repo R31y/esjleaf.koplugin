@@ -243,8 +243,11 @@ end
 -- of one view (owner). alive() is false once the view closed or left that page; depth() is the
 -- view's position in KOReader's window stack, or 0 while a fullscreen window (another ESJReader
 -- view, ReaderUI, FileManager) covers it. The active queue is the uncovered live snapshot on top;
--- covered snapshots are kept, not served. wake() (after any window closes) re-evaluates this, so
--- the view that becomes visible again repaints covers stored meanwhile and continues its queue.
+-- covered snapshots are kept, not served. wake() re-evaluates this, so the view that becomes
+-- visible again repaints covers stored meanwhile and continues its queue. It runs after an ESJ
+-- window closes or appears and when a registered view is painted while it is not the active one
+-- (KOReader paints only uncovered windows, and sends no event when e.g. History or the screensaver
+-- uncovers a view). hold() suspends all of this while ReaderUI is being opened.
 -- The active queue fetches missing covers, the lowest priority tier first (1 = visible), at most
 -- max_in_flight at once, up to MAX_ATTEMPTS per book and cover URL; each stored cover repaints the
 -- active view's slots that show it (several books may share one cover).
@@ -261,9 +264,13 @@ end
 
 local function attempt_key(id, url) return tostring(id) .. "\n" .. tostring(url or "") end
 
+local function visible(target)
+    return alive(target) and (not target.depth or target.depth() > 0)
+end
+
 function Covers:schedule(books, priorities, on_update, target, is_alive, owner, depth)
     if not self.bus then return end
-    self._stopped = false
+    self._stopped, self._disabled = false, false
     self._snap_seq = (self._snap_seq or 0) + 1
     owner = owner or target
     self._views[owner] = {id = target, owner = owner, books = books, priorities = priorities or {},
@@ -300,9 +307,10 @@ function Covers:_syncTarget()
     return top
 end
 
--- Repaint a view's slots for stored covers (all of them, or those using one cover key).
+-- Repaint a view's slots for stored covers (all of them, or those using one cover key); only
+-- while the view is visible.
 function Covers:_repaint(target, only_key)
-    if not (alive(target) and target.on_update) then return end
+    if not (visible(target) and target.on_update) then return end
     local ids
     for _, book in ipairs(target.books or {}) do
         local key = book.book_id and self:token(book) and self:key(book)
@@ -317,15 +325,47 @@ function Covers:wake()
     self:_pump()
 end
 
--- wake() on the next tick, once: lets a replacement window (a new root, ReaderUI) appear first.
+-- wake() on the next tick, once: lets a replacement window (a new root) appear first.
 function Covers:wakeSoon()
-    if self._stopped or self._wake_pending then return end
+    if self._stopped or self._wake_pending or self._held then return end
     if not self.timer then return self:wake() end
     self._wake_pending = true
     self.timer(0, function()
         self._wake_pending = false
         self:wake()
     end)
+end
+
+-- A registered view was painted: it is uncovered now. If it is not the one being served, wake.
+-- (One table lookup per paint; nothing else runs from painting.)
+function Covers:painted(owner)
+    local snap = self._views[owner]
+    if snap and snap ~= self._target then self:wakeSoon() end
+end
+
+-- While ReaderUI is being opened (ShowingReader until ReaderReady) nothing new starts: the views
+-- exposed for a moment underneath are about to be covered. release() re-evaluates. A hold that is
+-- never released (the document failed to open) ends after `timeout` seconds.
+function Covers:hold(timeout)
+    self._hold_seq = (self._hold_seq or 0) + 1
+    local seq = self._hold_seq
+    self._held = true
+    self:_disarm("_rate_cb"); self:_disarm("_retry_cb"); self._stalled = false
+    self:_after(timeout or 15, function() if self._hold_seq == seq then self:release() end end)
+end
+
+function Covers:release()
+    if not self._held then return end
+    self._held = false
+    self:wakeSoon()
+end
+
+-- Covers switched off: retained snapshots are dropped and nothing runs until a view registers
+-- again (views register only while covers are on).
+function Covers:setEnabled(on)
+    if on then self._disabled = false; return end
+    self._disabled, self._views, self._target = true, {}, nil
+    self:_disarm("_rate_cb"); self:_disarm("_retry_cb"); self._stalled = false
 end
 
 function Covers:_deadline()
@@ -359,13 +399,15 @@ function Covers:_disarm(field)
     if self.unschedule then pcall(self.unschedule, cb) end
 end
 
+function Covers:_idle()
+    self:_disarm("_rate_cb"); self:_disarm("_retry_cb")
+    self._stalled = false -- its retry is gone; a later activation must be able to dispatch
+end
+
 function Covers:_pump()
-    if self._stopped then return end
+    if self._stopped or self._disabled or self._held then return end
     local target = self:_syncTarget()
-    if not target then
-        self:_disarm("_rate_cb"); self:_disarm("_retry_cb")
-        return
-    end
+    if not target then return self:_idle() end
     if self._paused or self._pumping or self._stalled then return end
     local urls, known = self:urls(), self:_knownKeys()
     if not urls or not known then return end
@@ -386,7 +428,8 @@ function Covers:_pump()
         if id and (self._jobs[id] or w) then active = math.min(active or math.huge, priorities[id] or 1) end
     end
     if not any_wanted then
-        self:_disarm("_rate_cb"); self:_disarm("_retry_cb")
+        if self._in_flight == 0 then return self:_idle() end
+        self:_disarm("_rate_cb")
         return
     end
     local left = self:_deadline() - self.clock()
@@ -472,7 +515,7 @@ function Covers:_submit(book, target)
             self._refused = true
             return
         end
-        if committed_key and alive(current) then self:_repaint(current, committed_key) end
+        if committed_key then self:_repaint(current, committed_key) end
         if stalled then
             self._stalled = true
             if self._in_flight == 0 then self:_arm("_retry_cb", 1, function() self._stalled = false; self:_pump() end) end
@@ -490,7 +533,7 @@ end
 -- Continue after suspend or a lost connection. Timers are recomputed: KOReader's timer clock
 -- stops during suspend, while a Retry-After deadline is wall-clock time.
 function Covers:resume()
-    if self._stopped then return end
+    if self._stopped or self._held then return end
     self._paused = false
     self:_disarm("_rate_cb"); self:_disarm("_retry_cb")
     self._stalled = false

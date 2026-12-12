@@ -39,7 +39,8 @@ end
 function Screens:exit()
     if self.exiting then return end
     self.exiting=true
-    if self.cover_service then self.cover_service:stop() end
+    -- The shared cover queue is not stopped: other hosts' views may stay open. Closing these
+    -- windows retires their snapshots.
     self.extending,self.extending_quiet=nil,nil
     local open={}
     for i=#(UIManager._window_stack or {}),1,-1 do
@@ -359,6 +360,7 @@ function Screens:more()
         {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
             prefs.covers=prefs.covers==false
             local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
+            if ok then self:coverService():setEnabled(prefs.covers~=false) end
             -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
             if not ok then self:more(); return self:error(e) end
             self:more()

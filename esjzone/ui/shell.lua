@@ -242,7 +242,16 @@ function Shell:onShellSwipe(_, ges)
     elseif ges.direction == "east" then return self:onPrevPage() end
     return false
 end
-function Shell:onShow() UIManager:setDirty(self, "ui"); self:onPageChanged() end
+function Shell:onShow()
+    UIManager:setDirty(self, "ui"); self:onPageChanged()
+    -- A fullscreen view appeared: a covered cover queue stops (its timers too).
+    if Shell.after_show then Shell.after_show(self) end
+end
+function Shell:paintTo(bb, x, y)
+    FocusManager.paintTo(self, bb, x, y)
+    -- KOReader paints only uncovered windows: being painted means being visible.
+    if Shell.after_paint then Shell.after_paint(self) end
+end
 -- Repacking can change the page and the visible books: register the cover queue again.
 function Shell:onSetDimensions()
     self:refresh()

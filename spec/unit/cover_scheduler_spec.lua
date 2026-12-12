@@ -444,4 +444,52 @@ return function(t)
         t.eq(#timers,1); t.eq(failures(covers,"1"),1)
         refuse=false; timers[1](); t.eq(bus:ids(),"1")
     end)
+    t.test("While ReaderUI opens nothing new starts; release re-evaluates, and a stuck hold expires",function()
+        local bus=fake_bus()
+        local timers={}
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1,schedule=function(d,fn) timers[#timers+1]={d=d,fn=fn} end}
+        covers:schedule(books(2),nil,function() end,"shelf")
+        covers:hold()
+        bus:complete("1",true)
+        t.eq(#bus.jobs,0,"no new download while the reader is opening")
+        covers:wakeSoon(); covers:resume(); covers:painted("shelf"); t.eq(#bus.jobs,0)
+        covers:release(); timers[#timers].fn(); t.eq(bus:ids(),"2")
+        covers:hold(5); local expiry=timers[#timers]; t.eq(expiry.d,5)
+        expiry.fn(); t.eq(covers._held,false,"a hold that is never released ends")
+    end)
+    t.test("Painting a registered view that is not served wakes the queue once",function()
+        local bus=fake_bus()
+        local wakes={}
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1,schedule=function(_,fn) wakes[#wakes+1]=fn end}
+        local covered=true
+        covers:schedule(books(1),nil,function() end,"shelf",nil,"shelf",function() return covered and 0 or 1 end)
+        t.eq(#bus.jobs,0)
+        covers:painted("unregistered"); t.eq(#wakes,0)
+        covered=false; covers:painted("shelf"); covers:painted("shelf"); t.eq(#wakes,1,"coalesced")
+        wakes[1](); t.eq(bus:ids(),"1")
+        covers:painted("shelf"); t.eq(#wakes,1,"the served view does not wake again")
+    end)
+    t.test("Covers switched off drop retained views; a covered view is not repainted",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
+        local covered=false
+        local repaints=0
+        covers:schedule(books(2),nil,function() repaints=repaints+1 end,"shelf",nil,"shelf",function() return covered and 0 or 1 end)
+        covered=true; bus:complete("1",true)
+        t.eq(repaints,0,"a cover stored while covered is painted on uncover, not now")
+        covered=false; covers:wake(); t.eq(repaints,1); t.eq(bus:ids(),"2")
+        covers:setEnabled(false); bus:complete("2",true); covers:wake()
+        t.eq(#bus.jobs,0); t.eq(next(covers._views),nil)
+    end)
+    t.test("A backpressure stall cancelled while covered does not block the view later",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1,schedule=function() end}
+        local covered=false
+        covers:schedule(books(1),nil,function() end,"shelf",nil,"shelf",function() return covered and 0 or 1 end)
+        local job=bus.jobs[1]; bus.jobs={}
+        job.cb(nil,{code="IPC_BACKPRESSURE",retryable=true})
+        t.eq(covers._stalled,true)
+        covered=true; covers:wake(); covered=false; covers:wake()
+        t.eq(bus:ids(),"1")
+    end)
 end

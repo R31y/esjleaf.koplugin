@@ -30,7 +30,10 @@ function ESJ:coverService()
             schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end,
             unschedule=function(fn) UIManager:unschedule(fn) end}
         require("esjzone.ui.kit").setCoverLoader(function(token) return shared_covers:image(token) end)
-        require("esjzone.ui.shell").after_close=function() shared_covers:wakeSoon() end
+        local Shell=require("esjzone.ui.shell")
+        Shell.after_close=function() shared_covers:wakeSoon() end
+        Shell.after_show=function() shared_covers:wakeSoon() end
+        Shell.after_paint=function(view) shared_covers:painted(tostring(view)) end
     end
     return shared_covers
 end
@@ -638,7 +641,13 @@ function ESJ:onNetworkDisconnected()
     if self.worker_bus then self.worker_bus:onNetworkDisconnected() end
     if Worker.cancel then Worker.cancel() end
 end
+-- ReaderUI is being opened: hold the cover queue until it is ready (views exposed in between are
+-- about to be covered).
+function ESJ:onShowingReader()
+    if shared_covers then shared_covers:hold() end
+end
 function ESJ:onReaderReady()
+    if shared_covers then shared_covers:release() end
     local port=self:readerPort()
     if port and self.ui.document then
         local file=self.ui.document.file
