@@ -457,7 +457,8 @@ do
     defer_timers()
     view = assert(screens:bookList("history"))
     scheduled = {}
-    view.on_next(view, true); paint()
+    -- Large screens prefetch the next website page as soon as one screen holds the whole page.
+    if not view.extended then view.on_next(view, true); paint() end
     real_timers()
     local count = #view.books
     assert(count == 31 and view.extended, "fixture did not append the second website page")
@@ -471,6 +472,28 @@ do
     for _, b in ipairs(reopened.books) do if b.book_id == "D" then d = b end end
     assert(d and d.latest_title == "第 5 话", "the extended list kept a stale record")
     reopened:close(); paint()
+    -- The list changes (an append) while the first-page revalidation is in flight: the fresh
+    -- records still replace the stale ones.
+    screens.root_states = nil
+    first[1] = rec("D", "第 4 话")
+    results.history = function(key)
+        if key == "/h2" then return {items = {rec("F", "第 1 话")}, next_cursor = "/h3", fetched_at = os.time()} end
+        local renewed = {}
+        for i, b in ipairs(first) do renewed[i] = b end
+        renewed[1] = rec("D", "第 6 话")
+        return {items = renewed, next_cursor = "/h2", fetched_at = os.time()}
+    end
+    defer_timers()
+    local moving = assert(screens:bookList("history"))
+    local pending = scheduled; scheduled = {}
+    if moving.on_next and not moving.extended then moving.on_next(moving, true) end
+    assert(moving.extended, "fixture did not append during the revalidation")
+    for _, fn in ipairs(pending) do fn() end
+    run_scheduled(); real_timers(); paint()
+    d = nil
+    for _, b in ipairs(moving.books) do if b.book_id == "D" then d = b end end
+    assert(d and d.latest_title == "第 6 话", "a revalidation after an append kept a stale record")
+    moving:close(); paint()
     results["cache:history"], results.history = nil, nil
     print("PASS shelf revalidation: shorter fresh page accepted, extended list reconciled by record")
 end
@@ -480,7 +503,7 @@ do
     local shelf = {}
     for i = 1, 30 do shelf[i] = {book_id = "r" .. i, title = "书 " .. i, latest_title = "第 2 话", has_update = i == 1} end
     results["cache:favorites"] = function(key) if key == "nil" then return {items = shelf, next_cursor = "/r2", fetched_at = os.time()} end end
-    results.favorites = function() return {items = {{book_id = "r99", title = "末尾"}}, fetched_at = os.time()} end
+    results.favorites = function() return {items = {{book_id = "r99", title = "末尾"}}, next_cursor = "/r3", fetched_at = os.time()} end
     screens.root_states = nil
     local recent = account_store.listRecentProgress
     account_store.listRecentProgress = function() return {} end

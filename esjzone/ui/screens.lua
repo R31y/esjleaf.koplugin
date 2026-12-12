@@ -116,12 +116,15 @@ function Screens:cachedView(kind,key,operation,render,options)
             if background and value.cache_state=="offline" and options.on_offline and view and not view.closed then
                 return options.on_offline(value,view)
             end
-            if background and (value.cache_state=="offline" or (view.books or view.sections)~=visible) then return end
-            -- A first-page revalidation must not shorten a list that holds appended website
-            -- pages; it only replaces the records it lists, so none stays stale on screen.
-            if background and view.extended and not options.continuation and value.items then
+            if background and value.cache_state=="offline" then return end
+            -- A list that changed since the request (an append, a prefetch) or that holds
+            -- appended website pages is not replaced by one page; it only takes the fresh
+            -- records it lists, so none stays stale on screen.
+            if background and view.books and value.items
+                and (view.books~=visible or view.extended and not options.continuation) then
                 return self:reconcileBooks(view,value.items)
             end
+            if background and (view.books or view.sections)~=visible then return end
             if background and options.retain_view then return end
             view=render(value,view)
         end)
