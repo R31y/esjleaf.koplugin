@@ -35,6 +35,9 @@ function ESJ:coverService()
         Shell.after_show=function() shared_covers:wakeSoon() end
         Shell.after_paint=function(view) shared_covers:painted(tostring(view)) end
         Shell.on_showing_reader=function() shared_covers:hold() end
+        Shell.on_network_connected=function()
+            if shared_bus:isNetworkDown() then shared_bus:onNetworkConnected(); shared_covers:resume() end
+        end
     end
     return shared_covers
 end
@@ -57,6 +60,8 @@ function ESJ:init()
     self.worker_bus=shared_bus
     self.screens=Screens.new{app=self.app,plugin=self}
     self:bindScreens()
+    -- A reconnect broadcast while no host existed left the shared bus "offline": check once.
+    UIManager:nextTick(function() self:reconcileNetwork() end)
     self.ui.menu:registerToMainMenu(self)
 end
 function ESJ:addToMainMenu(items)
@@ -626,6 +631,15 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
 end
 function ESJ:resumeCovers()
     if shared_covers then shared_covers:resume() end
+end
+function ESJ:reconcileNetwork()
+    local bus=self.worker_bus
+    if not (bus and bus.isNetworkDown and bus:isNetworkDown()) then return end
+    local NetworkMgr=require("ui/network/manager")
+    if bus:reconcileNetwork(function() return NetworkMgr:isConnected() end) then
+        self:resumeCovers()
+        self:flushPending(false)
+    end
 end
 function ESJ:onNetworkConnected()
     if self.worker_bus then self.worker_bus:onNetworkConnected() end

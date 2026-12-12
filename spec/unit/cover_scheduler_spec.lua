@@ -492,7 +492,7 @@ return function(t)
         covered=true; covers:wake(); covered=false; covers:wake()
         t.eq(bus:ids(),"1")
     end)
-    t.test("A resume during a hold is kept; a cover stored while held is painted on release",function()
+    t.test("A cover stored while held is painted on release for the same view",function()
         local bus=fake_bus()
         local timers,cancelled={},{}
         local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1,
@@ -500,17 +500,32 @@ return function(t)
             unschedule=function(fn) cancelled[fn]=true end}
         local shown={}
         covers:schedule(books(2),nil,function(ready) for id in pairs(ready) do shown[id]=true end end,"shelf")
+        local snapshot=covers._target
         covers:hold()
         local watchdog=covers._hold_cb
-        bus:complete("1",true); t.eq(shown["1"],nil,"not painted while held")
-        bus.paused=true
-        covers:schedule(books(2),nil,function(ready) for id in pairs(ready) do shown[id]=true end end,"shelf")
-        local j=bus.jobs[1]; if j then table.remove(bus.jobs,1); j.cb(nil,{code="SUSPENDED"}) end
-        covers._paused=true; bus.paused=false
-        covers:resume() -- while held
+        bus:complete("1",true); t.eq(shown["1"],nil,"not painted while held"); t.eq(#bus.jobs,0)
         covers:release()
-        t.ok(cancelled[watchdog],"release cancels the watchdog")
-        t.eq(covers._paused,false); t.ok(shown["1"],"painted once released"); t.eq(bus:ids(),"2")
+        t.ok(covers._target==snapshot,"the same snapshot is served"); t.ok(shown["1"],"painted once released")
+        t.ok(cancelled[watchdog],"release cancels the watchdog"); t.eq(bus:ids(),"2")
+    end)
+    t.test("A resume delivered during a hold is recorded; dispatch waits for release",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=2,schedule=function(d,fn) if d==0 then fn() end end}
+        covers:schedule(books(3),nil,function() end,"shelf")
+        covers:hold()
+        bus.paused=true; bus:complete("1",false,nil,"SUSPENDED")
+        t.eq(covers._paused,true)
+        bus.paused=false; covers:resume()
+        t.eq(covers._paused,false,"recorded while held"); t.eq(bus:ids(),"2","no new submission while held")
+        covers:release(); t.eq(bus:ids(),"2,1","the cancelled cover is fetched again first")
+    end)
+    t.test("Covers switched off are not switched on again by a registration",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus}
+        covers:setEnabled(false)
+        covers:schedule(books(1),nil,function() end,"shelf")
+        t.eq(#bus.jobs,0); t.eq(covers:isEnabled(),false)
+        covers:setEnabled(true); covers:schedule(books(1),nil,function() end,"shelf"); t.eq(bus:ids(),"1")
     end)
     t.test("No hold without registered views",function()
         local timers={}

@@ -697,6 +697,19 @@ function Bus:onNetworkConnected()
     self._network_down = false
 end
 
+function Bus:isNetworkDown() return self._network_down == true end
+
+-- A reconnect can be broadcast while no plugin host exists (e.g. a document is opening). A new
+-- host calls this with KOReader's current state: a stale "offline" is cleared only when
+-- is_connected() confirms the connection. Returns true when it was cleared.
+function Bus:reconcileNetwork(is_connected)
+    if not self._network_down or self._suspended then return false end
+    local ok, connected = pcall(is_connected)
+    if not (ok and connected) then return false end
+    self:onNetworkConnected()
+    return true
+end
+
 function Bus:shutdown()
     -- Nested shutdown is a strict no-op so outer _shutting_down cannot be cleared prematurely.
     if self._shutting_down then return end

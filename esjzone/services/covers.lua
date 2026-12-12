@@ -269,8 +269,8 @@ local function visible(target)
 end
 
 function Covers:schedule(books, priorities, on_update, target, is_alive, owner, depth)
-    if not self.bus then return end
-    self._stopped, self._disabled = false, false
+    if not self.bus or self._disabled then return end -- only setEnabled(true) switches covers back on
+    self._stopped = false
     self._snap_seq = (self._snap_seq or 0) + 1
     owner = owner or target
     self._views[owner] = {id = target, owner = owner, books = books, priorities = priorities or {},

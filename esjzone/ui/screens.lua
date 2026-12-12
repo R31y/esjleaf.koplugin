@@ -194,6 +194,7 @@ function Screens:coverService()
         self.cover_service=Covers.new{store=self.app.store,bus=self.plugin and self.plugin.worker_bus,
             http=self.app.client and self.app.client.http,
             schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end}
+        if self:preferences().covers==false then self.cover_service:setEnabled(false) end
         -- Cover slots render stored covers through this loader (a fresh BB8 per widget).
         require("esjzone.ui.kit").setCoverLoader(function(token) return self.cover_service:image(token) end)
     end

@@ -663,4 +663,16 @@ return function(t)
         for k, v in pairs(saved) do PosixIpc[k] = v end
         if not ok_test then error(test_err) end
     end)
+    t.test("A new host clears a stale offline bus only when KOReader reports a connection", function()
+        local Bus = require("esjzone.worker.bus")
+        local bus = Bus.new{staging_dir = ".work", schedule = function() end, unschedule = function() end}
+        t.eq(bus:reconcileNetwork(function() return true end), false, "nothing to do while online")
+        bus._network_down = true
+        t.eq(bus:reconcileNetwork(function() return false end), false); t.eq(bus:isNetworkDown(), true)
+        t.eq(bus:reconcileNetwork(function() error("no NetworkMgr") end), false); t.eq(bus:isNetworkDown(), true)
+        bus._suspended = true
+        t.eq(bus:reconcileNetwork(function() return true end), false, "a suspended bus is left alone")
+        bus._suspended = false
+        t.eq(bus:reconcileNetwork(function() return true end), true); t.eq(bus:isNetworkDown(), false)
+    end)
 end

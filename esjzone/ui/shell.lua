@@ -252,6 +252,10 @@ end
 function Shell:onShowingReader()
     if Shell.on_showing_reader then Shell.on_showing_reader(self) end
 end
+-- Also a reconnect that happens while no plugin host exists reaches the open views.
+function Shell:onNetworkConnected()
+    if Shell.on_network_connected then Shell.on_network_connected(self) end
+end
 function Shell:paintTo(bb, x, y)
     FocusManager.paintTo(self, bb, x, y)
     -- KOReader paints only uncovered windows: being painted means being visible.

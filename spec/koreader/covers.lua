@@ -261,6 +261,12 @@ lq:setEnabled(false); assert(next(lq._views)==nil)
 lq:setEnabled(true); screens:requeueOpenCovers()
 require("ffi/util").usleep(150000); UIManager:_checkTasks()
 assert(lq._views[tostring(under)] and lq._target and lq._target.owner==tostring(under),"re-enabled covers re-register open views")
+-- A reconnect broadcast while only ESJReader views are open (no plugin host) reaches them.
+local reconnects=0
+Shell.on_network_connected=function() reconnects=reconnects+1 end
+UIManager:broadcastEvent(require("ui/event"):new("NetworkConnected"))
+assert(reconnects>=1,"open views forward NetworkConnected")
+Shell.on_network_connected=nil
 lq:stop(); under:close(); Shell.after_close=nil; Shell.after_paint=nil; Shell.on_showing_reader=nil
 assert(lq:hold()==nil and lq._hold_cb==nil,"no hold timer without registered views")
 print("PASS native cover queue follows the window stack: top view served, fullscreen reader pauses, uncover repaint wakes, other host's exit scoped, resize requeues")
