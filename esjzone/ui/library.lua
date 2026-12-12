@@ -189,16 +189,18 @@ function Library:_pageSignature()
 end
 -- Replace the list. The first visible book stays on screen (refresh, rotation) unless a
 -- requested next page is being appended; with reset_missing, a list without it starts at page 1.
-function Library:updateBooks(books, anchor, reset_missing)
+function Library:updateBooks(books, anchor, reset_missing, changed)
     if self.closed then return false end
     local before = self._viewport and self:_pageSignature()
     local shown = self:visibleBooks()
     local first = anchor or (shown[1] or {}).book_id
     self.books = books or {}
+    local was_partial = self._keep_partial
     self._keep_partial = nil
     if self.advance_pending then
         self.advance_pending = nil
-        if self.page < self:pageCount() then self.page = self.page + 1 end
+        -- A partial screen first fills with the newly arrived books.
+        if not was_partial and self.page < self:pageCount() then self.page = self.page + 1 end
     elseif first then
         local page = self:_pageOf(first)
         if page then
@@ -209,7 +211,7 @@ function Library:updateBooks(books, anchor, reset_missing)
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     -- Mounted cards keep closures over their book tables: the pager-only path needs the very same
     -- records on screen (an append), not merely equal-looking ones (a refresh).
-    local same = before ~= nil and before == self:_pageSignature()
+    local same = not changed and before ~= nil and before == self:_pageSignature()
     if same then
         local now = self:visibleBooks()
         same = #now == #shown

@@ -116,11 +116,12 @@ function Screens:cachedView(kind,key,operation,render,options)
             if background and value.cache_state=="offline" and options.on_offline and view and not view.closed then
                 return options.on_offline(value,view)
             end
-            -- A first-page revalidation must not shorten a list that grew by appended pages; a
-            -- continuation page is always shorter than the combined list, and its own guard is
-            -- that the list is still the one shown when the request started.
-            if background and (value.cache_state=="offline" or (view.books or view.sections)~=visible
-                or not options.continuation and view.books and value.items and #view.books>#value.items) then return end
+            if background and (value.cache_state=="offline" or (view.books or view.sections)~=visible) then return end
+            -- A first-page revalidation must not shorten a list that holds appended website
+            -- pages; it only replaces the records it lists, so none stays stale on screen.
+            if background and view.extended and not options.continuation and value.items then
+                return self:reconcileBooks(view,value.items)
+            end
             if background and options.retain_view then return end
             view=render(value,view)
         end)
@@ -321,6 +322,7 @@ function Screens:libraryView(options)
     local state=options.restore_state and options.state_key and self:rootState(options.state_key)
     if state and state.fetched_at and os.time()-state.fetched_at<CACHE_MAX_AGE then
         options.books,options.page,options.on_next,options.total_books=state.books,state.page,state.on_next,state.total_books
+        options.extended=state.extended
         options.fetched_at=state.fetched_at
     end
     local tab=options.tab
@@ -393,7 +395,8 @@ function Screens:libraryView(options)
     options.on_close=function()
         local current=self.app:account()
         if options.state_key and owner==(current and current.account_key) then self:rootState(options.state_key,
-            {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at}) end
+            {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at,
+                extended=view.extended}) end
         if self.library==view then self.library=nil end
     end
     view=Library:new(options)
@@ -530,6 +533,7 @@ function Screens:books(title,page,on_next,options)
         end
     end
     options.books=books
+    options.extended=#(options.previous_books or {})>0 or nil
     self:rememberCovers(books)
     options.page=options.initial_page or 1
     options.empty_title=options.empty_title or "没有找到作品"
@@ -550,7 +554,8 @@ function Screens:books(title,page,on_next,options)
     local target=self.extending
     self.extending,self.extending_quiet=nil,nil
     if target and not target.closed then
-        self:applySeen(books)
+        -- Clearing a badge on a reused (mounted) record is a visible change.
+        local cleared=self:applySeen(books)>0
         -- A refresh that fell back to cached data keeps the open (possibly longer) list.
         if options.refresh and notice then
             notice.callback=options.on_refresh and function() options.on_refresh(target) end
@@ -563,6 +568,14 @@ function Screens:books(title,page,on_next,options)
         local anchor=options.refresh and (target:visibleBooks()[1] or {}).book_id or nil
         if options.refresh then target:setNotice(nil) end
         target.on_next,target.fetched_at,target.total_books=options.on_next,options.fetched_at,options.total_books
+        target.extended=options.extended
+        -- A refreshed shelf recomputes its continue card (a chapter may have been downloaded).
+        if options.refresh and target.tab then
+            local lead=self:continueLead()
+            if (lead and lead.title..(lead.subtitle or ""))~=(target.lead and target.lead.title..(target.lead.subtitle or "")) then
+                target.lead=lead; cleared=true
+            end
+        end
         -- Shelves are deliberately captionless; only views that show a caption update it.
         if target.caption then target:setCaption(options.caption) end
         if target.filters then target:setFilterNote("已加载 "..#books.." 本") end
@@ -570,7 +583,7 @@ function Screens:books(title,page,on_next,options)
             notice.callback=options.on_refresh and function() options.on_refresh(target) end
             target:setNotice(notice)
         end
-        target:updateBooks(books,anchor,options.refresh)
+        target:updateBooks(books,anchor,options.refresh,cleared)
         return target
     end
     return self:libraryView(options)
@@ -875,12 +888,25 @@ function Screens:list(opts,cursor,previous_books,initial_page,refresh)
     end or nil})
 end
 -- Books whose latest chapter was already seen show no update badge (on construction, refresh
--- and appended pages alike).
+-- and appended pages alike). Returns how many badges it cleared.
 function Screens:applySeen(books)
     local seen=self.app.store:getSeenUpdates() or {}
+    local changed=0
     for _,book in ipairs(books or {}) do
-        if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false end
+        if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false; changed=changed+1 end
     end
+    return changed
+end
+-- Replace the records of an extended list that a fresh first page lists again, in place.
+function Screens:reconcileBooks(view,items)
+    local fresh={}
+    for _,book in ipairs(items) do if book.book_id then fresh[book.book_id]=book end end
+    local books={}
+    for i,book in ipairs(view.books) do books[i]=fresh[book.book_id] or book end
+    self:applySeen(books)
+    self:rememberCovers(items)
+    view:updateBooks(books)
+    return view
 end
 -- Opening a book counts as seeing its latest chapter: its shelf update badge clears.
 function Screens:markSeen(book)

@@ -222,6 +222,14 @@ do
     for i = 1, 2 * p - 1 do fresh[i] = {book_id = "b" .. i, title = "合成作品 " .. i} end
     plib:updateBooks(fresh, nil, true); paint()
     assert(plib.page == 2 and plib:visibleBooks()[1].book_id == "b" .. (p + 1), "the anchored partial screen was hidden")
+    -- 下一页 on the partial screen first fills it with the arriving books.
+    plib:onNextPage()
+    local more = {}
+    for i, b in ipairs(fresh) do more[i] = b end
+    for i = 2 * p, 3 * p do more[#more+1] = {book_id = "b" .. i, title = "合成作品 " .. i} end
+    plib:updateBooks(more); paint()
+    assert(plib.page == 2 and plib:visibleBooks()[1].book_id == "b" .. (p + 1) and #plib:visibleBooks() == p,
+        "advancing from the partial screen skipped books")
     plib:close(); paint()
     print("PASS notice strip appears once, updates in place, runs its action and disappears")
 end
@@ -412,6 +420,84 @@ do
     assert(not screens:hasOpenWindows(), "exit left browsing windows")
     screens.exiting = false
     print("PASS shelf: search/refresh/× actions, continue card from local progress, long-press menu, failed refresh keeps the shelf")
+end
+
+-- 7c. Background revalidation of a shelf: a shorter fresh first page replaces an untouched cached
+--     list; a restored list with appended pages keeps its length but takes the fresh records.
+do
+    local old = os.time() - 13 * 3600
+    local function rec(id, chapter) return {book_id = id, title = "书 " .. id, last_viewed_title = "第 1 话",
+        latest_title = chapter, has_update = true} end
+    results["cache:history"] = function(key) if key == "nil" then return {items = {rec("B", "第 9 话"), rec("C", "第 3 话")}, fetched_at = old} end end
+    results.history = {{items = {rec("B", "第 10 话")}, fetched_at = os.time()}}
+    defer_timers()
+    local view = assert(screens:bookList("history"))
+    run_scheduled(); run_scheduled(); real_timers(); paint()
+    assert(#view.books == 1 and view.books[1].latest_title == "第 10 话", "a shorter fresh first page was discarded")
+    view.cells[1].hold_callback(); paint()
+    for _, row in ipairs(top().buttons) do if row[1].text == "标记更新为已读" then row[1].callback() end end
+    paint()
+    assert((global:getSeenUpdates() or {}).B == "第 10 话", "marked an outdated chapter as read")
+    view:close(); paint()
+    -- Restored extended list: append a second website page, close, reopen from the old cache.
+    local first = {}
+    for i = 1, 30 do first[i] = rec("h" .. i, "第 1 话") end
+    first[1] = rec("D", "第 4 话")
+    results["cache:history"] = function(key)
+        if key == "nil" then return {items = first, next_cursor = "/h2", fetched_at = old} end
+    end
+    results.history = function(key)
+        if key == "/h2" then return {items = {rec("E", "第 2 话")}, fetched_at = os.time()} end
+        local renewed = {}
+        for i, b in ipairs(first) do renewed[i] = b end
+        renewed[1] = rec("D", "第 5 话")
+        return {items = renewed, next_cursor = "/h2", fetched_at = os.time()}
+    end
+    screens.root_states = nil
+    defer_timers()
+    view = assert(screens:bookList("history"))
+    scheduled = {}
+    view.on_next(view, true); paint()
+    real_timers()
+    local count = #view.books
+    assert(count == 31 and view.extended, "fixture did not append the second website page")
+    view:close(); paint()
+    defer_timers()
+    local reopened = assert(screens:bookList("history"))
+    assert(#reopened.books == count and reopened.extended, "the extended list was not restored")
+    run_scheduled(); run_scheduled(); real_timers(); paint()
+    assert(#reopened.books == count, "a first-page revalidation shortened the extended list")
+    local d
+    for _, b in ipairs(reopened.books) do if b.book_id == "D" then d = b end end
+    assert(d and d.latest_title == "第 5 话", "the extended list kept a stale record")
+    reopened:close(); paint()
+    results["cache:history"], results.history = nil, nil
+    print("PASS shelf revalidation: shorter fresh page accepted, extended list reconciled by record")
+end
+
+-- 7d. Clearing a badge on reused records rebuilds the cards; a refresh recomputes the continue card.
+do
+    local shelf = {}
+    for i = 1, 30 do shelf[i] = {book_id = "r" .. i, title = "书 " .. i, latest_title = "第 2 话", has_update = i == 1} end
+    results["cache:favorites"] = function(key) if key == "nil" then return {items = shelf, next_cursor = "/r2", fetched_at = os.time()} end end
+    results.favorites = function() return {items = {{book_id = "r99", title = "末尾"}}, fetched_at = os.time()} end
+    screens.root_states = nil
+    local recent = account_store.listRecentProgress
+    account_store.listRecentProgress = function() return {} end
+    local view = assert(screens:bookList("favorites")); paint()
+    assert(view.lead == nil, "fixture starts without a continue card")
+    global:setSeenUpdate("r1", "第 2 话")
+    local body = view.body_generation
+    view.on_next(view, false); paint()
+    assert(view.books[1].has_update == false and view.body_generation ~= body, "a cleared badge stayed painted")
+    account_store.listRecentProgress = recent
+    results["cache:favorites"] = nil
+    results.favorites = function() return {items = shelf, fetched_at = os.time()} end
+    view.action_buttons.refresh.callback(); paint()
+    assert(view.lead and view.lead.title == "继续阅读 · 合成作品 7", "a refresh did not recompute the continue card")
+    screens:exit(); paint(); screens.exiting = false
+    results.favorites = nil
+    print("PASS reused records with cleared badges rebuild; refresh recomputes the continue card")
 end
 
 -- 8. Discovery pages by row: headings stay with their first row, measured heights match the
