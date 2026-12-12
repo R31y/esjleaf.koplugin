@@ -172,6 +172,13 @@ function ESJ:openNeighbor(step,from_boundary)
     end
     local entry=neighbor(context.book.entries,from,step)
     if not entry then self.screens:info(step>0 and "已是最后一章" or "已是第一章"); return true end
+    -- A boundary transition past the physical first/last chapter cannot jump back inside the
+    -- currently open spine (e.g. reordered catalog [A,B,C] -> [A,C,B,D]).
+    if from_boundary and context.publication and context.publication.chapter_to_spine
+        and context.publication.chapter_to_spine[entry.chapter_key] then
+        self.screens:info("目录已变更，无法按顺序翻章，请从目录选择。")
+        return true
+    end
     -- Within a multi-chapter volume/book EPUB, dismiss any ESJ overlays and jump in-place (0 reload).
     if not from_boundary and context.publication and context.publication.chapter_to_spine
         and context.publication.chapter_to_spine[entry.chapter_key] then

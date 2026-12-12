@@ -112,6 +112,7 @@ function App:logout()
     return self.store:remove("sessions/current")
 end
 function App:cacheKey(kind,args)
+    if kind=="detail" and args~=nil then return "cache/detail/"..tostring(args) end
     return "cache/"..kind.."/"..Util.digest(args or "first")
 end
 function App:readCache(kind,args)

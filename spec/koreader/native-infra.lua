@@ -176,6 +176,23 @@ end
 assert(lp_detail.catalog_revision == dom_detail.catalog_revision,
     "catalog_revision mismatch: " .. tostring(lp_detail.catalog_revision) .. " vs " .. tostring(dom_detail.catalog_revision))
 
+-- catalog_revision must distinguish catalogs whose Adler-32 + length collide: replacing "204" with
+-- "123" changes three bytes by +1/-2/+1, so the old H.digest is identical while the parsed
+-- selection drops from two chapters to one (duplicate link deduplicated).
+local function collide_html(second)
+    return '<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">'
+        .. '<a href="/forum/96/50123.html">C1</a><a href="/forum/96/50' .. second .. '.html">C2</a></div></body></html>'
+end
+local H = require("esjzone.adapters.esj.parsers.html")
+assert(H.digest(collide_html("204")) == H.digest(collide_html("123")), "fixture must collide under Adler-32")
+for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do
+    local good = assert(parse(collide_html("204"), "96"))
+    local dup = assert(parse(collide_html("123"), "96"))
+    assert(#good.entries == 2 and #dup.entries == 1)
+    assert(good.catalog_revision ~= dup.catalog_revision,
+        "catalog_revision must distinguish an Adler-32-colliding contracted catalog")
+end
+
 -- Favorite selector priority: higher-priority .btn-favorite with unknown text MUST stay nil,
 -- NOT fall through to lower-priority #favorite!
 local fav_prio_html = [[

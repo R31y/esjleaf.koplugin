@@ -290,9 +290,9 @@ function ReaderPort:gotoChapter(ui, chapter_key)
     local toc, valid = self:_ensureToc(ui)
     local item = valid and toc and toc[index]
     if not (item and item.xpointer and item.title == self.publication.entries[index].title) then return false end
+    ui.rolling:onGotoXPointer(item.xpointer)
     self._save_blocked = false
     clear_pending_restore_marker(ui)
-    ui.rolling:onGotoXPointer(item.xpointer)
     return true
 end
 function ReaderPort._xpointer(_, ui)

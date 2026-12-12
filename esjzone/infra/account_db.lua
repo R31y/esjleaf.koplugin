@@ -20,12 +20,13 @@ AccountDB.STORE_METHODS = {
     getSyncBase = true, saveSyncBase = true, saveSyncBaseIfIdle = true, confirmSync = true,
     getChapterBlob = true, upsertChapterBlob = true,
     listPublications = true, listArchivedPublications = true, findPublicationByPath = true,
-    listPublicationBookIds = true, listActiveFamilyRendIds = true,
+    listPublicationBookIds = true, listActiveFamilyRendIds = true, getFamilyGeneration = true,
     commitPublication = true, replacePublications = true,
     archiveRenditions = true, purgeArchivedRendition = true, publicationGen = true,
     saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
     applyLibraryRemoval = true, commitJobStep = true,
     getSearchHistory = true, setSearchHistory = true, getCacheEntry = true, putCacheEntry = true,
+    getCachedCatalogRevision = true,
 }
 
 local SCHEMA_SQL = [[
@@ -161,14 +162,21 @@ CREATE TABLE IF NOT EXISTS sync_base (
 );
 
 CREATE TABLE IF NOT EXISTS page_cache (
-    cache_key  TEXT PRIMARY KEY,
-    kind       TEXT NOT NULL,
-    book_id    TEXT,
-    value_json TEXT NOT NULL,
-    cached_at  INTEGER NOT NULL,
-    byte_size  INTEGER NOT NULL
+    cache_key        TEXT PRIMARY KEY,
+    kind             TEXT NOT NULL,
+    book_id          TEXT,
+    catalog_revision TEXT,
+    value_json       TEXT NOT NULL,
+    cached_at        INTEGER NOT NULL,
+    byte_size        INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_page_cache_kind ON page_cache(kind, cached_at);
+CREATE INDEX IF NOT EXISTS idx_page_cache_book ON page_cache(kind, book_id);
+
+CREATE TABLE IF NOT EXISTS family_generations (
+    family_key TEXT PRIMARY KEY,
+    gen        INTEGER NOT NULL DEFAULT 0
+);
 
 CREATE TABLE IF NOT EXISTS search_history (
     ordinal    INTEGER PRIMARY KEY,
@@ -584,6 +592,32 @@ function AccountDB:listActiveFamilyRendIds(book_id, kind, volume_key)
     local out = {}
     for i = 1, #rows do out[i] = rows[i][1] end
     return out
+end
+
+local function family_gen_key(book_id, kind, volume_key)
+    if kind == "offline_volume" and type(volume_key) == "string" and volume_key ~= "" then
+        return "vol:" .. tostring(book_id) .. ":" .. volume_key
+    elseif kind == "offline_book" then
+        return "book:" .. tostring(book_id)
+    end
+    return nil
+end
+
+-- Durable monotonic completion generation per replacement family (bumped on every successful
+-- family publication commit, including identical-rendition reuse).
+function AccountDB:getFamilyGeneration(book_id, kind, volume_key)
+    local fk = family_gen_key(book_id, kind, volume_key)
+    if not fk then return 0 end
+    local row, err = self.db:queryOne("SELECT gen FROM family_generations WHERE family_key = ?;", {fk})
+    if err then return nil, err end
+    return row and row[1] or 0
+end
+
+local function bump_family_gen(self, book_id, kind, volume_key)
+    local fk = family_gen_key(book_id, kind, volume_key)
+    if not fk then return true end
+    return self.db:run([[INSERT INTO family_generations(family_key, gen) VALUES (?, 1)
+        ON CONFLICT(family_key) DO UPDATE SET gen = gen + 1;]], fk)
 end
 
 local function pub_identity(record)
@@ -1006,6 +1040,14 @@ function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
         local preexisting
         local isolated_vkey
         if list and family_spec then
+            if family_spec.expected_gen ~= nil then
+                local cur_gen, ge = self:getFamilyGeneration(family_spec.book_id, family_spec.kind, family_spec.volume_key)
+                if cur_gen == nil then return nil, ge end
+                if cur_gen ~= family_spec.expected_gen then
+                    return nil, {code = "LIBRARY_CHANGED", retryable = false,
+                        message = "离线书库已变化，请重新发起下载"}
+                end
+            end
             local fwhere, fargs = family_query(family_spec)
             if fwhere then
                 local pe
@@ -1078,6 +1120,11 @@ function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
                 if not finfo then return nil, fe end
                 for _, p in ipairs(finfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
                 for _, p in ipairs(finfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
+            end
+            if family_spec then
+                local bok, be = bump_family_gen(self, family_spec.book_id, family_spec.kind,
+                    isolated_vkey or family_spec.volume_key)
+                if not bok then return nil, be end
             end
             return true, {deleted_paths = deleted_paths, archived_paths = archived_paths}
         end
@@ -1414,11 +1461,30 @@ end
 function AccountDB:putCache(cache_key, kind, value, book_id, cached_at)
     local raw, ee = JsonFast.encode(value)
     if not raw then return nil, ee end
+    local bid = book_id
+    if bid == nil and type(value) == "table" and value.book_id ~= nil then bid = value.book_id end
+    local cat_rev
+    if tostring(kind) == "detail" and type(value) == "table"
+        and type(value.catalog_revision) == "string" and value.catalog_revision ~= "" then
+        cat_rev = value.catalog_revision
+    end
     return self.db:run(
-        "INSERT OR REPLACE INTO page_cache(cache_key, kind, book_id, value_json, cached_at, byte_size) VALUES (?, ?, ?, ?, ?, ?);",
-        tostring(cache_key), tostring(kind), book_id and tostring(book_id) or nil,
+        "INSERT OR REPLACE INTO page_cache(cache_key, kind, book_id, catalog_revision, value_json, cached_at, byte_size) VALUES (?, ?, ?, ?, ?, ?, ?);",
+        tostring(cache_key), tostring(kind), bid and tostring(bid) or nil, cat_rev,
         raw, math.floor(cached_at or self.clock()), #raw
     )
+end
+
+-- Narrow scalar lookup of the latest cached detail catalog_revision for book_id (0 JSON decoding).
+function AccountDB:getCachedCatalogRevision(book_id)
+    local row, err = self.db:queryOne(
+        [[SELECT catalog_revision FROM page_cache
+          WHERE kind = 'detail' AND book_id = ?
+          ORDER BY cached_at DESC, rowid DESC LIMIT 1;]],
+        {tostring(book_id)}
+    )
+    if err then return nil, err end
+    return row and row[1] or nil
 end
 
 function AccountDB:getCache(cache_key)

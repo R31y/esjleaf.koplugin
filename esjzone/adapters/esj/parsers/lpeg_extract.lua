@@ -2,6 +2,7 @@
 -- Avoids building a 60k-node DOM tree, strips both <script> and <style>, uses
 -- quote-aware bounded tag scanning + O(1) text-range captures, enforces output
 -- limits across all returned fields, and rejects truncated target containers.
+local Hash = require("esjzone.infra.hash")
 local H = require("esjzone.adapters.esj.parsers.html")
 local Routes = require("esjzone.adapters.esj.routes")
 
@@ -991,7 +992,7 @@ function M.detail(source, id, limits)
     local status = detail_status or first_val(status_slots, 3)
     local latest_title = ep_slot and ep_slot.value or nil
     local summary_text = (desc_slot and desc_slot.value) or ""
-    local catalog_revision = H.digest(table.concat(catalog_digest_parts))
+    local catalog_revision = Hash.sha256(table.concat(catalog_digest_parts))
 
     -- Unconditional output-byte enforcement covering ALL returned string values (including empty catalogs).
     local output_bytes = #(tostring(id)) + #canonical_url + #title + #(cover_url or "")

@@ -252,17 +252,40 @@ local function wait_preloaded()
                                             -- P0-2 (Round 6): When the cached catalog drops the final chapter of an
                                             -- open offline volume (context.last == nil), a forward boundary turn must
                                             -- NOT fall back to context.first and jump backward!
-                                            local shrunk_book={book_id="777",title="Tiered Volume Book",
-                                                entries={vol_book.entries[1]}}
-                                            assert(store:putCacheEntry(host.app:cacheKey("detail","777"),"detail",shrunk_book,os.time()))
+                                            -- Catalog [1,3,4]: vol1's physical last chapter 2 is gone, so the old
+                                            -- `context.last or context.first` fallback would pick chapter 1 and
+                                            -- read its catalog neighbour (chapter 3). It must refuse instead.
                                             local vp_re=active()
+                                            local infos={}
+                                            local orig_info=vp_re.screens.info
+                                            vp_re.screens.info=function(s,msg,...) infos[#infos+1]=msg; return orig_info(s,msg,...) end
+                                            local orig_nb_read=vp_re.screens.read
+                                            local reads=0
+                                            vp_re.screens.read=function(...) reads=reads+1; return orig_nb_read(...) end
+                                            local shrunk_book={book_id="777",title="Tiered Volume Book",
+                                                entries={vol_book.entries[1],vol_book.entries[3],vol_book.entries[4]}}
+                                            assert(store:putCacheEntry(host.app:cacheKey("detail","777"),"detail",shrunk_book,os.time()))
                                             assert(vp_re:openNeighbor(1,true))
-                                            assert(vr_re.rolling:getLastProgress()==mid_xp,
-                                                "forward boundary turn with removed final chapter must not jump backward")
-                                            print("PASS forward boundary turn refuses backward jump when final catalog chapter disappeared")
-                                            complete=true
-                                            vr_re:onClose()
-                                            UIManager:quit(0)
+                                            assert(reads==0 and infos[#infos] and infos[#infos]:find("目录已变更",1,true),
+                                                "forward boundary turn with removed final chapter must refuse and notify")
+                                            -- Reordered catalog [2,1,3,4]: forward from vol1's physical end (chapter 2)
+                                            -- has catalog neighbour 1, which lies inside the open spine: refuse.
+                                            local reordered={book_id="777",title="Tiered Volume Book",
+                                                entries={vol_book.entries[2],vol_book.entries[1],vol_book.entries[3],vol_book.entries[4]}}
+                                            assert(store:putCacheEntry(host.app:cacheKey("detail","777"),"detail",reordered,os.time()))
+                                            local n_infos=#infos
+                                            assert(vp_re:openNeighbor(1,true))
+                                            later(0.3,function()
+                                                vp_re.screens.info,vp_re.screens.read=orig_info,orig_nb_read
+                                                assert(reads==0 and #infos==n_infos+1 and infos[#infos]:find("目录已变更",1,true),
+                                                    "reordered catalog boundary turn must refuse a neighbour inside the open spine")
+                                                assert(ReaderUI.instance==vr_re and vr_re.rolling:getLastProgress()==mid_xp,
+                                                    "reordered catalog boundary turn must not jump backward")
+                                                print("PASS boundary turns refuse removed-endpoint fallback and reordered in-spine neighbours")
+                                                complete=true
+                                                vr_re:onClose()
+                                                UIManager:quit(0)
+                                            end)
                                         end)
                                     end)
                                 end)

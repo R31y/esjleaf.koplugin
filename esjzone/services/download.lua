@@ -1,6 +1,5 @@
 local Epub = require("esjzone.infra.epub")
 local Packaging = require("esjzone.domain.packaging")
-local Util = require("esjzone.domain.util")
 local Download = {}
 Download.__index = Download
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
@@ -305,25 +304,57 @@ local function active_family_rend_ids(store, book_id, pub_kind, volume_key)
     return ids
 end
 
+-- Narrow scalar catalog revision check (0 JSON decoding, exact canonical book_id matching).
 local function check_catalog_fresh(store, book_id, catalog_revision, pub_kind)
-    if (pub_kind ~= "offline_volume" and pub_kind ~= "offline_book")
-        or type(store.getCacheEntry) ~= "function" then
-        return true
+    if pub_kind ~= "offline_volume" and pub_kind ~= "offline_book" then return true end
+    local latest_rev, ce
+    if type(store.getCachedCatalogRevision) == "function" then
+        latest_rev, ce = store:getCachedCatalogRevision(book_id)
+        if ce then return nil, ce end
+    elseif type(store.getCacheEntry) == "function" then
+        local cached
+        cached, ce = store:getCacheEntry("cache/detail/" .. tostring(book_id))
+        if ce then return nil, ce end
+        local latest = cached and cached.value
+        if type(latest) == "table" and tostring(latest.book_id) == tostring(book_id)
+            and type(latest.catalog_revision) == "string" and latest.catalog_revision ~= "" then
+            latest_rev = latest.catalog_revision
+        end
     end
-    local cached, ce = store:getCacheEntry("cache/detail/" .. Util.digest(book_id))
-    if ce then return nil, ce end
-    local latest = cached and cached.value
-    local latest_rev = type(latest) == "table" and type(latest.catalog_revision) == "string"
-        and latest.catalog_revision ~= "" and latest.catalog_revision or nil
-    if latest_rev and catalog_revision ~= latest_rev then
+    if type(latest_rev) == "string" and latest_rev ~= "" and catalog_revision ~= latest_rev then
         return failure("CATALOG_STALE", "目录已有更新，请刷新详情后再下载")
     end
     return true
 end
 
-local function rend_lists_equal(a, b)
-    if #a ~= #b then return false end
-    for i = 1, #a do if a[i] ~= b[i] then return false end end
+local function family_generation(store, book_id, pub_kind, volume_key)
+    if type(store.getFamilyGeneration) == "function" then
+        return store:getFamilyGeneration(book_id, pub_kind, volume_key)
+    end
+    return 0
+end
+
+local function check_family_fresh(store, book_id, pub_kind, volume_key, expected_gen, expected_rend_ids)
+    if pub_kind ~= "offline_volume" and pub_kind ~= "offline_book" then return true end
+    if expected_gen ~= nil then
+        local cur_gen, ge = family_generation(store, book_id, pub_kind, volume_key)
+        if cur_gen == nil then return nil, ge end
+        if cur_gen ~= expected_gen then
+            return failure("LIBRARY_CHANGED", "离线书库已变化，请重新发起下载")
+        end
+    end
+    if type(expected_rend_ids) == "table" then
+        local cur_ids, cie = active_family_rend_ids(store, book_id, pub_kind, volume_key)
+        if not cur_ids then return nil, cie end
+        if #cur_ids ~= #expected_rend_ids then
+            return failure("LIBRARY_CHANGED", "离线书库已变化，请重新发起下载")
+        end
+        for i = 1, #cur_ids do
+            if cur_ids[i] ~= expected_rend_ids[i] then
+                return failure("LIBRARY_CHANGED", "离线书库已变化，请重新发起下载")
+            end
+        end
+    end
     return true
 end
 
@@ -415,19 +446,21 @@ function Download:enqueue(selection, options)
         refresh_generation=refresh_generation+1
         job_id=dedup_id .. "-" .. refresh_generation
     end
-    -- Snapshot the currently active family rend_ids at enqueue time for replacement-capable kinds
-    -- (offline_volume / offline_book) so resuming an older FAILED job later cannot overwrite or
-    -- delete a newer completed download committed in the meantime.
-    local expected_family_rend_ids
+    -- Snapshot BOTH the active family rend_ids AND the durable monotonic family generation at
+    -- enqueue time so resuming an older FAILED job cannot overwrite a newer completed download
+    -- (even one that reused identical immutable EPUB rendition IDs).
+    local expected_family_rend_ids, expected_family_gen
     if pub_kind == "offline_volume" or pub_kind == "offline_book" then
-        local epe
+        local epe, ge
         expected_family_rend_ids, epe = active_family_rend_ids(self.store, selection.book.book_id, pub_kind, volume_key)
         if not expected_family_rend_ids then return nil, epe end
+        expected_family_gen, ge = family_generation(self.store, selection.book.book_id, pub_kind, volume_key)
+        if expected_family_gen == nil then return nil, ge end
     end
     local job = {job_id=job_id, book_id=tostring(selection.book.book_id), book=selection.book,account_key=self.account_key,
         dedup_id=dedup_id,refresh_generation=refresh_generation,refresh=options.refresh==true,
         pub_kind=pub_kind,volume_key=volume_key,volume_title=volume_title,pinned=options.pinned ~= false,
-        expected_family_rend_ids=expected_family_rend_ids,
+        expected_family_rend_ids=expected_family_rend_ids,expected_family_gen=expected_family_gen,
         selected_chapters=entries, catalog_revision=catalog_revision or Epub.digest(table.concat(ids, "\n")),
         completed={}, failed={}, blocked={}, state="QUEUED", image_policy=options.image_policy or "all"}
     local saved, e = self:_save(job)
@@ -468,6 +501,16 @@ function Download:resume(value)
             end
             return nil, fe
         end
+        local fam_ok, fme = check_family_fresh(self.store, job.book_id, job.pub_kind, job.volume_key,
+            job.expected_family_gen, job.expected_family_rend_ids)
+        if not fam_ok then
+            if fme and fme.code == "LIBRARY_CHANGED" then
+                job.state, job.last_error = "FAILED", "LIBRARY_CHANGED"
+                local saved, se = self:_save(job, {})
+                if not saved then return nil, se end
+            end
+            return nil, fme
+        end
         job.state = "QUEUED"; job.last_error = nil
     end
     return self:_save(job, {})
@@ -494,14 +537,14 @@ function Download:step(value, options)
             end
             return nil, fe
         end
-        if type(job.expected_family_rend_ids) == "table" then
-            local cur_ids, cie = active_family_rend_ids(self.store, job.book_id, job.pub_kind, job.volume_key)
-            if not cur_ids then return nil, cie end
-            if not rend_lists_equal(cur_ids, job.expected_family_rend_ids) then
-                job.state = "FAILED"
-                job.last_error = "LIBRARY_CHANGED"
+        local fam_ok, fme = check_family_fresh(self.store, job.book_id, job.pub_kind, job.volume_key,
+            job.expected_family_gen, job.expected_family_rend_ids)
+        if not fam_ok then
+            if fme and fme.code == "LIBRARY_CHANGED" then
+                job.state, job.last_error = "FAILED", "LIBRARY_CHANGED"
                 return job
             end
+            return nil, fme
         end
     end
     -- Chapters already marked complete are skipped without touching their files (O(1) each);
@@ -631,6 +674,7 @@ function Download:commitStep(job)
                     volume_key = job.volume_key,
                     incoming_chapters = incoming_chapters,
                     expected_rend_ids = job.expected_family_rend_ids,
+                    expected_gen = job.expected_family_gen,
                     keep_archived = function(old_path) return self:_shouldPreserve(old_path) end,
                 },
             }

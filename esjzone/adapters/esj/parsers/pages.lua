@@ -2,6 +2,7 @@ local H=require("esjzone.adapters.esj.parsers.html")
 local Routes=require("esjzone.adapters.esj.routes")
 local sha256=require("esjzone.adapters.esj.sha256")
 local LpegExtract=require("esjzone.adapters.esj.parsers.lpeg_extract")
+local Hash=require("esjzone.infra.hash")
 local P={}
 local function error_changed(message) return nil,{code="PARSE_CHANGED",message=message or "網站結構已改變，無法可靠解析"} end
 local function strip_label(text,label)
@@ -232,7 +233,7 @@ function P.detailDom(source,id)
         if text:find("取消",1,true) or text:find("已收藏",1,true) then result.is_favorite=true
         elseif text:find("收藏",1,true) then result.is_favorite=false end
     end
-    result.catalog_revision=H.digest(catalog:getcontent())
+    result.catalog_revision=Hash.sha256(catalog:getcontent())
     return result
 end
 function P.detail(source,id)

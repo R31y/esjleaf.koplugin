@@ -39,10 +39,18 @@ function M:getCacheEntry(key)
     local entry = self.cache and self.cache[key]
     return entry and Util.copy(entry) or nil
 end
-function M:putCacheEntry(key, _, value, fetched_at)
+function M:putCacheEntry(key, kind, value, fetched_at)
     self.cache = self.cache or {}
-    self.cache[key] = {value = Util.copy(value), fetched_at = fetched_at or self.clock()}
+    self.cache[key] = {value = Util.copy(value), fetched_at = fetched_at or self.clock(), kind = kind}
+    if kind == "detail" and type(value) == "table" and value.book_id ~= nil then
+        self.catalog_revisions = self.catalog_revisions or {}
+        local rev = type(value.catalog_revision) == "string" and value.catalog_revision ~= "" and value.catalog_revision or nil
+        self.catalog_revisions[tostring(value.book_id)] = rev
+    end
     return true
+end
+function M:getCachedCatalogRevision(book_id)
+    return self.catalog_revisions and self.catalog_revisions[tostring(book_id)] or nil
 end
 
 -- Progress, outbox and sync base
@@ -237,6 +245,19 @@ function M:listActiveFamilyRendIds(book_id, kind, volume_key)
     table.sort(out)
     return out
 end
+local function family_gen_key(book_id, kind, volume_key)
+    if kind == "offline_volume" and type(volume_key) == "string" and volume_key ~= "" then
+        return "vol:" .. tostring(book_id) .. ":" .. volume_key
+    elseif kind == "offline_book" then
+        return "book:" .. tostring(book_id)
+    end
+    return nil
+end
+function M:getFamilyGeneration(book_id, kind, volume_key)
+    local fk = family_gen_key(book_id, kind, volume_key)
+    if not fk then return 0 end
+    return self.family_gens and self.family_gens[fk] or 0
+end
 -- Same rules as AccountDB:commitPublication (Rendition.signature identity, observed-stale supersede).
 local function check_repeat(old, row, opts)
     local have = Rendition.signature(old)
@@ -407,6 +428,7 @@ end
 function M:commitJobStep(job, dirty, publication, opts)
     local jobs_before, pubs_before = Util.copy(self.jobs or {}), Util.copy(self.publications or {})
     local gen_before = self._pub_gen or 0
+    local fgens_before = Util.copy(self.family_gens or {})
     local list = publication and (publication.epub_path and {publication} or publication) or nil
     local family_spec = type(opts) == "table" and opts.reconcile_family or nil
     local preexisting_ids = {}
@@ -414,6 +436,13 @@ function M:commitJobStep(job, dirty, publication, opts)
     local family_related = true
     local isolated_vkey
     if list and family_spec then
+        if family_spec.expected_gen ~= nil then
+            local cur_gen = self:getFamilyGeneration(family_spec.book_id, family_spec.kind, family_spec.volume_key)
+            if cur_gen ~= family_spec.expected_gen then
+                return nil, {code = "LIBRARY_CHANGED", retryable = false,
+                    message = "离线书库已变化，请重新发起下载"}
+            end
+        end
         local incoming_ch = family_spec.incoming_chapters
         if family_spec.kind == "offline_volume" and type(incoming_ch) == "table" then
             family_related = false
@@ -514,10 +543,18 @@ function M:commitJobStep(job, dirty, publication, opts)
             sync_active_flags(self)
             bump_pub_gen(self)
         end
+        if ok and family_spec then
+            local target_vkey = isolated_vkey or family_spec.volume_key
+            local fk = family_gen_key(family_spec.book_id, family_spec.kind, target_vkey)
+            if fk then
+                self.family_gens = self.family_gens or {}
+                self.family_gens[fk] = (self.family_gens[fk] or 0) + 1
+            end
+        end
         info = {deleted_paths = deleted_paths, archived_paths = archived_paths}
     end
     if not ok then
-        self.jobs, self.publications, self._pub_gen = jobs_before, pubs_before, gen_before
+        self.jobs, self.publications, self._pub_gen, self.family_gens = jobs_before, pubs_before, gen_before, fgens_before
         return nil, e
     end
     return true, info

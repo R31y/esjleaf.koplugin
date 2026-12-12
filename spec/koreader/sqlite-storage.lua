@@ -889,8 +889,9 @@ end)()
     local p95_2 = new_j.publications[2].epub_path
     -- Now resume the stale old FAILED job: preflight rejects it as FAILED / LIBRARY_CHANGED,
     -- leaves no orphan EPUB, and does not block subsequent downloads with BOOK_BUSY!
-    assert(d95:resume(old_j))
-    old_j = assert(d95:step(old_j))
+    local rs_ok, rs_err = d95:resume(old_j)
+    assert(rs_ok == nil and rs_err and rs_err.code == "LIBRARY_CHANGED", "resume rejects a stale family")
+    old_j = assert(store:getDownloadJob(old_j.job_id))
     assert(old_j.state == "FAILED" and old_j.last_error == "LIBRARY_CHANGED",
         "stale resumed job preflight fails cleanly: " .. tostring(old_j.state) .. "/" .. tostring(old_j.last_error))
     assert(d95:commitStep(old_j))
@@ -914,7 +915,8 @@ end)()
     race_j.expected_family_rend_ids = {"rend:stale-other"}
     local race_ok, race_err = d95:commitStep(race_j)
     assert(race_ok == nil and race_err and race_err.code == "LIBRARY_CHANGED")
-    if was_newly_built then assert(not Epub.exists(rejected_epub), "newly built rejected EPUB must be unlinked") end
+    assert(was_newly_built, "fixture must build a new EPUB before rejection")
+    assert(not Epub.exists(rejected_epub), "newly built rejected EPUB must be unlinked")
     local reloaded_race = assert(store:getDownloadJob(race_j.job_id))
     assert(reloaded_race.state == "FAILED" and reloaded_race.last_error == "LIBRARY_CHANGED",
         "transactional LIBRARY_CHANGED persists terminal FAILED state")
@@ -962,6 +964,56 @@ end)()
         "resuming stale contracted job must fail with CATALOG_STALE")
     assert(#assert(store:listPublications("96")) == 2 and r96:resolveChapter(b96_v2, e96_2.chapter_key) ~= nil,
         "chapter 2 survives stale contraction resume")
+    local reloaded_96 = assert(store:getDownloadJob(j96_stale.job_id))
+    assert(reloaded_96.state == "FAILED" and reloaded_96.last_error == "CATALOG_STALE",
+        "catalog-stale resume persists terminal FAILED/CATALOG_STALE")
+
+    -- 16. Same catalog, same rendition IDs, newer completion: [A1,B1] active -> update fetches A2 and
+    -- fails on B -> fresh update with A1 reuses the identical EPUB -> resuming the reloaded A2 job
+    -- is rejected by the durable family generation; the A1 EPUB stays active.
+    local b97 = {book_id = "97", title = "GenGuard"}
+    local e97_a = {kind = "chapter", chapter_key = "/f/97/a.html", title = "GA"}
+    local e97_b = {kind = "chapter", chapter_key = "/f/97/b.html", title = "GB"}
+    local a_body, fail_b = "A-one", false
+    local r97 = Reading.new{root = fam_root, store = store, client = {chapter = function(_, entry)
+        if entry.chapter_key == e97_b.chapter_key and fail_b then
+            return nil, {code = "EMPTY_CHAPTER", message = "fail", retryable = false}
+        end
+        local body = entry.chapter_key == e97_a.chapter_key and a_body or "B-one"
+        return {xhtml = "<p>" .. body .. "</p>", asset_refs = {}, completeness = "complete"}
+    end}}
+    local d97 = Download.new{store = store, reading = r97, account_key = "acct-j",
+        limits = {max_chapters = 10, max_xhtml_bytes = 1024 * 1024, max_asset_bytes = 1024 * 1024}}
+    local function run97(j)
+        local guard = 0
+        while j.state ~= "READY" and j.state ~= "FAILED" do
+            j = assert(d97:step(j)); assert(d97:commitStep(j))
+            guard = guard + 1; assert(guard < 20)
+        end
+        return j
+    end
+    local j97 = run97(assert(d97:enqueue({book = b97, entries = {e97_a, e97_b}}, {pub_kind = "offline_book", pinned = true})))
+    assert(j97.state == "READY")
+    local good_path = j97.publication.epub_path
+    local rids97 = assert(store:listActiveFamilyRendIds("97", "offline_book"))
+    a_body, fail_b = "A-two", true
+    local j97_stale = run97(assert(d97:enqueue({book = b97, entries = {e97_a, e97_b}},
+        {pub_kind = "offline_book", pinned = true, refresh = true})))
+    assert(j97_stale.state == "FAILED" and j97_stale.completed[e97_a.chapter_key], "A2 fetched, B failed")
+    a_body, fail_b = "A-one", false
+    local j97_new = run97(assert(d97:enqueue({book = b97, entries = {e97_a, e97_b}},
+        {pub_kind = "offline_book", pinned = true, refresh = true})))
+    assert(j97_new.state == "READY" and j97_new.publication.epub_path == good_path, "refresh reused the identical EPUB")
+    local rids97_after = assert(store:listActiveFamilyRendIds("97", "offline_book"))
+    assert(#rids97_after == #rids97 and rids97_after[1] == rids97[1], "rendition IDs unchanged")
+    local stale97 = assert(store:getDownloadJob(j97_stale.job_id))
+    local g_ok, g_err = d97:resume(stale97)
+    assert(g_ok == nil and g_err and g_err.code == "LIBRARY_CHANGED",
+        "resuming an older job after a newer identical-rendition completion must fail: " .. tostring(g_err and g_err.code))
+    assert(assert(store:getDownloadJob(j97_stale.job_id)).state == "FAILED")
+    local active97 = assert(store:listPublications("97"))
+    assert(#active97 == 1 and active97[1].epub_path == good_path and Epub.exists(good_path),
+        "newer A1 EPUB stays active")
     store:close()
 end)()
 
