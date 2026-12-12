@@ -354,6 +354,11 @@ function Screens:libraryView(options)
             if view and not view.closed then options.on_refresh(view) end end}
     end
     options.on_hold=options.on_hold or function(book) self:bookMenu(book,view,tab) end
+    -- After a restored (possibly longer) list: the note counts what is actually loaded.
+    if options.filters then options.filter_note="已加载 "..#(options.books or {}).." 本" end
+    -- The widget is built from this table: it must not keep the replaced results alive.
+    local replace=options.replace
+    options.replace=nil
     if options.nav then options.actions=self:rootActions(options.actions) end
     if not shelf then options.caption=options.caption or options.subtitle end
     options.on_select=options.on_select or function(book) self:detail(book) end
@@ -395,7 +400,7 @@ function Screens:libraryView(options)
     if options.nav then return self:showRoot(view) end
     self:showWindow(view)
     -- A results page for new filters replaces the previous one only once it is shown.
-    if options.replace and not options.replace.closed then options.replace:close() end
+    if replace and not replace.closed then replace:close() end
     return view
 end
 function Screens:home()
@@ -525,7 +530,6 @@ function Screens:books(title,page,on_next,options)
         end
     end
     options.books=books
-    if options.filters then options.filter_note="已加载 "..#books.." 本" end
     self:rememberCovers(books)
     options.page=options.initial_page or 1
     options.empty_title=options.empty_title or "没有找到作品"
@@ -546,7 +550,24 @@ function Screens:books(title,page,on_next,options)
     local target=self.extending
     self.extending,self.extending_quiet=nil,nil
     if target and not target.closed then
-        target.on_next,target.fetched_at=options.on_next,options.fetched_at
+        -- A refresh that fell back to cached data keeps the open (possibly longer) list.
+        if options.refresh and notice then
+            notice.callback=options.on_refresh and function() options.on_refresh(target) end
+            target:setNotice(notice)
+            return target
+        end
+        -- A successful refresh keeps the website pages loaded after page one, so the reader
+        -- stays where they were; the next prefetch fills in from the fresh cursor.
+        if options.refresh then
+            target:setNotice(nil)
+            local fresh={}
+            for _,book in ipairs(books) do fresh[book.book_id or book.canonical_url or book.title]=true end
+            for _,book in ipairs(target.books or {}) do
+                local id=book.book_id or book.canonical_url or book.title
+                if not fresh[id] then books[#books+1]=book; fresh[id]=true end
+            end
+        end
+        target.on_next,target.fetched_at,target.total_books=options.on_next,options.fetched_at,options.total_books
         -- Shelves are deliberately captionless; only views that show a caption update it.
         if target.caption then target:setCaption(options.caption) end
         if target.filters then target:setFilterNote("已加载 "..#books.." 本") end
@@ -571,7 +592,7 @@ function Screens:bookList(kind,cursor,previous_books,initial_page,refresh)
         self.extending=view
         return self:books(kind=="favorites" and "我的收藏" or "网站观看记录",page,function(next_cursor,books,next_page)
             self:bookList(kind,next_cursor,books,next_page)
-        end,{tab=kind,title="书架",previous_books=previous_books,initial_page=initial_page,
+        end,{tab=kind,title="书架",previous_books=previous_books,initial_page=initial_page,refresh=refresh,
             state_key=kind,restore_state=not refresh and not cursor,
             actions={self:searchAction()},
             on_refresh=function(v) self:refreshShelf(kind,v) end,
@@ -645,12 +666,12 @@ end
 -- shown as a card on the first shelf page. Read errors only hide the card.
 function Screens:continueLead()
     local store=self.app:accountStore()
-    if not store or not store.listProgress then return nil end
-    local list=store:listProgress()
+    if not store or not store.listRecentProgress then return nil end
+    local list=store:listRecentProgress(3)
     if not list then return nil end
     local Packaging=require("esjzone.domain.packaging")
     local Epub=require("esjzone.infra.epub")
-    for i=1,math.min(#list,3) do
+    for i=1,#list do
         local p=list[i]
         local pubs=store:listPublications(p.book_id)
         local pub=pubs and p.chapter_key and Packaging.choosePublication(pubs,p.chapter_key,{
@@ -853,7 +874,7 @@ function Screens:list(opts,cursor,previous_books,initial_page,refresh)
              state_key="list:"..opts.category..":"..opts.sort,restore_state=not refresh and not cursor,
              actions={self:searchAction()},
              on_refresh=function(v) self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end,
-             previous_books=previous_books,initial_page=initial_page})
+             refresh=refresh,previous_books=previous_books,initial_page=initial_page})
     end,{target=target,quiet=quiet,refresh=refresh,on_failure=target and refresh and function(_,v)
         v:setNotice{text="刷新失败，显示的是之前的内容",callback=function()
             v:setNotice(nil); self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end}

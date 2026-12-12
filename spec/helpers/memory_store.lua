@@ -71,6 +71,17 @@ function M:saveProgress(progress, outbox)
     return true
 end
 function M:listProgressBookIds() return sorted_ids(self.progress) end
+function M:listRecentProgress(limit)
+    local list = {}
+    for _, p in pairs(self.progress) do list[#list+1] = p end
+    table.sort(list, function(a, b)
+        if (a.updated_at or 0) ~= (b.updated_at or 0) then return (a.updated_at or 0) > (b.updated_at or 0) end
+        return (a.local_seq or 0) > (b.local_seq or 0)
+    end)
+    local out = {}
+    for i = 1, math.min(#list, limit or 1) do out[i] = list[i] end
+    return out
+end
 
 function M:getOutbox(book_id)
     local o = self.outbox[tostring(book_id)]

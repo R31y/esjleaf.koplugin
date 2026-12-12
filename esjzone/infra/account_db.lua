@@ -15,7 +15,7 @@ AccountDB.SCHEMA_VERSION = 1
 
 -- Typed methods callable directly on an account SqlStore (see infra/sql_store.lua).
 AccountDB.STORE_METHODS = {
-    getProgress = true, saveProgress = true, listProgressBookIds = true, recordReading = true,
+    getProgress = true, saveProgress = true, listProgressBookIds = true, listRecentProgress = true, recordReading = true,
     getOutbox = true, saveOutbox = true, clearOutbox = true, listOutboxBookIds = true,
     getSyncBase = true, saveSyncBase = true, saveSyncBaseIfIdle = true, confirmSync = true,
     getChapterBlob = true, upsertChapterBlob = true,
@@ -1299,6 +1299,21 @@ function AccountDB:listProgress()
             chapter_fraction = r[8], spine_index = r[9], source_url = r[10],
             local_seq = r[11], updated_at = r[12],
         }
+    end
+    return out
+end
+
+-- The most recently saved breakpoints, newest first (the shelf's continue card reads a few).
+function AccountDB:listRecentProgress(limit)
+    local rows, err = self.db:queryAll(
+        [[SELECT book_id, chapter_key, rend_id, publication_rev, updated_at
+          FROM progress ORDER BY updated_at DESC, local_seq DESC LIMIT ?;]], {math.max(1, math.floor(tonumber(limit) or 1))}
+    )
+    if not rows then return nil, err end
+    local out = {}
+    for i = 1, #rows do
+        local r = rows[i]
+        out[i] = {book_id = r[1], chapter_key = r[2], rend_id = r[3], publication_revision = r[4], updated_at = r[5]}
     end
     return out
 end

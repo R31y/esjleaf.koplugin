@@ -23,6 +23,16 @@ local Library = Shell:extend{__esj_library=true, name="esjzone_library", page_si
 function Library:init()
     self.books = self.books or {}
     Shell.init(self)
+    -- Reopened lists (local shelf refresh) start on the page of the book that was shown first.
+    if self.anchor then
+        for n, book in ipairs(self.books) do
+            if book.book_id == self.anchor then
+                local page = math.ceil(n / self.page_size)
+                if page ~= self.page then self.page = page; self:rebuild() end
+                break
+            end
+        end
+    end
 end
 -- While more website pages exist, only full screens are shown; the remainder waits
 -- for the next page so no screen is ever half empty.
@@ -165,7 +175,8 @@ end
 function Library:updateBooks(books, anchor)
     if self.closed then return false end
     local before = self._viewport and self:_pageSignature()
-    local first = anchor or (self:visibleBooks()[1] or {}).book_id
+    local shown = self:visibleBooks()
+    local first = anchor or (shown[1] or {}).book_id
     self.books = books or {}
     if self.advance_pending then
         self.advance_pending = nil
@@ -176,8 +187,15 @@ function Library:updateBooks(books, anchor)
         end
     end
     self.page = math.max(1, math.min(self.page, self:pageCount()))
-    if before and before == self:_pageSignature() then self:refreshPager()
-    else self:refreshBody() end
+    -- Mounted cards keep closures over their book tables: the pager-only path needs the very same
+    -- records on screen (an append), not merely equal-looking ones (a refresh).
+    local same = before ~= nil and before == self:_pageSignature()
+    if same then
+        local now = self:visibleBooks()
+        same = #now == #shown
+        for i = 1, #now do if now[i] ~= shown[i] then same = false; break end end
+    end
+    if same then self:refreshPager() else self:refreshBody() end
     self:queueCovers()
     return true
 end

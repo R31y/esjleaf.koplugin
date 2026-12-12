@@ -117,6 +117,21 @@ do
     for _, b in ipairs(longer) do shifted[#shifted+1] = b end
     lib:updateBooks(shifted); paint()
     assert(lib:visibleBooks()[1].book_id == first and lib.page == 3, "the first visible book left the screen")
+    -- A refresh returns new records that look the same (title, last viewed, cover, badge) but
+    -- carry a newer chapter: the mounted cards must act on the new records.
+    local held
+    lib.on_hold = function(book) held = book end
+    local renewed = {}
+    for i, b in ipairs(shifted) do
+        renewed[i] = {book_id = b.book_id, title = b.title, last_viewed_title = "第 1 话", latest_title = "第 10 话"}
+    end
+    for _, b in ipairs(shifted) do b.last_viewed_title = "第 1 话"; b.latest_title = "第 9 话" end
+    lib:refreshBody(); paint()
+    body = lib.body_generation
+    lib:updateBooks(renewed); paint()
+    assert(lib.body_generation ~= body, "replacement records kept the old cards")
+    lib.cells[1].hold_callback()
+    assert(held and held.latest_title == "第 10 话", "a mounted card acts on the replaced record")
     lib:close(); paint()
     print("PASS prefetch repaints only the pager; list replacement keeps the first visible book")
 end
@@ -136,6 +151,17 @@ do
     assert(lib:goToPage(2) and lib.page == 2 and lib.render_generation == chrome, "jump rebuilt the chrome")
     assert(lib:goToPage(999) and lib.page == lib:pageCount(), "jump is not clamped")
     lib:close(); paint()
+    local rows = {}
+    for i = 1, 80 do rows[i] = {text = "行 " .. i, callback = function() end} end
+    local tracked_screens = Screens.new{app = {}}
+    local menu = tracked_screens:menu("目录", rows)
+    paint(); tap(menu.pager_jump)
+    local jump = top()
+    assert(jump ~= menu and jump.getInputText, "jump dialog did not open")
+    tracked_screens:exit(); paint()
+    for _, entry in ipairs(UIManager._window_stack) do
+        assert(entry.widget ~= jump and entry.widget ~= menu, "exit left the jump dialog open")
+    end
     print("PASS page number opens a tracked jump dialog; jumps are clamped and keep the chrome")
 end
 
@@ -159,6 +185,21 @@ do
     print("PASS notice strip appears once, updates in place, runs its action and disappears")
 end
 
+-- 2b. The continue card through the production account store (typed SqlStore methods).
+do
+    local real = App.accountStoreFor(evidence .. "/lead", "acct-lead")
+    local path = evidence .. "/lead-7.epub"
+    local fh = assert(io.open(path, "wb")); fh:write("synthetic"); fh:close()
+    assert(real:commitPublication({book_id = "7", revision = "rev-7", epub_path = path, title = "合成作品 7", book_title = "合成作品 7",
+        author = "A", entries = {{chapter_key = "/forum/7/3.html", title = "第 3 章 旅途", href = "c1.xhtml",
+            content_revision = "cr1", spine_index = 1}}}))
+    assert(real:saveProgress({book_id = "7", chapter_key = "/forum/7/3.html", local_seq = 1}))
+    local lead_screens = Screens.new{app = {store = App.globalStore(evidence), accountStore = function() return real end}}
+    local lead = assert(lead_screens:continueLead(), "no continue card with the production store")
+    assert(lead.title == "继续阅读 · 合成作品 7" and lead.subtitle == "第 3 章 旅途 · 本机离线", "lead: " .. lead.subtitle)
+    print("PASS continue card reads the production account store (bounded recent progress)")
+end
+
 -- Synthetic app around real SQLite stores: scripted network results, local progress and EPUB.
 local global = App.globalStore(evidence)
 local epub_path = evidence .. "/continue.epub"
@@ -166,7 +207,7 @@ local f = assert(io.open(epub_path, "wb")); f:write("synthetic"); f:close()
 local progress = {book_id = "7", chapter_key = "/forum/7/3.html", rend_id = "r7"}
 local account_store = {
     getProgress = function(_, id) return id == "7" and progress or nil end,
-    listProgress = function() return {progress} end,
+    listRecentProgress = function() return {progress} end,
     listPublications = function(_, id)
         if id ~= "7" then return {} end
         return {{book_id = "7", rend_id = "r7", epub_path = epub_path, book_title = "合成作品 7",
@@ -226,6 +267,22 @@ do
     local still = false
     for _, b in ipairs(view:visibleBooks()) do if b.book_id == first then still = true end end
     assert(#view.books == 21 and still, "retry lost the reading position")
+    -- Website pages loaded after page one survive a refresh, offline or online.
+    local longer = {}
+    for i, b in ipairs(view.books) do longer[i] = b end
+    for i = 1, 40 do longer[#longer+1] = {book_id = "more" .. i, title = "后续 " .. i} end
+    view:updateBooks(longer); view:goToPage(view:pageCount()); paint()
+    local last = view:visibleBooks()[1].book_id
+    -- The cached first page differs from the open list: an offline fallback must not touch it.
+    results.favorites = {{items = books_list(5, "cached"), fetched_at = os.time() - 7200, cache_state = "offline"}}
+    view.action_buttons.refresh.callback(); paint()
+    assert(#view.books == #longer and view.books[1] == longer[1] and view.notice and view.notice.text == "离线快照 · 更新于 2 小时前",
+        "an offline refresh replaced the longer list")
+    results.favorites = {{items = books_list(20), fetched_at = os.time()}}
+    view.action_buttons.refresh.callback(); paint()
+    local kept = false
+    for _, b in ipairs(view:visibleBooks()) do if b.book_id == last then kept = true end end
+    assert(view.notice == nil and #view.books >= #longer and kept, "a refresh dropped the loaded pages")
     screens:exit(); paint()
     assert(not screens:hasOpenWindows(), "exit left browsing windows")
     screens.exiting = false
@@ -310,6 +367,10 @@ do
     assert(sheet.buttons and sheet.buttons[1][1].text == "✓ 全部类型", "category sheet lacks the current choice")
     sheet.buttons[2][1].callback(); paint()
     assert(screens.library ~= view and screens.library.filters[1].text == "日轻", "choosing a category did not show it")
+    local listed = screens.library
+    listed:setNotice{text = "离线快照 · 更新于 2 小时前", callback = function() end}
+    listed.action_buttons.refresh.callback(); paint()
+    assert(screens.library == listed and listed.notice == nil, "a successful category refresh kept the offline notice")
     -- Deferred network: choose 原创 then 韩轻; the 原创 response arrives last and is dropped.
     local tasks = {}
     local sync_task = screens.task
@@ -352,6 +413,7 @@ do
     results_view.filters[2].callback(); paint()
     top().buttons[3][1].callback(); paint()
     assert(results_view.closed and top() ~= results_view and top().filters[2].text == "最高评分", "a new filter did not replace the results")
+    assert(top().replace == nil, "new results keep the replaced view alive")
     -- A slower response for an earlier query never opens on top of a newer one.
     local tasks = {}
     local sync_task = screens.task

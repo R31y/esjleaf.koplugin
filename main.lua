@@ -465,7 +465,7 @@ function ESJ:bindScreens()
         if not job then return screens:error(err) end
         self:runDownload(job)
     end
-    screens.localLibrary=function()
+    screens.localLibrary=function(_,anchor)
         local services,e=self:services(); if not services then return screens:error(e) end
         local pubs,err=services.store:listPublications(); if not pubs then return screens:error(err) end
         local books,by_id={},{}
@@ -483,7 +483,8 @@ function ESJ:bindScreens()
             end
         end
         for _,book in ipairs(books) do book.meta="已下载 "..book.chapters.." 章"; book.seen=nil end
-        screens:libraryView{tab="local",books=books,on_refresh=function() screens:localLibrary() end,
+        screens:libraryView{tab="local",books=books,anchor=anchor,
+            on_refresh=function(v) screens:localLibrary((v:visibleBooks()[1] or {}).book_id) end,
             empty_title="还没有下载小说",empty_text="在作品详情中下载章节，即可在这里离线阅读。",
             on_select=function(book) screens:detail(book,function() screens:downloadedChapters(book) end) end}
     end
@@ -512,7 +513,7 @@ function ESJ:bindScreens()
     screens.manageDownloads=function(_,books)
         local services,e=self:services(); if not services then return screens:error(e) end
         screens:pickDownloads(books,function(selected,count,view)
-            UIManager:show(require("ui/widget/confirmbox"):new{text="删除选中的 "..count.." 章下载？未选章节和阅读进度会保留。",
+            screens:showWindow(require("ui/widget/confirmbox"):new{text="删除选中的 "..count.." 章下载？未选章节和阅读进度会保留。",
                 ok_text="删除",ok_callback=function()
                     screens:task(function()
                         local active,ae=self:guardContext(services.context); if not active then return screens:error(ae) end
@@ -633,7 +634,7 @@ function ESJ:bindScreens()
                 local ok,re=services.download:retain(function(j) return j.job_id~=job.job_id end); if not ok then return screens:error(re) end
                 view:close(); screens:jobs()
             end)}}}
-        UIManager:show(view)
+        screens:showWindow(view)
     end
     screens.jobs=function()
         local services,e=self:services(); if not services then return screens:error(e) end
@@ -653,7 +654,7 @@ function ESJ:bindScreens()
                 screens:jobs()
             end)}} or nil}
         screens.jobs_view=view
-        UIManager:show(view)
+        screens:showWindow(view)
     end
     screens.continueRemote=function(_,book)
         screens:task(function()
