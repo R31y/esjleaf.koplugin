@@ -1,5 +1,6 @@
 -- Pure rules for tiered EPUB packaging, volume grouping, capacity slicing, and chapter resolution.
 -- Kept free of SQLite/KOReader so every edge case is unit-testable directly.
+local Hash = require("esjzone.infra.hash")
 local Packaging = {}
 
 local MIB = 1024 * 1024
@@ -110,10 +111,64 @@ function Packaging.matchDownloadedVolumes(publications, volumes)
                 raw_volume_id = vol.raw_volume_id,
                 volume_title = vol.volume_title,
                 entries = vol.entries,
+                matched = true,
             }
         end
     end
     return matched
+end
+
+-- Resolve safe volume_keys for ALL catalog volumes against existing downloaded offline_volume
+-- publications (used by both the volume picker and updateDownloaded).
+-- - Unambiguously matched volumes inherit their downloaded family's stored volume_key (matched=true).
+-- - Unmatched volumes whose proposed key is already occupied (e.g. a 50/50 split starting at the
+--   same first chapter, or a reorganized ungrouped "default" bucket) receive a distinct deterministic
+--   key derived from their chapter set so selecting them can never collide with or delete an
+--   existing downloaded volume family.
+function Packaging.resolveVolumeTargets(publications, volumes)
+    local occupied = {}
+    for _, pub in ipairs(publications or {}) do
+        if not pub.archived and pub.kind == "offline_volume"
+            and type(pub.volume_key) == "string" and pub.volume_key ~= "" then
+            occupied[pub.volume_key] = true
+        end
+    end
+    local matched = Packaging.matchDownloadedVolumes(publications, volumes)
+    local matched_by_entries = {}
+    for _, m in ipairs(matched) do matched_by_entries[m.entries] = m end
+    local used_keys = {}
+    for k in pairs(occupied) do used_keys[k] = true end
+    local resolved = {}
+    for _, vol in ipairs(volumes or {}) do
+        local m = matched_by_entries[vol.entries]
+        if m then
+            resolved[#resolved + 1] = m
+        else
+            local key = vol.volume_key
+            if not key or key == "" or used_keys[key] then
+                local keys = {}
+                for i, entry in ipairs(vol.entries or {}) do
+                    keys[i] = tostring(entry.chapter_key or i)
+                end
+                local base = "volset:" .. Hash.sha256(table.concat(keys, "\n")):sub(1, 24)
+                key = base
+                local n = 2
+                while used_keys[key] do
+                    key = base .. ":" .. n
+                    n = n + 1
+                end
+            end
+            used_keys[key] = true
+            resolved[#resolved + 1] = {
+                volume_key = key,
+                raw_volume_id = vol.raw_volume_id,
+                volume_title = vol.volume_title,
+                entries = vol.entries,
+                matched = false,
+            }
+        end
+    end
+    return resolved
 end
 
 -- Partition ordered items into consecutive slices respecting limits:

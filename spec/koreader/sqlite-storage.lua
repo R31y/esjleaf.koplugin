@@ -819,6 +819,50 @@ end)()
     })
     assert(ok_vc and #vc_info.deleted_paths == 1 and vc_info.deleted_paths[1] == vp3.epub_path)
     assert(#assert(store:listPublications("93")) == 2, "3->2 SQLite volume contraction removed disjoint slice 3")
+
+    -- 13. Three-generation zero-overlap collision -> update regression on real SQLite:
+    -- Gen 1: [A,B] in "default"; Gen 2: unrelated [X,Y] collides on "default" -> isolated onto its
+    -- own family while [A,B] stays active; Gen 3: [X,Y] updates to [X,Y,Z] -> [A,B] stays untouched!
+    local g_ab = {book_id = "94", revision = "ab", epub_path = fam_root .. "/publications/g-ab.epub", title = "AB",
+        kind = "offline_volume", volume_key = "default", pinned = true,
+        entries = {{chapter_key = "/f/94/a.html", title = "A", href = "c1.xhtml", spine_index = 1},
+            {chapter_key = "/f/94/b.html", title = "B", href = "c2.xhtml", spine_index = 2}}}
+    local g_xy = {book_id = "94", revision = "xy", epub_path = fam_root .. "/publications/g-xy.epub", title = "XY",
+        kind = "offline_volume", volume_key = "default", pinned = true,
+        entries = {{chapter_key = "/f/94/x.html", title = "X", href = "c1.xhtml", spine_index = 1},
+            {chapter_key = "/f/94/y.html", title = "Y", href = "c2.xhtml", spine_index = 2}}}
+    local g_job = {job_id = "gj-94", book_id = "94", book = {book_id = "94", title = "G"}, account_key = "acct-j",
+        pub_kind = "offline_volume", volume_key = "default", selected_chapters = {}, completed = {}, failed = {}, state = "READY"}
+    assert(store:saveDownloadJob(g_job))
+    assert(store:commitJobStep(g_job, {}, {g_ab}, {
+        reconcile_family = {book_id = "94", kind = "offline_volume", volume_key = "default",
+            incoming_chapters = {["/f/94/a.html"] = true, ["/f/94/b.html"] = true}, keep_archived = function() return false end},
+    }))
+    local ok_g2, g2_info = store:commitJobStep(g_job, {}, {g_xy}, {
+        reconcile_family = {book_id = "94", kind = "offline_volume", volume_key = "default",
+            incoming_chapters = {["/f/94/x.html"] = true, ["/f/94/y.html"] = true}, keep_archived = function() return false end},
+    })
+    assert(ok_g2 and #g2_info.deleted_paths == 0 and #g2_info.archived_paths == 0)
+    local after_g2 = assert(store:listPublications("94"))
+    assert(#after_g2 == 2)
+    local ab_row = assert(store:findPublicationByPath(g_ab.epub_path))
+    local xy_row = assert(store:findPublicationByPath(g_xy.epub_path))
+    assert(ab_row.is_active == true and xy_row.is_active == true and ab_row.volume_key ~= xy_row.volume_key,
+        "zero-overlap collision isolates [X,Y] onto its own volume_key while keeping [A,B] active")
+    -- Gen 3: update [X,Y] -> [X,Y,Z] using xy_row.volume_key; [A,B] must stay untouched!
+    local g_xyz = {book_id = "94", revision = "xyz", epub_path = fam_root .. "/publications/g-xyz.epub", title = "XYZ",
+        kind = "offline_volume", volume_key = xy_row.volume_key, pinned = true,
+        entries = {{chapter_key = "/f/94/x.html", title = "X", href = "c1.xhtml", spine_index = 1},
+            {chapter_key = "/f/94/y.html", title = "Y", href = "c2.xhtml", spine_index = 2},
+            {chapter_key = "/f/94/z.html", title = "Z", href = "c3.xhtml", spine_index = 3}}}
+    local ok_g3, g3_info = store:commitJobStep(g_job, {}, {g_xyz}, {
+        reconcile_family = {book_id = "94", kind = "offline_volume", volume_key = xy_row.volume_key,
+            incoming_chapters = {["/f/94/x.html"] = true, ["/f/94/y.html"] = true, ["/f/94/z.html"] = true},
+            keep_archived = function() return false end},
+    })
+    assert(ok_g3 and #g3_info.deleted_paths == 1 and g3_info.deleted_paths[1] == g_xy.epub_path,
+        "Gen 3 update deletes only [X,Y], never [A,B]")
+    assert(assert(store:findPublicationByPath(g_ab.epub_path)).is_active == true, "[A,B] survives Gen 3 update")
     store:close()
 end)()
 

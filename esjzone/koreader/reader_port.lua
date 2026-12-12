@@ -370,12 +370,19 @@ function ReaderPort:_queueCandidate(ui, xp)
     local position = self:_position(ui, xp)
     if not position then return end
     self.candidate = position
+    self._deferred_dwell = nil
     if self.dwell_timer then self.unschedule(self.dwell_timer) end
     local generation = self.generation
     self.dwell_timer = function()
         self.dwell_timer = nil
         if generation ~= self.generation or self.suspended or self.suppressed or not ui.document
-            or not is_reader_visible(ui) or self:_xpointer(ui) ~= xp then return end
+            or self:_xpointer(ui) ~= xp then return end
+        if not is_reader_visible(ui) then
+            -- Covered by a fullscreen overlay at expiry: remember candidate and rearm a fresh dwell
+            -- once uncovered (onUncovered) without polling.
+            self._deferred_dwell = {generation = generation, xp = xp}
+            return
+        end
         local saved, e = self:save(ui)
         if saved and self.last_intent_chapter ~= saved.chapter_key then
             -- Mark the chapter delivered only once the intent was durably recorded, so a failed
@@ -388,6 +395,17 @@ function ReaderPort:_queueCandidate(ui, xp)
         elseif not saved then self.last_error = e end
     end
     self.schedule(self.dwell_interval, self.dwell_timer)
+end
+-- Rearm a single full foreground dwell if a pending candidate was deferred while covered.
+function ReaderPort:onUncovered()
+    local pending = self._deferred_dwell
+    if not pending or self.suspended or self.suppressed or not self.ui or not self.ui.document then return end
+    if pending.generation ~= self.generation then self._deferred_dwell = nil; return end
+    if not is_reader_visible(self.ui) then return end
+    self._deferred_dwell = nil
+    if self:_xpointer(self.ui) == pending.xp then
+        self:_queueCandidate(self.ui, pending.xp)
+    end
 end
 function ReaderPort:observe(ui, event)
     if event == "ReaderReady" then return self:attach(ui) end
@@ -496,6 +514,7 @@ end
 function ReaderPort:suspend()
     self:_cancelTimers()
     self.generation = self.generation + 1
+    self._deferred_dwell = nil
     self.suspended = true
 end
 return ReaderPort

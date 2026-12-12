@@ -315,12 +315,18 @@ function Reading:_package(book, options, chapters, assets, revisions, fresh, cov
                 end
             end
             if spine_ok then
-                existing_by_path.fresh = fresh
+                -- Return a normalized active copy so serialized READY jobs do not retain stale
+                -- archived=true / is_active=false flags before commitPublication reactivates the row.
+                local reactivated = {}
+                for k, v in pairs(existing_by_path) do reactivated[k] = v end
+                reactivated.archived = false
+                reactivated.is_active = true
+                reactivated.fresh = fresh
                 if not options.defer_commit then
-                    local saved, se = self:commit(existing_by_path)
+                    local saved, se = self:commit(reactivated)
                     if not saved then return nil, se end
                 end
-                return existing_by_path
+                return reactivated
             end
         end
     end

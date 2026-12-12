@@ -404,18 +404,21 @@ function M:commitJobStep(job, dirty, publication, opts)
         local incoming_rend_ids = {}
         local family_spec = type(opts) == "table" and opts.reconcile_family or nil
         local preexisting_ids = {}
+        local preexisting_count = 0
         local family_related = true
+        local isolated_vkey
         if family_spec then
             local incoming_ch = family_spec.incoming_chapters
             if family_spec.kind == "offline_volume" and type(incoming_ch) == "table" then
                 family_related = false
             end
             for _, old in ipairs(self.publications or {}) do
-                local in_family = not old.archived
+                local in_family = not old.archived and old.is_active ~= false
                     and old.book_id == tostring(family_spec.book_id) and old.kind == family_spec.kind
                     and (family_spec.kind ~= "offline_volume" or old.volume_key == family_spec.volume_key)
                 if in_family then
                     preexisting_ids[old.rend_id] = true
+                    preexisting_count = preexisting_count + 1
                     if not family_related then
                         for _, entry in ipairs(old.entries or {}) do
                             if incoming_ch[entry.chapter_key] then family_related = true; break end
@@ -423,16 +426,32 @@ function M:commitJobStep(job, dirty, publication, opts)
                     end
                 end
             end
+            if family_spec.kind == "offline_volume" and preexisting_count > 0 and not family_related then
+                local ch_keys = {}
+                for _, pub in ipairs(list) do
+                    for _, entry in ipairs(pub.entries or {}) do
+                        ch_keys[#ch_keys + 1] = tostring(entry.chapter_key)
+                    end
+                end
+                isolated_vkey = tostring(family_spec.volume_key) .. ":sep:" .. short_id(table.concat(ch_keys, "\n"))
+                preexisting_ids = {}
+            end
         end
         for i, pub in ipairs(list) do
+            local commit_pub = pub
+            if isolated_vkey then
+                commit_pub = Util.copy(pub)
+                commit_pub.volume_key = isolated_vkey
+                commit_pub.pub_id = nil
+            end
             local popts
-            if type(opts) == "function" then popts = opts(pub, i)
+            if type(opts) == "function" then popts = opts(commit_pub, i)
             elseif type(opts) == "table" and opts[i] ~= nil then popts = opts[i]
-            elseif type(opts) == "table" and type(opts.opts_for) == "function" then popts = opts.opts_for(pub, i)
+            elseif type(opts) == "table" and type(opts.opts_for) == "function" then popts = opts.opts_for(commit_pub, i)
             else popts = opts end
-            local cok, cinfo = self:commitPublication(pub, popts)
+            local cok, cinfo = self:commitPublication(commit_pub, popts)
             if not cok then ok, e = nil, cinfo; break end
-            incoming_rend_ids["rend:" .. short_id(pub.epub_path)] = true
+            incoming_rend_ids["rend:" .. short_id(commit_pub.epub_path)] = true
             if type(cinfo) == "table" then
                 for _, p in ipairs(cinfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
                 for _, p in ipairs(cinfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end

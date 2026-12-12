@@ -791,10 +791,21 @@ function Screens:continueLocal(book)
     for _,entry in ipairs(book.entries or {}) do if entry.kind=="chapter" then return self:read(book,{entry},true) end end
     self:error{code="NOT_FOUND",message="暂无可读章节"}
 end
-function Screens:pickVolume(book,vols)
+function Screens:pickVolume(book,vols,resolved)
+    local Packaging=require("esjzone.domain.packaging")
+    local list=vols
+    if not resolved then
+        local store=self.app:accountStore()
+        local pubs,pe
+        if store then
+            pubs,pe=store:listPublications(book.book_id)
+            if pe then return self:error(pe) end
+        end
+        list=Packaging.resolveVolumeTargets(pubs or {},vols or {})
+    end
     local downloaded=self:downloadedKeys(book.book_id)
     local items={}
-    for _,vol in ipairs(vols or {}) do
+    for _,vol in ipairs(list or {}) do
         local done=0
         for _,entry in ipairs(vol.entries) do if downloaded[entry.chapter_key] then done=done+1 end end
         items[#items+1]={
@@ -823,17 +834,20 @@ function Screens:updateDownloaded(book)
     end
     if has_volumes then
         local vols=Packaging.volumes(book.entries)
-        -- Match strictly by chapter_key overlap (never HTML positional ID alone).
-        local targets=Packaging.matchDownloadedVolumes(pubs,vols)
+        -- Resolve safe volume_keys against downloaded families (bijective overlap for matched
+        -- families; distinct unoccupied keys for unmatched/ambiguous volumes so splits never collide).
+        local all_targets=Packaging.resolveVolumeTargets(pubs,vols)
+        local targets={}
+        for _,t in ipairs(all_targets) do if t.matched then targets[#targets+1]=t end end
         if #targets==1 then
             local vol=targets[1]
             return self:download(book,vol.entries,{pub_kind="offline_volume",volume_key=vol.volume_key,
                 volume_title=vol.volume_title,pinned=true,refresh=false})
         elseif #targets>1 then
-            return self:pickVolume(book,targets)
-        elseif #vols>1 then
-            -- Ambiguous or unrelated catalog reorganization: ask the user explicitly.
-            return self:pickVolume(book,vols)
+            return self:pickVolume(book,targets,true)
+        elseif #all_targets>1 then
+            -- Ambiguous or unrelated catalog reorganization: show picker with safe unoccupied keys.
+            return self:pickVolume(book,all_targets,true)
         end
     end
     self:download(book,book.entries,{pub_kind="offline_book",pinned=true,refresh=true})

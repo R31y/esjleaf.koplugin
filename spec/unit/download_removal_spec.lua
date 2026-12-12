@@ -446,22 +446,57 @@ return function(t)
         t.eq(#store:listPublications("44"),2,"3->2 volume contraction removes disjoint obsolete 3rd slice")
         t.ok(not Epub.exists(slice3_path))
 
-        -- 5. Re-downloading an exact archived rendition reactivates it instead of creating .recovered-1.epub.
+        -- 5. Re-downloading exact archived multi-slice renditions reactivates them with archived=false,
+        --    is_active=true in BOTH SQLite and the serialized READY job (selecting slice 2 works!).
         local b45={book_id="45",title="Reactivate"}
-        downloads.limits={max_chapters=10,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
+        downloads.limits={max_chapters=1,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
         local j_a=run_job(assert(downloads:enqueue({book=b45,entries={c1,c2}},
             {pub_kind="offline_book",pinned=true})))
-        local orig_path=j_a.publication.epub_path
-        downloads.has_sidecar=function(p) return p==orig_path end
+        t.eq(#j_a.publications,2)
+        local orig_p1,orig_p2=j_a.publications[1].epub_path,j_a.publications[2].epub_path
+        downloads.has_sidecar=function(p) return p==orig_p1 or p==orig_p2 end
         local rm_plan=assert(downloads:prepareRemoval({["45"]={[c1.chapter_key]=true,[c2.chapter_key]=true}}))
         assert(downloads:commitRemoval(rm_plan))
-        t.eq(#store:listPublications("45"),0); t.eq(#store:listArchivedPublications("45"),1)
+        t.eq(#store:listPublications("45"),0); t.eq(#store:listArchivedPublications("45"),2)
         local j_b=run_job(assert(downloads:enqueue({book=b45,entries={c1,c2}},
             {pub_kind="offline_book",pinned=true})))
-        t.eq(j_b.publication.epub_path,orig_path,"re-downloading archived exact rendition reactivates original path")
-        t.eq(#store:listPublications("45"),1); t.eq(#store:listArchivedPublications("45"),0)
+        t.eq(j_b.publications[1].epub_path,orig_p1,"reactivated slice 1 reuses original path")
+        t.eq(j_b.publications[2].epub_path,orig_p2,"reactivated slice 2 reuses original path")
+        t.eq(j_b.publications[2].archived,false,"READY job publication has archived=false")
+        t.eq(j_b.publications[2].is_active,true,"READY job publication has is_active=true")
+        local reloaded_jb=assert(store:getDownloadJob(j_b.job_id))
+        local Packaging=require("esjzone.domain.packaging")
+        local picked=Packaging.choosePublication(reloaded_jb.publications,c2.chapter_key,{exists=Epub.exists})
+        t.ok(picked and picked.epub_path==orig_p2,"job detail footer resolves slice 2 after archived reactivation")
+        t.eq(#store:listPublications("45"),2); t.eq(#store:listArchivedPublications("45"),0)
 
-        -- 6. Renamed catalog chapter packages with its new title when reusing CAS bytes.
+        -- 6. Ambiguous 50/50 split through resolveVolumeTargets -> enqueue -> commit never deletes
+        --    the unselected second half of the original volume!
+        downloads.has_sidecar=function() return false end
+        downloads.limits={max_chapters=2,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
+        local b46={book_id="46",title="SplitVol"}
+        local s_entries={}
+        for i=1,4 do s_entries[i]={kind="chapter",chapter_key="/forum/46/"..i..".html",title="S"..i,volume_id="v1",volume_title="大卷"} end
+        local initial_vols=Packaging.volumes(s_entries)
+        local j_orig=run_job(assert(downloads:enqueue({book=b46,entries=initial_vols[1].entries},
+            {pub_kind="offline_volume",volume_key=initial_vols[1].volume_key,volume_title="大卷",pinned=true})))
+        t.eq(#j_orig.publications,2)
+        local unselected_half_path=j_orig.publications[2].epub_path
+        -- Author splits [1..4] into [1..2] and [3..4]: volume 1 still starts with chapter 1!
+        local split_catalog={
+            {kind="chapter",chapter_key="/forum/46/1.html",title="S1",volume_id="v1a",volume_title="上卷"},
+            {kind="chapter",chapter_key="/forum/46/2.html",title="S2",volume_id="v1a",volume_title="上卷"},
+            {kind="chapter",chapter_key="/forum/46/3.html",title="S3",volume_id="v1b",volume_title="下卷"},
+            {kind="chapter",chapter_key="/forum/46/4.html",title="S4",volume_id="v1b",volume_title="下卷"},
+        }
+        local targets=Packaging.resolveVolumeTargets(store:listPublications("46"),Packaging.volumes(split_catalog))
+        t.eq(#targets,2)
+        t.ok(targets[1].volume_key~=initial_vols[1].volume_key,"ambiguous split volume 1 gets a distinct unoccupied key")
+        run_job(assert(downloads:enqueue({book=b46,entries=targets[1].entries},
+            {pub_kind="offline_volume",volume_key=targets[1].volume_key,volume_title=targets[1].volume_title,pinned=true})))
+        t.ok(Epub.exists(unselected_half_path),"unselected half [3..4] of original volume survives split download")
+
+        -- 7. Renamed catalog chapter packages with its new title when reusing CAS bytes.
         local renamed_c1={kind="chapter",chapter_key=c1.chapter_key,title="Renamed Chapter One"}
         local pub_renamed=assert(reading:prepare(b45,{renamed_c1},{offline=true,pub_kind="offline_volume",volume_key="vol:ren",pinned=true}))
         t.eq(pub_renamed.entries[1].title,"Renamed Chapter One","reused CAS packages with current catalog title")

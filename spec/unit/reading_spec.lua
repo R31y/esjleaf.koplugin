@@ -465,6 +465,29 @@ local rec_saved = assert(rec_port:save(rec_ui))
 check(rec_saved.rend_id == "rend:recovered" and rec_store:getProgress("rec").rend_id == "rend:recovered",
     "save() persists the new rend_id even when revision and xpointer match")
 rec_port:observe(rec_ui, "CloseDocument")
+
+-- P2-1: Dwell suppressed while ReaderUI is covered rearms once uncovered via onUncovered().
+local cov_intents = {}
+local cov_xp = "xp-cov-1"
+local cov_ui = {
+    document = {file = vol_pub.epub_path},
+    rolling = {getLastProgress = function() return cov_xp end},
+    toc = {toc = {{title="VolCh1", xpointer="xp-a"}, {title="VolCh2", xpointer="xp-b"}}, getTocIndexByPage = function() return 2 end},
+}
+local saved_uim = package.loaded["ui/uimanager"]
+local fake_stack = {{widget = cov_ui}, {widget = {covers_fullscreen = true}}}
+package.loaded["ui/uimanager"] = {_window_stack = fake_stack}
+local cov_port = Reader.new{store = perf_store, on_intent = function(p) cov_intents[#cov_intents + 1] = p end,
+    on_notice = function() end, schedule = schedule, unschedule = unschedule, clock = function() return now end}
+cov_port:attach(cov_ui, perf_store:findPublicationByPath(vol_pub.epub_path)); advance(0.2)
+cov_xp = "xp-cov-2"; cov_port:observe(cov_ui, "PageUpdate"); advance(3)
+check(#cov_intents == 0, "dwell does not deliver intent while covered by a fullscreen widget")
+table.remove(fake_stack, 2)
+cov_port:onUncovered(); advance(3)
+check(#cov_intents == 1 and cov_intents[1].chapter_key == "/forum/500/2.html",
+    "uncovering rearms a single full dwell and delivers intent")
+cov_port:observe(cov_ui, "CloseDocument")
+package.loaded["ui/uimanager"] = saved_uim
 os.remove(vol_pub.epub_path)
 
 print("PASS reading: EPUB, immutable updates, offline cache, resumable jobs, reader lifecycle, high-perf ReaderPort")

@@ -32,7 +32,15 @@ function ESJ:coverService()
             unschedule=function(fn) UIManager:unschedule(fn) end}
         require("esjzone.ui.kit").setCoverLoader(function(token) return shared_covers:image(token) end)
         local Shell=require("esjzone.ui.shell")
-        Shell.after_close=function() shared_covers:wakeSoon() end
+        Shell.after_close=function()
+            shared_covers:wakeSoon()
+            UIManager:nextTick(function()
+                local ReaderUI=package.loaded["apps/reader/readerui"]
+                local rui=type(ReaderUI)=="table" and ReaderUI.instance or nil
+                local port=rui and rui.esjzone and rui.esjzone.port or nil
+                if port and port.onUncovered then port:onUncovered() end
+            end)
+        end
         Shell.after_show=function() shared_covers:wakeSoon() end
         Shell.after_paint=function(view) shared_covers:painted(tostring(view)) end
         Shell.on_showing_reader=function() shared_covers:hold() end
@@ -522,17 +530,40 @@ function ESJ:bindScreens()
         local footer
         if job.state=="READY" then
             footer={text="阅读",callback=guarded(services,function()
-                view:close()
-                local target_pub=job_pubs[1] or job.publication
-                local progress=services.store:getProgress(job.book_id)
-                if progress and progress.chapter_key and #job_pubs>1 then
-                    local Packaging=require("esjzone.domain.packaging")
-                    local Epub=require("esjzone.infra.epub")
-                    local chosen=Packaging.choosePublication(job_pubs,progress.chapter_key,{
+                local Packaging=require("esjzone.domain.packaging")
+                local Epub=require("esjzone.infra.epub")
+                local progress,pge=services.store:getProgress(job.book_id)
+                if pge then return screens:error(pge) end
+                -- Resolve against live registered records for the job's paths rather than a stale
+                -- serialized job snapshot.
+                local live_pubs={}
+                for _,p in ipairs(job_pubs) do
+                    if p.epub_path then
+                        local cur,fe=services.store:findPublicationByPath(p.epub_path)
+                        if fe then return screens:error(fe) end
+                        local candidate=cur or p
+                        if not candidate.archived and Epub.exists(candidate.epub_path) then
+                            live_pubs[#live_pubs+1]=candidate
+                        end
+                    end
+                end
+                local target_pub
+                if progress and progress.chapter_key then
+                    target_pub=Packaging.choosePublication(live_pubs,progress.chapter_key,{
                         preferred_rend_id=progress.rend_id,preferred_revision=progress.publication_revision,
                         exists=Epub.exists})
-                    if chosen then target_pub=chosen end
+                    if not target_pub then
+                        -- If the saved chapter was part of this job's selection but its slice is
+                        -- unavailable, refuse silently falling back to slice 1.
+                        for _,entry in ipairs(job.selected_chapters or {}) do
+                            if entry.chapter_key==progress.chapter_key then
+                                return screens:info("上次阅读的章节文件已不可用，请从上方分卷列表选择。")
+                            end
+                        end
+                    end
                 end
+                target_pub=target_pub or live_pubs[1] or job_pubs[1] or job.publication
+                view:close()
                 local ok,oe=self:readerPort():open(target_pub,{user_initiated=true}); if not ok then screens:error(oe) end
             end)}
         elseif job.state=="QUEUED" or job.state=="FETCH_CHAPTERS" or job.state=="BUILD" or job.state=="RETRY_WAIT" then

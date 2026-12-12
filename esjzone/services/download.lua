@@ -75,10 +75,27 @@ local function probe_sidecars_for(DocSettings, candidate_path)
     local fname = type(DocSettings.getSidecarFilename) == "function"
         and DocSettings.getSidecarFilename(candidate_path) or "metadata.epub.lua"
     local basename = candidate_path:match("([^/\\]+)$") or ""
+    -- Detect unreadable existing EPUBs before DocSettings:getSidecarDir(..., "hash"), because
+    -- util.partialMD5() silently returns nil on EACCES and getSidecarDir falls back to "doc".
+    local f_doc, doc_err, doc_code = io.open(candidate_path, "rb")
+    local doc_exists = false
+    if f_doc then
+        doc_exists = true
+        f_doc:close()
+    elseif doc_code ~= 2 and doc_code ~= 20 and not (type(doc_err) == "string"
+        and (doc_err:find("No such file", 1, true) or doc_err:find("Not a directory", 1, true))) then
+        error("cannot read document for sidecar hash check: " .. tostring(doc_err))
+    end
     if type(DocSettings.getSidecarDir) == "function" then
+        local doc_dir
         for _, loc in ipairs({"doc", "dir", "hash"}) do
             -- Do not swallow errors: let outer pcall fail closed if DocSettings throws.
             local dir = DocSettings:getSidecarDir(candidate_path, loc)
+            if loc == "doc" then doc_dir = dir end
+            if loc == "hash" and doc_exists and type(dir) == "string" and dir == doc_dir then
+                -- partialMD5 silently fell back to doc_dir for an existing file: fail closed.
+                return true
+            end
             if type(dir) == "string" and dir ~= "" then
                 if probe_non_empty_file(dir .. "/" .. fname)
                     or probe_non_empty_file(dir .. "/" .. fname .. ".old")

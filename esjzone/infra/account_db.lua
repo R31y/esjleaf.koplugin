@@ -895,21 +895,27 @@ function AccountDB:saveDownloadJob(job, dirty_keys)
     end)
 end
 
--- Reconcile all non-archived renditions in a logical publication family (offline_book or
--- offline_volume) against the incoming set of committed rend_ids. Handles slice-count changes
--- (e.g. 1->2, 2->1, 3->2) atomically inside the same transaction. For offline_volume, checks
--- whether the pre-existing family (snapshotted BEFORE inserting the incoming slices) shares at
--- least one chapter_key with incoming_chapters: refuses destructive replacement on positional
--- volume_key collisions while reconciling disjoint trailing slices on 3->2 contractions (whether
--- surviving slices were reused or rebuilt).
+-- Snapshot ONLY currently active non-archived renditions in a logical publication family so an
+-- unrelated inactive sibling can never be swept by another rendition's overlap.
 local function family_query(family)
     if family.kind == "offline_volume" and type(family.volume_key) == "string" and family.volume_key ~= "" then
-        return " AND r.book_id = ? AND p.kind = 'offline_volume' AND p.volume_key = ?",
+        return " AND r.book_id = ? AND p.kind = 'offline_volume' AND p.volume_key = ? AND r.rend_id = p.active_rend_id",
             {tostring(family.book_id), family.volume_key}
     elseif family.kind == "offline_book" then
-        return " AND r.book_id = ? AND p.kind = 'offline_book'", {tostring(family.book_id)}
+        return " AND r.book_id = ? AND p.kind = 'offline_book' AND r.rend_id = p.active_rend_id",
+            {tostring(family.book_id)}
     end
     return nil, nil
+end
+
+local function family_overlaps(preexisting, incoming_ch)
+    if type(incoming_ch) ~= "table" then return true end
+    for _, old in ipairs(preexisting) do
+        for _, entry in ipairs(old.entries or {}) do
+            if incoming_ch[entry.chapter_key] then return true end
+        end
+    end
+    return false
 end
 
 local function reconcile_family(self, family, preexisting, incoming_rend_ids)
@@ -917,18 +923,7 @@ local function reconcile_family(self, family, preexisting, incoming_rend_ids)
     if not preexisting or #preexisting == 0 then
         return {deleted_paths = deleted_paths, archived_paths = archived_paths}
     end
-    local incoming_ch = family.incoming_chapters
-    local family_related = true
-    if family.kind == "offline_volume" and type(incoming_ch) == "table" then
-        family_related = false
-        for _, old in ipairs(preexisting) do
-            for _, entry in ipairs(old.entries or {}) do
-                if incoming_ch[entry.chapter_key] then family_related = true; break end
-            end
-            if family_related then break end
-        end
-    end
-    if not family_related then
+    if family.kind == "offline_volume" and not family_overlaps(preexisting, family.incoming_chapters) then
         return {deleted_paths = deleted_paths, archived_paths = archived_paths}
     end
     for _, old in ipairs(preexisting) do
@@ -967,28 +962,50 @@ function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
             local incoming_rend_ids = {}
             local family_spec = type(publication_opts) == "table" and publication_opts.reconcile_family or nil
             local preexisting
+            local isolated_vkey
             if family_spec then
                 local fwhere, fargs = family_query(family_spec)
                 if fwhere then
                     local pe
                     preexisting, pe = records_from(self, fwhere, fargs, false)
                     if not preexisting then return nil, pe end
+                    -- Prevent a zero-overlap offline_volume from taking ownership of an unrelated
+                    -- existing family's pub_id/volume_key (keeping the existing family active and
+                    -- isolating the new volume onto its own deterministic volume_key).
+                    if family_spec.kind == "offline_volume" and #preexisting > 0
+                        and not family_overlaps(preexisting, family_spec.incoming_chapters) then
+                        local ch_keys = {}
+                        for _, pub in ipairs(list) do
+                            for _, entry in ipairs(pub.entries or {}) do
+                                ch_keys[#ch_keys + 1] = tostring(entry.chapter_key)
+                            end
+                        end
+                        isolated_vkey = tostring(family_spec.volume_key) .. ":sep:" .. short_id(table.concat(ch_keys, "\n"))
+                        preexisting = nil
+                    end
                 end
             end
             for i, pub in ipairs(list) do
+                local commit_pub = pub
+                if isolated_vkey then
+                    commit_pub = {}
+                    for k, v in pairs(pub) do commit_pub[k] = v end
+                    commit_pub.volume_key = isolated_vkey
+                    commit_pub.pub_id = nil
+                end
                 local opts
                 if type(publication_opts) == "function" then
-                    opts = publication_opts(pub, i)
+                    opts = publication_opts(commit_pub, i)
                 elseif type(publication_opts) == "table" and publication_opts[i] ~= nil then
                     opts = publication_opts[i]
                 elseif type(publication_opts) == "table" and type(publication_opts.opts_for) == "function" then
-                    opts = publication_opts.opts_for(pub, i)
+                    opts = publication_opts.opts_for(commit_pub, i)
                 else
                     opts = publication_opts
                 end
-                local cok, cinfo = self:commitPublication(pub, opts)
+                local cok, cinfo = self:commitPublication(commit_pub, opts)
                 if not cok then return nil, cinfo end
-                incoming_rend_ids["rend:" .. short_id(pub.epub_path)] = true
+                incoming_rend_ids["rend:" .. short_id(commit_pub.epub_path)] = true
                 if type(cinfo) == "table" then
                     for _, p in ipairs(cinfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
                     for _, p in ipairs(cinfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
