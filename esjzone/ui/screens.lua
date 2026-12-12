@@ -545,7 +545,9 @@ function Screens:books(title,page,on_next,options)
     if page.next_cursor and on_next then options.on_next=function(view,explicit)
         if self.extending then return end
         self.extending,self.extending_quiet=view,not explicit
-        on_next(page.next_cursor,books,view and view.page or math.floor(#books/12)+1)
+        -- Build on the list the view shows now: reconciliation may have replaced records since.
+        local current=view and view.books or books
+        on_next(page.next_cursor,current,view and view.page or math.floor(#current/12)+1)
     end end
     if page.page_count and page.page_count>1 then
         options.total_books=math.max(#books,page.page_count*#(page.items or {}))
@@ -574,10 +576,10 @@ function Screens:books(title,page,on_next,options)
         target.extended=options.extended
         -- A refreshed shelf recomputes its continue card (a chapter may have been downloaded).
         if options.refresh and target.tab then
-            local lead=self:continueLead()
-            if (lead and lead.title..(lead.subtitle or ""))~=(target.lead and target.lead.title..(target.lead.subtitle or "")) then
-                target.lead=lead; cleared=true
-            end
+            local lead,old=self:continueLead(),target.lead
+            if (lead and lead.book_id)~=(old and old.book_id) or (lead and lead.title)~=(old and old.title)
+                or (lead and lead.subtitle)~=(old and old.subtitle) then cleared=true end
+            target.lead=lead
         end
         -- Shelves are deliberately captionless; only views that show a caption update it.
         if target.caption then target:setCaption(options.caption) end
@@ -906,9 +908,9 @@ function Screens:reconcileBooks(view,items)
     for _,book in ipairs(items) do if book.book_id then fresh[book.book_id]=book end end
     local books={}
     for i,book in ipairs(view.books) do books[i]=fresh[book.book_id] or book end
-    self:applySeen(books)
+    local cleared=self:applySeen(books)>0
     self:rememberCovers(items)
-    view:updateBooks(books)
+    view:updateBooks(books,nil,nil,cleared)
     return view
 end
 -- Opening a book counts as seeing its latest chapter: its shelf update badge clears.

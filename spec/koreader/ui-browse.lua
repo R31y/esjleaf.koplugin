@@ -481,6 +481,7 @@ do
         local renewed = {}
         for i, b in ipairs(first) do renewed[i] = b end
         renewed[1] = rec("D", "第 6 话")
+        renewed[1].cover_url = "https://covers.invalid/d6.png"
         return {items = renewed, next_cursor = "/h2", fetched_at = os.time()}
     end
     defer_timers()
@@ -493,6 +494,22 @@ do
     d = nil
     for _, b in ipairs(moving.books) do if b.book_id == "D" then d = b end end
     assert(d and d.latest_title == "第 6 话", "a revalidation after an append kept a stale record")
+    -- The next website page builds on the reconciled list, not on the one captured before.
+    local inner = results.history
+    results.history = function(key)
+        if key == "/h3" then return {items = {rec("G", "第 1 话")}, fetched_at = os.time()} end
+        return inner(key)
+    end
+    moving.on_next(moving, true); paint()
+    d = nil
+    for n, b in ipairs(moving.books) do if b.book_id == "D" then d = b; moving:goToPage(math.ceil(n / moving.page_size)) end end
+    assert(d and d.latest_title == "第 6 话" and d.cover_url == "https://covers.invalid/d6.png", "an append resurrected a reconciled record")
+    paint()
+    for _, c in ipairs(moving.cells) do if c.book.book_id == "D" then c.hold_callback() end end
+    paint()
+    for _, row in ipairs(top().buttons) do if row[1].text == "标记更新为已读" then row[1].callback() end end
+    paint()
+    assert((global:getSeenUpdates() or {}).D == "第 6 话", "marked a superseded chapter as read")
     moving:close(); paint()
     results["cache:history"], results.history = nil, nil
     print("PASS shelf revalidation: shorter fresh page accepted, extended list reconciled by record")
@@ -513,6 +530,13 @@ do
     local body = view.body_generation
     view.on_next(view, false); paint()
     assert(view.books[1].has_update == false and view.body_generation ~= body, "a cleared badge stayed painted")
+    -- A reconciliation that clears a badge on a reused visible record rebuilds the cards too.
+    view.books[2].has_update = true
+    view:refreshBody(); paint()
+    global:setSeenUpdate("r2", "第 2 话")
+    body = view.body_generation
+    screens:reconcileBooks(view, {}); paint()
+    assert(view.books[2].has_update == false and view.body_generation ~= body, "reconciliation left a cleared badge painted")
     account_store.listRecentProgress = recent
     results["cache:favorites"] = nil
     results.favorites = function() return {items = shelf, fetched_at = os.time()} end

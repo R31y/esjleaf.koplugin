@@ -195,7 +195,9 @@ function Library:updateBooks(books, anchor, reset_missing, changed)
     local shown = self:visibleBooks()
     local first = anchor or (shown[1] or {}).book_id
     self.books = books or {}
-    local was_partial = self._keep_partial
+    -- Whether the screen being left was short (a refresh-anchored trailing screen): measured on
+    -- the screen itself, so a repack since then cannot make a stale answer.
+    local was_partial = #shown > 0 and #shown < self.page_size
     self._keep_partial = nil
     if self.advance_pending then
         self.advance_pending = nil
