@@ -61,7 +61,8 @@ local WW,WH=1800,2600
 local wpx=ffi.new("uint8_t[?]",WW*WH*4)
 for i=0,WW*WH-1 do
     local x=i%WW
-    local v=x<WW/2 and 20 or 255
+    -- left: opaque near-black; right: 50% transparent black (composited over white: mid gray)
+    local v=x<WW/2 and 20 or 0
     wpx[i*4],wpx[i*4+1],wpx[i*4+2],wpx[i*4+3]=v,v,v,x<WW/2 and 255 or 128
 end
 local wout=ffi.new("uint8_t*[1]")
@@ -73,7 +74,7 @@ local wbb=assert(CoverCodec.decode(wenc,wenc.bytes))
 assert(wenc.w==300 and wenc.h==433,"fitted to 300x433: "..wenc.w.."x"..wenc.h)
 local wdark,wlight=wbb:getPixel(20,200):getColor8().a,wbb:getPixel(wenc.w-20,200):getColor8().a
 wbb:free()
-assert(wdark<60 and wlight>=245,"WebP straight alpha over white stays white: "..wdark.."/"..wlight)
+assert(wdark<60 and wlight>=100 and wlight<=160,"WebP straight alpha composites to mid gray: "..wdark.."/"..wlight)
 print(string.format("PASS native encode webp %dx%d (alpha): %d bytes -> %dx%d",WW,WH,#webp,wenc.w,wenc.h))
 local broken=sources.png[1]:sub(1,200)
 local bad,be=CoverCodec.encode(broken,"image/png")

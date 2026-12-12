@@ -217,7 +217,7 @@ function Screens:loadCovers(books,view,on_done,priorities)
         if on_done then on_done()
         elseif view.refreshCovers then view:refreshCovers(ready)
         else view:refresh() end
-    end,target,function() return not view.closed end)
+    end,target,function() return not view.closed end,tostring(view))
 end
 function Screens:nav(active)
     return {active=active,items={
@@ -305,6 +305,8 @@ function Screens:libraryView(options)
         if options.state_key and owner==(current and current.account_key) then self:rootState(options.state_key,
             {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at}) end
         if self.library==view then self.library=nil end
+        -- An overlay list (search results, "全部") hands the cover queue back to the view underneath.
+        if not options.nav and not self.exiting and self.cover_service then self.cover_service:wake() end
     end
     view=Library:new(options)
     if options.nav then return self:showRoot(view) end
@@ -676,7 +678,7 @@ function Screens:showDetail(book)
         on_comments=function() self:comments(book.title,require("esjzone.adapters.esj.routes").detail(book.book_id)) end,
         on_actions=function() self:detailActions(book) end,
         -- The view underneath resumes its cover queue.
-        on_close=function() covers:wake() end,
+        on_close=function() if not self.exiting then covers:wake() end end,
         on_summary=function()
             local TextViewer=require("ui/widget/textviewer")
             self:showWindow(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})

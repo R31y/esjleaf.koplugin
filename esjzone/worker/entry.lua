@@ -425,14 +425,14 @@ local function cancel_job_id(job_id, reason_code)
     for i = #pending_queue, 1, -1 do
         if pending_queue[i].job_id == job_id then
             local removed = table.remove(pending_queue, i)
-            deliver_terminal(removed.job_id, removed.gen, false, {code = reason_code or "CANCELLED", message = "操作已取消", retryable = false})
+            deliver_terminal(removed.job_id, removed.gen, false, {code = reason_code or "CANCELLED", message = "操作已取消", retryable = false, lifecycle = true})
             return
         end
     end
     local task = active_tasks[job_id]
     if task then
         task.cancelled = true
-        step_task(task, nil, {code = reason_code or "CANCELLED", message = "操作已取消", retryable = false})
+        step_task(task, nil, {code = reason_code or "CANCELLED", message = "操作已取消", retryable = false, lifecycle = true})
     end
 end
 
@@ -441,7 +441,7 @@ local function cancel_all(predicate, reason_code)
         local spec = pending_queue[i]
         if not predicate or predicate(spec) then
             table.remove(pending_queue, i)
-            deliver_terminal(spec.job_id, spec.gen, false, {code = reason_code or "CANCELLED", message = "操作已取消", retryable = false})
+            deliver_terminal(spec.job_id, spec.gen, false, {code = reason_code or "CANCELLED", message = "操作已取消", retryable = false, lifecycle = true})
         end
     end
     local to_cancel = {}
@@ -452,7 +452,7 @@ local function cancel_all(predicate, reason_code)
         local task = active_tasks[id]
         if task then
             task.cancelled = true
-            step_task(task, nil, {code = reason_code or "CANCELLED", message = "操作已取消", retryable = false})
+            step_task(task, nil, {code = reason_code or "CANCELLED", message = "操作已取消", retryable = false, lifecycle = true})
         end
     end
 end
