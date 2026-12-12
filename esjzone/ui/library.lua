@@ -23,16 +23,24 @@ local Library = Shell:extend{__esj_library=true, name="esjzone_library", page_si
 function Library:init()
     self.books = self.books or {}
     Shell.init(self)
-    -- Reopened lists (local shelf refresh) start on the page of the book that was shown first.
-    if self.anchor then
-        for n, book in ipairs(self.books) do
-            if book.book_id == self.anchor then
-                local page = math.ceil(n / self.page_size)
-                if page ~= self.page then self.page = page; self:rebuild() end
-                break
-            end
-        end
+end
+-- Page of a book id under the current page size, or nil.
+function Library:_pageOf(id)
+    if not id then return nil end
+    for n, book in ipairs(self.books) do
+        if book.book_id == id then return math.ceil(n / self.page_size) end
     end
+end
+-- After a repack (notice strip, rotation): bring the given book back on screen.
+function Library:_restoreAnchor(id)
+    local page = self:_pageOf(id)
+    if page and page ~= self.page then self.page = page; self:refreshBody() end
+end
+-- The notice strip changes the grid height, and with it the rows per page.
+function Library:setNotice(notice)
+    local first = (self:visibleBooks()[1] or {}).book_id
+    Shell.setNotice(self, notice)
+    self:_restoreAnchor(first)
 end
 -- While more website pages exist, only full screens are shown; the remainder waits
 -- for the next page so no screen is ever half empty.
@@ -114,6 +122,8 @@ function Library:renderBody(width, height)
     self.cover_widgets = {}
     self.lead_widget = nil
     local cols, rows, caption_h = self:_grid(height)
+    -- Reopened lists (local shelf refresh) start on the page of the book that was shown first.
+    if self.anchor then self.page = self:_pageOf(self.anchor) or self.page; self.anchor = nil end
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     local visible = self:visibleBooks()
     local lead = self.lead and self.page == 1 and self:_lead(width) or nil
@@ -171,8 +181,8 @@ function Library:_pageSignature()
     return table.concat(parts, "\2")
 end
 -- Replace the list. The first visible book stays on screen (refresh, rotation) unless a
--- requested next page is being appended.
-function Library:updateBooks(books, anchor)
+-- requested next page is being appended; with reset_missing, a list without it starts at page 1.
+function Library:updateBooks(books, anchor, reset_missing)
     if self.closed then return false end
     local before = self._viewport and self:_pageSignature()
     local shown = self:visibleBooks()
@@ -182,9 +192,8 @@ function Library:updateBooks(books, anchor)
         self.advance_pending = nil
         if self.page < self:pageCount() then self.page = self.page + 1 end
     elseif first then
-        for n, book in ipairs(self.books) do
-            if book.book_id == first then self.page = math.ceil(n / self.page_size); break end
-        end
+        local page = self:_pageOf(first)
+        if page then self.page = page elseif reset_missing then self.page = 1 end
     end
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     -- Mounted cards keep closures over their book tables: the pager-only path needs the very same
@@ -203,15 +212,7 @@ end
 function Library:onSetDimensions()
     local first = (self:visibleBooks()[1] or {}).book_id
     self:refresh()
-    if first then
-        for n, book in ipairs(self.books) do
-            if book.book_id == first then
-                local page = math.ceil(n / self.page_size)
-                if page ~= self.page then self.page = page; self:refreshBody() end
-                break
-            end
-        end
-    end
+    self:_restoreAnchor(first)
     self:queueCovers()
     return true
 end

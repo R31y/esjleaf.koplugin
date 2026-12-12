@@ -182,6 +182,24 @@ do
     lib:setNotice(nil); paint()
     assert(lib.notice_widget == nil and lib.render_generation == g + 1, "notice did not disappear")
     lib:close(); paint()
+    -- A notice that changes the rows per page keeps the first visible book on screen.
+    local grid = Library._grid
+    local rlib = Library:new{title = "书架", books = books_list(80)}
+    rlib._grid = function(self, height)
+        local cols, _, caption_h = grid(self, height)
+        local rows = self.notice and 2 or 3
+        self.rows, self.page_size = rows, cols * rows
+        return cols, rows, caption_h
+    end
+    rlib:refresh()
+    UIManager:show(rlib); paint()
+    rlib:goToPage(4); paint()
+    local shown_first = rlib:visibleBooks()[1].book_id
+    rlib:setNotice{text = "离线快照"}; paint()
+    local visible = false
+    for _, b in ipairs(rlib:visibleBooks()) do if b.book_id == shown_first then visible = true end end
+    assert(visible, "a notice repack moved the first visible book off screen")
+    rlib:close(); paint()
     print("PASS notice strip appears once, updates in place, runs its action and disappears")
 end
 
@@ -193,10 +211,25 @@ do
     assert(real:commitPublication({book_id = "7", revision = "rev-7", epub_path = path, title = "合成作品 7", book_title = "合成作品 7",
         author = "A", entries = {{chapter_key = "/forum/7/3.html", title = "第 3 章 旅途", href = "c1.xhtml",
             content_revision = "cr1", spine_index = 1}}}))
-    assert(real:saveProgress({book_id = "7", chapter_key = "/forum/7/3.html", local_seq = 1}))
+    local t = os.time() - 100
+    assert(real:saveProgress({book_id = "7", chapter_key = "/forum/7/3.html", local_seq = 1, updated_at = t}))
+    -- More recent breakpoints of books whose downloads were removed do not hide the card.
+    for _, id in ipairs({"8", "9", "10"}) do
+        assert(real:saveProgress({book_id = id, chapter_key = "/forum/" .. id .. "/1.html", local_seq = 9, updated_at = t + 50}))
+    end
     local lead_screens = Screens.new{app = {store = App.globalStore(evidence), accountStore = function() return real end}}
     local lead = assert(lead_screens:continueLead(), "no continue card with the production store")
     assert(lead.title == "继续阅读 · 合成作品 7" and lead.subtitle == "第 3 章 旅途 · 本机离线", "lead: " .. lead.subtitle)
+    -- Two local books saved in the same second: the later save is the most recent.
+    local path12 = evidence .. "/lead-12.epub"
+    fh = assert(io.open(path12, "wb")); fh:write("synthetic"); fh:close()
+    assert(real:commitPublication({book_id = "12", revision = "rev-12", epub_path = path12, title = "合成作品 12",
+        book_title = "合成作品 12", author = "A", entries = {{chapter_key = "/forum/12/1.html", title = "第 1 章",
+            href = "c1.xhtml", content_revision = "cr1", spine_index = 1}}}))
+    assert(real:saveProgress({book_id = "12", chapter_key = "/forum/12/1.html", local_seq = 5, updated_at = t + 60}))
+    assert(real:saveProgress({book_id = "7", chapter_key = "/forum/7/3.html", local_seq = 2, updated_at = t + 60}))
+    lead = assert(lead_screens:continueLead())
+    assert(lead.title == "继续阅读 · 合成作品 7", "equal-second tie did not follow save order: " .. lead.title)
     print("PASS continue card reads the production account store (bounded recent progress)")
 end
 
@@ -220,7 +253,11 @@ local results = {}
 local app = {store = global}
 function app:account() return {account_key = "acct-browse", auth_state = "AUTHENTICATED"} end
 function app:accountStore() return account_store end
-function app:readCache(kind) return results["cache:" .. kind] end
+function app:readCache(kind, key)
+    local r = results["cache:" .. kind]
+    if type(r) == "function" then return r(key) end
+    return r
+end
 function app:cached(kind, key) local r = results[kind]; if type(r) == "function" then return r(key) end; return r and r[1], r and r[2] end
 local screens = Screens.new{app = app}
 function screens:task(fn, done) local ok, e = pcall(fn); if not ok then io.stderr:write(tostring(e) .. "\n") end; if done then done(ok) end; assert(ok, e) end
@@ -267,7 +304,7 @@ do
     local still = false
     for _, b in ipairs(view:visibleBooks()) do if b.book_id == first then still = true end end
     assert(#view.books == 21 and still, "retry lost the reading position")
-    -- Website pages loaded after page one survive a refresh, offline or online.
+    -- An offline fallback leaves a longer open list untouched; a successful refresh replaces it.
     local longer = {}
     for i, b in ipairs(view.books) do longer[i] = b end
     for i = 1, 40 do longer[#longer+1] = {book_id = "more" .. i, title = "后续 " .. i} end
@@ -278,11 +315,45 @@ do
     view.action_buttons.refresh.callback(); paint()
     assert(#view.books == #longer and view.books[1] == longer[1] and view.notice and view.notice.text == "离线快照 · 更新于 2 小时前",
         "an offline refresh replaced the longer list")
-    results.favorites = {{items = books_list(20), fetched_at = os.time()}}
+    local _ = last
+    -- A successful refresh is authoritative: the fresh first page replaces the list, pagination
+    -- restarts from its cursor, and the reader returns to page 1 when the book shown first is gone.
+    results["cache:favorites"] = nil
+    local first_page = books_list(40, "f")
+    local second_page = {{book_id = "moved", title = "移到第二页", last_viewed_title = "第 1 话", latest_title = "第 10 话",
+        has_update = true}}
+    results.favorites = function(key)
+        if key == "nil" then return {items = first_page, next_cursor = "/p2", fetched_at = os.time()} end
+        return {items = second_page, fetched_at = os.time()}
+    end
+    -- The open list holds an older record of the book that moved to the second website page.
+    local open = books_list(60, "o")
+    open[#open+1] = {book_id = "moved", title = "移到第二页", last_viewed_title = "第 1 话", latest_title = "第 9 话", has_update = true}
+    view:updateBooks(open); view:goToPage(view:pageCount()); paint()
+    assert(view.page > 2, "fixture needs a deep page")
     view.action_buttons.refresh.callback(); paint()
-    local kept = false
-    for _, b in ipairs(view:visibleBooks()) do if b.book_id == last then kept = true end end
-    assert(view.notice == nil and #view.books >= #longer and kept, "a refresh dropped the loaded pages")
+    assert(view.notice == nil and view.page == 1, "refresh did not restart at page 1")
+    for _, b in ipairs(view.books) do assert(b.book_id ~= "moved", "a stale record survived the refresh") end
+    -- Page forward through the real cursor: the moved book arrives with its newer chapter.
+    while view.page < view:pageCount() do view:onNextPage(); paint() end
+    view:onNextPage(); paint()
+    local moved
+    for n, b in ipairs(view.books) do if b.book_id == "moved" then moved = n end end
+    assert(moved and view.books[moved].latest_title == "第 10 话", "the next website page lost the updated record")
+    view:goToPage(math.ceil(moved / view.page_size)); paint()
+    local cell
+    for _, c in ipairs(view.cells) do if c.book.book_id == "moved" then cell = c end end
+    cell.hold_callback(); paint()
+    local sheet = top()
+    for _, row in ipairs(sheet.buttons) do
+        if row[1].text == "标记更新为已读" then row[1].callback() end
+    end
+    paint()
+    assert((global:getSeenUpdates() or {}).moved == "第 10 话", "marked an outdated chapter as read")
+    -- A terminal empty response proves the list is empty.
+    results.favorites = {{items = {}, fetched_at = os.time()}}
+    view.action_buttons.refresh.callback(); paint()
+    assert(#view.books == 0, "a refresh kept books the website no longer lists")
     screens:exit(); paint()
     assert(not screens:hasOpenWindows(), "exit left browsing windows")
     screens.exiting = false

@@ -556,17 +556,11 @@ function Screens:books(title,page,on_next,options)
             target:setNotice(notice)
             return target
         end
-        -- A successful refresh keeps the website pages loaded after page one, so the reader
-        -- stays where they were; the next prefetch fills in from the fresh cursor.
-        if options.refresh then
-            target:setNotice(nil)
-            local fresh={}
-            for _,book in ipairs(books) do fresh[book.book_id or book.canonical_url or book.title]=true end
-            for _,book in ipairs(target.books or {}) do
-                local id=book.book_id or book.canonical_url or book.title
-                if not fresh[id] then books[#books+1]=book; fresh[id]=true end
-            end
-        end
+        -- A successful refresh is authoritative: the fresh first website page replaces the list
+        -- (no old record survives to shadow a newer one), and pagination restarts from its
+        -- cursor. The reader keeps the first visible book if it is still listed, else page 1.
+        local anchor=options.refresh and (target:visibleBooks()[1] or {}).book_id or nil
+        if options.refresh then target:setNotice(nil) end
         target.on_next,target.fetched_at,target.total_books=options.on_next,options.fetched_at,options.total_books
         -- Shelves are deliberately captionless; only views that show a caption update it.
         if target.caption then target:setCaption(options.caption) end
@@ -575,7 +569,7 @@ function Screens:books(title,page,on_next,options)
             notice.callback=options.on_refresh and function() options.on_refresh(target) end
             target:setNotice(notice)
         end
-        target:updateBooks(books)
+        target:updateBooks(books,anchor,options.refresh)
         return target
     end
     return self:libraryView(options)

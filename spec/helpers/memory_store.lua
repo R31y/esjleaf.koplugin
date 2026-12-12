@@ -67,16 +67,22 @@ function M:saveProgress(progress, outbox)
     row.book_id = tostring(progress.book_id)
     row.local_seq = math.floor(tonumber(progress.local_seq) or 0)
     row.updated_at = row.updated_at or self.clock()
+    self._save_order = (self._save_order or 0) + 1
+    row._order = self._save_order
     self.progress[row.book_id] = row
     return true
 end
 function M:listProgressBookIds() return sorted_ids(self.progress) end
 function M:listRecentProgress(limit)
+    local local_books = {}
+    for _, pub in ipairs(self.publications or {}) do
+        if not pub.archived then local_books[tostring(pub.book_id)] = true end
+    end
     local list = {}
-    for _, p in pairs(self.progress) do list[#list+1] = p end
+    for id, p in pairs(self.progress) do if local_books[id] then list[#list+1] = p end end
     table.sort(list, function(a, b)
         if (a.updated_at or 0) ~= (b.updated_at or 0) then return (a.updated_at or 0) > (b.updated_at or 0) end
-        return (a.local_seq or 0) > (b.local_seq or 0)
+        return (a._order or 0) > (b._order or 0)
     end)
     local out = {}
     for i = 1, math.min(#list, limit or 1) do out[i] = list[i] end
