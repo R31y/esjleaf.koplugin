@@ -34,6 +34,7 @@ end
 -- After a repack (notice strip, rotation): bring the given book back on screen.
 function Library:_restoreAnchor(id)
     local page = self:_pageOf(id)
+    if page and page > self:pageCount() then self._keep_partial = true end
     if page and page ~= self.page then self.page = page; self:refreshBody() end
 end
 -- The notice strip changes the grid height, and with it the rows per page.

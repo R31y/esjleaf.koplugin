@@ -560,7 +560,7 @@ function Screens:books(title,page,on_next,options)
     self.extending,self.extending_quiet=nil,nil
     if target and not target.closed then
         -- Clearing a badge on a reused (mounted) record is a visible change.
-        local cleared=self:applySeen(books)>0
+        local cleared=self:applySeen(books,target.visibleBooks and target:visibleBooks())>0
         -- A refresh that fell back to cached data keeps the open (possibly longer) list.
         if options.refresh and notice then
             notice.callback=options.on_refresh and function() options.on_refresh(target) end
@@ -893,12 +893,18 @@ function Screens:list(opts,cursor,previous_books,initial_page,refresh)
     end or nil})
 end
 -- Books whose latest chapter was already seen show no update badge (on construction, refresh
--- and appended pages alike). Returns how many badges it cleared.
-function Screens:applySeen(books)
+-- and appended pages alike). Returns how many badges it cleared on the given mounted records
+-- (cards on screen keep their painted badge otherwise).
+function Screens:applySeen(books,mounted)
     local seen=self.app.store:getSeenUpdates() or {}
+    local on_screen={}
+    for _,book in ipairs(mounted or {}) do on_screen[book]=true end
     local changed=0
     for _,book in ipairs(books or {}) do
-        if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false; changed=changed+1 end
+        if book.has_update and seen[book.book_id]==book.latest_title then
+            book.has_update=false
+            if on_screen[book] then changed=changed+1 end
+        end
     end
     return changed
 end
@@ -908,7 +914,7 @@ function Screens:reconcileBooks(view,items)
     for _,book in ipairs(items) do if book.book_id then fresh[book.book_id]=book end end
     local books={}
     for i,book in ipairs(view.books) do books[i]=fresh[book.book_id] or book end
-    local cleared=self:applySeen(books)>0
+    local cleared=self:applySeen(books,view:visibleBooks())>0
     self:rememberCovers(items)
     view:updateBooks(books,nil,nil,cleared)
     return view

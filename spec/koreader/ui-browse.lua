@@ -211,6 +211,23 @@ do
     assert(visible, "a notice repack moved the first visible book off screen")
     assert(queued == 1, "a notice repack that changed the page did not requeue its covers")
     rlib:close(); paint()
+    -- A repack that turns the shown screen into a trailing partial one keeps it reachable.
+    local klib = Library:new{title = "书架", books = books_list(1), on_next = function() end,
+        notice = {text = "离线快照"}}
+    klib._grid = rlib._grid
+    klib:refresh()
+    local small = klib.page_size
+    local cols = small / 2
+    klib.books = books_list(8 * cols)
+    klib:refresh()
+    UIManager:show(klib); paint()
+    klib:goToPage(4); paint()
+    local anchor_id = klib:visibleBooks()[1].book_id
+    klib:setNotice(nil); paint()
+    local seen_anchor = false
+    for _, b in ipairs(klib:visibleBooks()) do if b.book_id == anchor_id then seen_anchor = true end end
+    assert(seen_anchor, "a full-to-partial repack hid the first visible book")
+    klib:close(); paint()
     -- A refresh anchored on the trailing partial screen keeps it until more books arrive.
     local plib = Library:new{title = "书架", books = books_list(1), on_next = function() end}
     local p = plib.page_size
@@ -537,6 +554,13 @@ do
     body = view.body_generation
     screens:reconcileBooks(view, {}); paint()
     assert(view.books[2].has_update == false and view.body_generation ~= body, "reconciliation left a cleared badge painted")
+    -- A badge cleared on an off-screen record does not repaint the visible cards.
+    local off = view.books[#view.books]
+    off.has_update, off.latest_title = true, "第 3 话"
+    global:setSeenUpdate(off.book_id, "第 3 话")
+    body = view.body_generation
+    screens:reconcileBooks(view, {}); paint()
+    assert(off.has_update == false and view.body_generation == body, "an off-screen badge rebuilt the visible cards")
     account_store.listRecentProgress = recent
     results["cache:favorites"] = nil
     results.favorites = function() return {items = shelf, fetched_at = os.time()} end
