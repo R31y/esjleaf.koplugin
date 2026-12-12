@@ -199,7 +199,9 @@ function ReaderPort:_scheduleInitialCapture(ui)
                 self.last_xpointer = self:_xpointer(ui)
                 if pending.user_initiated then self:_queueCandidate(ui, self.last_xpointer) end
             else
-                -- TOC failed verification (e.g. custom/handmade TOC): do not jump by ordinal or record intent.
+                -- TOC failed verification (e.g. custom/handmade TOC): do not jump by ordinal,
+                -- block local saves until genuine movement, and notify the user.
+                self._save_blocked = true
                 self:_notice("目录结构已变更，无法自动定位到目标章节，请从目录选择。")
             end
         elseif pending and pending.user_initiated and self.resume_precision ~= "unavailable" then
@@ -216,7 +218,16 @@ function ReaderPort:attach(ui, publication)
     self.ui = ui
     self.publication = publication or self:findPublication(ui and ui.document and ui.document.file)
     self.last_xpointer, self.candidate, self.last_intent_chapter = nil, nil, nil
-    self._toc_ref, self._toc_valid, self._last_saved = nil, nil, nil
+    self._toc_ref, self._toc_valid, self._last_saved, self._save_blocked = nil, nil, nil, false
+    -- Snapshot whether KOReader's doc_settings already held a native position at attach time
+    -- (BEFORE any early FlushSettings/Suspend can write the initial chapter-1 XPointer).
+    local had_native = true
+    if ui and ui.doc_settings and type(ui.doc_settings.readSetting) == "function" then
+        local native_xp = ui.doc_settings:readSetting("last_xpointer")
+        local native_per = ui.doc_settings:readSetting("last_percent")
+        had_native = (type(native_xp) == "string" and native_xp ~= "") or (native_per ~= nil)
+    end
+    self._had_native_pos = had_native
     self.suspended, self.suppressed, self.capture_pending = false, true, false
     local pending = self.publication and pending_open[self.publication.epub_path]
     self.attached_open_id = pending and pending.open_id or nil
@@ -260,6 +271,7 @@ function ReaderPort:gotoChapter(ui, chapter_key)
     local toc, valid = self:_ensureToc(ui)
     local item = valid and toc and toc[index]
     if not (item and item.xpointer and item.title == self.publication.entries[index].title) then return false end
+    self._save_blocked = false
     ui.rolling:onGotoXPointer(item.xpointer)
     return true
 end
@@ -319,18 +331,10 @@ function ReaderPort:_restoreProgress(ui)
     local old, oe = self.store:getProgress(self.publication.book_id)
     if oe then return nil, oe end
     -- Trust native sidecar restoration ONLY when revision AND rendition identity match AND
-    -- KOReader's doc_settings actually holds a saved position (last_xpointer/last_percent).
-    -- If the EPUB + sidecar were deleted and rebuilt at the same deterministic path, doc_settings
-    -- has no saved position and we must run verified restoration instead of starting at chapter 1.
-    local has_native_pos = true
-    if ui.doc_settings and type(ui.doc_settings.readSetting) == "function" then
-        local native_xp = ui.doc_settings:readSetting("last_xpointer")
-        local native_per = ui.doc_settings:readSetting("last_percent")
-        has_native_pos = (type(native_xp) == "string" and native_xp ~= "") or (native_per ~= nil)
-    end
+    -- doc_settings ALREADY held a saved position at attach time (immune to early Suspend flush).
     local same_rendition = old and old.publication_revision == self.publication.revision
         and (not old.rend_id or not self.publication.rend_id or old.rend_id == self.publication.rend_id)
-    if not old or (same_rendition and has_native_pos) then return end
+    if not old or (same_rendition and self._had_native_pos ~= false) then return end
     local index, entry
     for i, candidate in ipairs(self.publication.entries or {}) do
         if candidate.chapter_key == old.chapter_key then index,entry=i,candidate; break end
@@ -371,6 +375,7 @@ function ReaderPort:_restoreProgress(ui)
         end
     else
         self.resume_precision = "unavailable"
+        self._save_blocked = true
         self:_notice("新版位置无法验证，请从目录选择章节；旧文件与标注已保留。")
     end
 end
@@ -431,7 +436,7 @@ function ReaderPort:observe(ui, event)
         self.publication = nil
         self.attached_open_id = nil
         self.capture_pending = false
-        self._toc_ref, self._toc_valid, self._last_saved = nil, nil, nil
+        self._toc_ref, self._toc_valid, self._last_saved, self._save_blocked = nil, nil, nil, false
         return true
     end
     if event == "Suspend" then self:save(ui); self:suspend(); return true end
@@ -455,6 +460,7 @@ function ReaderPort:observe(ui, event)
         local xp = self:_xpointer(ui)
         if xp and xp ~= self.last_xpointer then
             self.last_xpointer = xp
+            self._save_blocked = false
             self:_queueCandidate(ui, xp)
             if not self.save_timer then
                 self.save_timer = function() self.save_timer = nil; self:save(ui) end
@@ -466,8 +472,9 @@ function ReaderPort:observe(ui, event)
     return true
 end
 function ReaderPort:save(ui)
-    -- Never overwrite prior-revision progress while initial capture/restoration is still pending!
-    if self.capture_pending then return false end
+    -- Never overwrite prior-revision progress while initial capture/restoration is still pending
+    -- or after an unverified/unavailable restoration until genuine user movement occurs!
+    if self.capture_pending or self._save_blocked then return false end
     ui = ui or self.ui
     local position = self:_position(ui, self:_xpointer(ui))
     if not position then return false end
@@ -515,6 +522,7 @@ function ReaderPort:suppressAutomaticNavigation(callback)
     local pos = self.last_xpointer and self:_position(self.ui, self.last_xpointer) or nil
     self.last_intent_chapter = pos and pos.chapter_key or nil
     self._last_saved = nil
+    self._save_blocked = false
     self.capture_pending = false
     self.suppressed = false
     if not ok then return failure("POSITION_UNAVAILABLE", "Cannot navigate to the requested position") end

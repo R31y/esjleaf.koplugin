@@ -685,12 +685,15 @@ function Screens:markSeen(book)
     end
     if book.has_update then book.has_update=false; if self.library and not self.library.closed then self.library:refresh() end end
 end
-function Screens:detail(book,fallback,refresh)
+function Screens:detail(book,fallback,refresh,replace_views)
     self:markSeen(book)
     if fallback and not self.app:readCache("detail",book.book_id) then return fallback() end
     return self:cachedView("detail",book.book_id,function(c) return c:detail(book.book_id) end,function(detail,old_view)
         detail.cover_url=detail.cover_url or book.cover_url
         if old_view and not old_view.closed then old_view:close() end
+        for _,stale in ipairs(replace_views or {}) do
+            if stale and not stale.closed then stale:close() end
+        end
         return self:showDetail(detail)
     end,{refresh=refresh,retain_view=true})
 end
@@ -714,7 +717,7 @@ function Screens:showDetail(book)
         on_read=function() self:continueLocal(book) end,
         on_download=function() self:pickChapters(book) end,
         on_comments=function() self:comments(book.title,require("esjzone.adapters.esj.routes").detail(book.book_id)) end,
-        on_actions=function() self:detailActions(book) end,
+        on_actions=function() self:detailActions(book,view) end,
         on_summary=function()
             local TextViewer=require("ui/widget/textviewer")
             self:showWindow(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
@@ -852,11 +855,12 @@ function Screens:updateDownloaded(book)
     end
     self:download(book,book.entries,{pub_kind="offline_book",pinned=true,refresh=true})
 end
-function Screens:detailActions(book)
+function Screens:detailActions(book,detail_view)
     local Packaging=require("esjzone.domain.packaging")
     local vols=Packaging.volumes(book.entries)
+    local menu_view
     local items={
-        {text="刷新目录与详情",callback=function() self:detail(book,nil,true) end},
+        {text="刷新目录与详情",callback=function() self:detail(book,nil,true,{menu_view,detail_view}) end},
         {section=true,text="同步"},
         {text="从网站进度继续",callback=function() self:continueRemote(book) end},
         {text="阅读进度",callback=function() self:syncStatus(book) end},
@@ -869,7 +873,8 @@ function Screens:detailActions(book)
     items[#items+1]={text="更新已下载内容",callback=function() self:updateDownloaded(book) end}
     items[#items+1]={section=true,text="收藏"}
     items[#items+1]={text=book.is_favorite==true and "取消收藏" or "加入收藏",callback=function() self:favorite(book,book.is_favorite~=true) end}
-    self:menu(book.title,items)
+    menu_view=self:menu(book.title,items)
+    return menu_view
 end
 function Screens:favorite(book,desired)
     self:task(function()

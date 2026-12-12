@@ -466,6 +466,76 @@ check(rec_saved.rend_id == "rend:recovered" and rec_store:getProgress("rec").ren
     "save() persists the new rend_id even when revision and xpointer match")
 rec_port:observe(rec_ui, "CloseDocument")
 
+-- P0-2 (Round 5): ReaderReady (empty doc_settings) -> FlushSettings writes ch1 -> Suspend -> Resume -> capture
+-- must still see _had_native_pos == false and restore the exact saved chapter-2 XPointer!
+local sus_settings = {}
+local sus_xp = "xp-ch1-start"
+local sus_ui = {
+    document = {
+        file = root .. "/recovered.epub",
+        isXPointerInDocument = function(_, v) return v == "/body/DocFragment[2]/body/p/text().9" end,
+        getTextFromXPointer = function() return "chapter B mid paragraph" end,
+    },
+    doc_settings = {
+        readSetting = function(_, k) return sus_settings[k] end,
+        saveSetting = function(_, k, v) sus_settings[k] = v end,
+    },
+    rolling = {
+        getLastProgress = function() return sus_xp end,
+        onGotoXPointer = function(_, v) sus_xp = v end,
+    },
+    toc = {
+        toc = {{title="ChA", xpointer="xp-a"}, {title="ChB", xpointer="xp-b"}},
+        getTocIndexByPage = function() return sus_xp == "/body/DocFragment[2]/body/p/text().9" and 2 or 1 end,
+    },
+}
+local sus_port = Reader.new{store = rec_store, on_intent = function() end, on_notice = function() end,
+    schedule = schedule, unschedule = unschedule, clock = function() return now end}
+-- Attach with matching revision & rend_id while doc_settings is EMPTY:
+sus_port:attach(sus_ui, rec_pub)
+-- Early suspend before 150ms capture: KOReader flushes chapter-1 last_xpointer into doc_settings!
+sus_settings.last_xpointer = "xp-ch1-start"
+sus_port:observe(sus_ui, "Suspend")
+sus_port:observe(sus_ui, "Resume")
+advance(0.2)
+check(sus_xp == "/body/DocFragment[2]/body/p/text().9" and sus_port.resume_precision == "same-content-xpointer",
+    "early FlushSettings+Suspend before capture must not defeat missing-sidecar restoration")
+sus_port:observe(sus_ui, "CloseDocument")
+
+-- P0-3 (Round 5): Unverified single-chapter fallback blocks Suspend/CloseDocument saves until real movement!
+local blk_store = memoryStore()
+blk_store:saveProgress({
+    book_id = "blk", chapter_key = "ch-1", content_revision = "rev-new",
+    rend_id = "rend:offline", publication_revision = "rev-offline",
+    xpointer = "/body/DocFragment[1]/body/p[40]/text().0", local_seq = 12,
+})
+local blk_xp = "xp-old-online-ch1"
+local blk_ui = {
+    document = {file = root .. "/online-old.epub"},
+    rolling = {getLastProgress = function() return blk_xp end, onGotoXPointer = function() end},
+    toc = {toc = {{title = "Handmade Custom TOC", xpointer = "xp-custom"}}, getTocIndexByPage = function() return 1 end},
+}
+local blk_pub = {
+    book_id = "blk", rend_id = "rend:online", revision = "rev-online-old",
+    epub_path = root .. "/online-old.epub",
+    entries = {{chapter_key = "ch-1", title = "Chapter 1", content_revision = "rev-old", spine_index = 1}},
+}
+local blk_notices = 0
+local blk_port = Reader.new{store = blk_store, on_intent = function() end,
+    on_notice = function() blk_notices = blk_notices + 1 end,
+    schedule = schedule, unschedule = unschedule, clock = function() return now end}
+blk_port:attach(blk_ui, blk_pub); advance(0.2)
+check(blk_port.resume_precision == "unavailable" and blk_notices == 1)
+blk_port:observe(blk_ui, "Suspend")
+blk_port:observe(blk_ui, "CloseDocument")
+check(blk_store:getProgress("blk").xpointer == "/body/DocFragment[1]/body/p[40]/text().0",
+    "unavailable single-chapter restoration must not overwrite saved breakpoint on Suspend or CloseDocument")
+-- Once the user genuinely moves to a new page, saving resumes normally:
+blk_port:attach(blk_ui, blk_pub); advance(0.2)
+blk_xp = "xp-user-turned-page"; blk_port:observe(blk_ui, "PageUpdate"); advance(0.2)
+check(assert(blk_port:save(blk_ui)).xpointer == "xp-user-turned-page", "genuine movement unblocks saves")
+blk_port:observe(blk_ui, "CloseDocument")
+
 -- P2-1: Dwell suppressed while ReaderUI is covered rearms once uncovered via onUncovered().
 local cov_intents = {}
 local cov_xp = "xp-cov-1"

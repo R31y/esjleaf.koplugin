@@ -1,5 +1,6 @@
 local Epub = require("esjzone.infra.epub")
 local Packaging = require("esjzone.domain.packaging")
+local Util = require("esjzone.domain.util")
 local Download = {}
 Download.__index = Download
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
@@ -287,6 +288,26 @@ function Download:_save(job, dirty)
     if not owned then return nil,oe end
     return self.store:saveDownloadJob(job, dirty)
 end
+local function active_family_rend_ids(store, book_id, pub_kind, volume_key)
+    local pubs, err = store:listPublications(book_id)
+    if not pubs then return nil, err end
+    local ids = {}
+    for _, ap in ipairs(pubs) do
+        if not ap.archived and ap.is_active ~= false and ap.kind == pub_kind
+            and (pub_kind ~= "offline_volume" or ap.volume_key == volume_key) then
+            ids[#ids + 1] = ap.rend_id
+        end
+    end
+    table.sort(ids)
+    return ids
+end
+
+local function rend_lists_equal(a, b)
+    if #a ~= #b then return false end
+    for i = 1, #a do if a[i] ~= b[i] then return false end end
+    return true
+end
+
 function Download:enqueue(selection, options)
     options = options or {}
     if not selection or not selection.book or not selection.entries or #selection.entries == 0 then
@@ -296,6 +317,19 @@ function Download:enqueue(selection, options)
     local pub_kind=options.pub_kind or "custom_selection"
     local volume_key=options.volume_key
     local volume_title=options.volume_title
+    -- Refuse enqueuing a stale catalog selection for replacement-capable kinds when the cached
+    -- detail already holds a newer catalog_revision (e.g. a stale action menu left underneath).
+    if (pub_kind == "offline_volume" or pub_kind == "offline_book")
+        and type(self.store.getCacheEntry) == "function" then
+        local cached, ce = self.store:getCacheEntry("cache/detail/" .. Util.digest(selection.book.book_id))
+        if ce then return nil, ce end
+        local latest = cached and cached.value
+        local latest_rev = type(latest) == "table" and type(latest.catalog_revision) == "string"
+            and latest.catalog_revision ~= "" and latest.catalog_revision or nil
+        if latest_rev and catalog_revision ~= latest_rev then
+            return failure("CATALOG_STALE", "目录已有更新，请刷新详情后再下载")
+        end
+    end
     local ids = {tostring(selection.book.book_id), tostring(selection.book.title),
         tostring(catalog_revision or "derived"), options.image_policy or "all"}
     if pub_kind ~= "custom_selection" or volume_key then
@@ -341,7 +375,11 @@ function Download:enqueue(selection, options)
     local stale_matches = 0
     for _, job in ipairs(jobs) do
         if job.job_id == dedup_id or job.dedup_id == dedup_id then
-            if not options.refresh and job.state == "READY" then
+            if job.state == "FAILED" and job.last_error == "LIBRARY_CHANGED" then
+                -- Terminal stale job: never deduplicate onto it; start a fresh task.
+                stale_matches = stale_matches + 1
+                refresh_generation = math.max(refresh_generation, job.refresh_generation or 0)
+            elseif not options.refresh and job.state == "READY" then
                 local intact, ie = ready_job_intact(job)
                 if ie then return nil, ie end
                 if intact then
@@ -372,16 +410,9 @@ function Download:enqueue(selection, options)
     -- delete a newer completed download committed in the meantime.
     local expected_family_rend_ids
     if pub_kind == "offline_volume" or pub_kind == "offline_book" then
-        local existing_pubs, epe = self.store:listPublications(selection.book.book_id)
-        if not existing_pubs then return nil, epe end
-        expected_family_rend_ids = {}
-        for _, ap in ipairs(existing_pubs) do
-            if not ap.archived and ap.is_active ~= false and ap.kind == pub_kind
-                and (pub_kind ~= "offline_volume" or ap.volume_key == volume_key) then
-                expected_family_rend_ids[#expected_family_rend_ids + 1] = ap.rend_id
-            end
-        end
-        table.sort(expected_family_rend_ids)
+        local epe
+        expected_family_rend_ids, epe = active_family_rend_ids(self.store, selection.book.book_id, pub_kind, volume_key)
+        if not expected_family_rend_ids then return nil, epe end
     end
     local job = {job_id=job_id, book_id=tostring(selection.book.book_id), book=selection.book,account_key=self.account_key,
         dedup_id=dedup_id,refresh_generation=refresh_generation,refresh=options.refresh==true,
@@ -431,6 +462,18 @@ function Download:step(value, options)
     job._dirty = {}
     if job.state == "READY" or job.state == "PAUSED" or job.state == "CANCELLED_RESUMABLE" then return job end
     if job.retry_at and os.time() < job.retry_at then job.state="RETRY_WAIT"; return job end
+    -- Preflight family staleness before doing network/build work so a resumed stale job fails
+    -- cleanly without writing orphan EPUBs or staying active (BOOK_BUSY).
+    if type(job.expected_family_rend_ids) == "table"
+        and (job.pub_kind == "offline_volume" or job.pub_kind == "offline_book") then
+        local cur_ids, cie = active_family_rend_ids(self.store, job.book_id, job.pub_kind, job.volume_key)
+        if not cur_ids then return nil, cie end
+        if not rend_lists_equal(cur_ids, job.expected_family_rend_ids) then
+            job.state = "FAILED"
+            job.last_error = "LIBRARY_CHANGED"
+            return job
+        end
+    end
     -- Chapters already marked complete are skipped without touching their files (O(1) each);
     -- they are verified once, together, before the EPUB is built.
     for _, entry in ipairs(job.selected_chapters) do
@@ -522,6 +565,7 @@ function Download:step(value, options)
     job.publications = pubs
     job.publication = pubs[1]
     job.sliced = #pubs > 1
+    job._created_files = created_files
     job.state = "READY"
     return job
 end
@@ -531,7 +575,9 @@ function Download:commitStep(job)
     -- Step saves are always partial (the job must still exist); on failure the touched keys stay
     -- on the job, so committing it again can never turn into a full save that recreates it.
     local dirty = job._dirty or {}
+    local created = job._created_files
     job._dirty = nil
+    job._created_files = nil
     local pubs = (type(job.publications) == "table" and #job.publications > 0) and job.publications or job.publication
     local replace_family = job.pub_kind == "offline_volume" or job.pub_kind == "offline_book"
     local commit_opts
@@ -563,7 +609,23 @@ function Download:commitStep(job)
         end
     end
     local ok, info = self.store:commitJobStep(job, dirty, pubs, commit_opts)
-    if not ok then job._dirty = dirty; return nil, info end
+    if not ok then
+        if type(info) == "table" and info.code == "LIBRARY_CHANGED" then
+            -- Clean up newly written unregistered EPUBs from this rejected attempt and persist the
+            -- terminal FAILED state so future downloads are not blocked by BOOK_BUSY.
+            for _, p in ipairs(created or {}) do
+                if not self:_shouldPreserve(p) and Epub.exists(p) then os.remove(p) end
+            end
+            job.state = "FAILED"
+            job.last_error = "LIBRARY_CHANGED"
+            job.publication, job.publications = nil, nil
+            pcall(self.store.saveDownloadJob, self.store, job, {})
+            return nil, info
+        end
+        job._dirty = dirty
+        job._created_files = created
+        return nil, info
+    end
     -- Unlink unannotated, closed superseded EPUBs only after the SQLite transaction succeeded.
     if type(info) == "table" and type(info.deleted_paths) == "table" then
         local active = {}

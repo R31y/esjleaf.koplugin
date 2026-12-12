@@ -181,31 +181,57 @@ function Packaging.resolveVolumeTargets(publications, volumes)
             end
         end
     end
-    -- Step 2: bijective overlap matches, filtered to refuse destructive replacement if any missing
-    -- chapter of the matched old family still lives in another catalog volume.
-    local matched = Packaging.matchDownloadedVolumes(publications, volumes)
-    local matched_by_entries = {}
-    for _, m in ipairs(matched) do matched_by_entries[m.entries] = m end
+    -- Step 2: bijective overlap scoring ONLY over safe unclaimed families (exclude any family
+    -- whose missing chapters still exist in another current catalog volume BEFORE scoring, so a
+    -- retained pre-split family cannot tie-block an eligible split family from updating).
+    local vol_best = {} -- idx -> {vkey, overlap, tied}
+    local pub_best = {} -- vkey -> {idx, overlap, tied}
+    for idx = 1, #(volumes or {}) do
+        if not exact_by_idx[idx] then
+            local vs = vol_sets[idx]
+            local vb_key, vb_n, vb_tied = nil, 0, false
+            for vkey, fs in pairs(active_chapters) do
+                if not claimed_vkeys[vkey] then
+                    local safe = true
+                    local overlap = 0
+                    for ck in pairs(fs) do
+                        if vs[ck] then
+                            overlap = overlap + 1
+                        elseif (catalog_count[ck] or 0) > 0 then
+                            safe = false; break
+                        end
+                    end
+                    if safe and overlap > 0 then
+                        if overlap > vb_n then vb_key, vb_n, vb_tied = vkey, overlap, false
+                        elseif overlap == vb_n then vb_tied = true end
+                        local pb = pub_best[vkey]
+                        if not pb or overlap > pb.overlap then
+                            pub_best[vkey] = {vol_idx = idx, overlap = overlap, tied = false}
+                        elseif overlap == pb.overlap then
+                            pb.tied = true
+                        end
+                    end
+                end
+            end
+            if vb_key and not vb_tied then
+                vol_best[idx] = {vkey = vb_key, overlap = vb_n}
+            end
+        end
+    end
     local used_keys = {}
     for k in pairs(occupied) do used_keys[k] = true end
     local resolved = {}
     for idx, vol in ipairs(volumes or {}) do
         local chosen = exact_by_idx[idx]
         if not chosen then
-            local m = matched_by_entries[vol.entries]
-            if m and not claimed_vkeys[m.volume_key] then
-                local fs = active_chapters[m.volume_key] or {}
-                local vs = vol_sets[idx]
-                local safe = true
-                for ck in pairs(fs) do
-                    if not vs[ck] and (catalog_count[ck] or 0) > 0 then
-                        safe = false; break
-                    end
-                end
-                if safe then
-                    chosen = m
-                    claimed_vkeys[m.volume_key] = true
-                end
+            local vb = vol_best[idx]
+            local pb = vb and pub_best[vb.vkey]
+            if vb and pb and not pb.tied and pb.vol_idx == idx and not claimed_vkeys[vb.vkey] then
+                chosen = {
+                    volume_key = vb.vkey, raw_volume_id = vol.raw_volume_id,
+                    volume_title = vol.volume_title, entries = vol.entries, matched = true,
+                }
+                claimed_vkeys[vb.vkey] = true
             end
         end
         if chosen then

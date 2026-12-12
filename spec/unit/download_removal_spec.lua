@@ -524,6 +524,41 @@ return function(t)
         t.ok(reading:resolveChapter(b47,"/forum/47/2.html"),"unselected smaller half chapter 2 still resolves offline")
         t.ok(reading:resolveChapter(b47,"/forum/47/5.html"),"newly downloaded larger half chapter 5 resolves offline")
 
+        -- 6c. Stale catalog selection (e.g. old action menu) is refused with CATALOG_STALE when
+        --     cached detail already holds a newer catalog_revision; newer slices survive untouched.
+        local b48_old={book_id="48",title="StaleCat",catalog_revision="cat-v1"}
+        local b48_new={book_id="48",title="StaleCat",catalog_revision="cat-v2"}
+        local e48={}
+        for i=1,3 do e48[i]={kind="chapter",chapter_key="/forum/48/"..i..".html",title="E"..i} end
+        store:putCacheEntry("cache/detail/"..Util.digest("48"),"detail",b48_new,os.time())
+        run_job(assert(downloads:enqueue({book=b48_new,entries=e48,catalog_revision="cat-v2"},
+            {pub_kind="offline_book",pinned=true})))
+        local stale_cat,sce=downloads:enqueue({book=b48_old,entries={e48[1],e48[2]},catalog_revision="cat-v1"},
+            {pub_kind="offline_book",pinned=true})
+        t.eq(stale_cat,nil); t.eq(sce.code,"CATALOG_STALE","stale detail catalog refused before enqueue")
+        t.ok(reading:resolveChapter(b48_new,e48[3].chapter_key),"newer chapter 3 stays available offline")
+
+        -- 6d. Split family B=[3,4] still matches B'=[3,4,5] even when pre-split [1,2,3,4] is retained.
+        local split_retained={
+            {kind="offline_volume",volume_key="vol:orig",archived=false,is_active=true,
+                entries={{chapter_key="k1"},{chapter_key="k2"},{chapter_key="k3"},{chapter_key="k4"}}},
+            {kind="offline_volume",volume_key="vol:A",archived=false,is_active=true,
+                entries={{chapter_key="k1"},{chapter_key="k2"}}},
+            {kind="offline_volume",volume_key="vol:B",archived=false,is_active=true,
+                entries={{chapter_key="k3"},{chapter_key="k4"}}},
+        }
+        local grown_vols=Packaging.volumes({
+            {kind="chapter",chapter_key="k1",volume_id="va",volume_title="A"},
+            {kind="chapter",chapter_key="k2",volume_id="va",volume_title="A"},
+            {kind="chapter",chapter_key="k3",volume_id="vb",volume_title="B"},
+            {kind="chapter",chapter_key="k4",volume_id="vb",volume_title="B"},
+            {kind="chapter",chapter_key="k5",volume_id="vb",volume_title="B"},
+        })
+        local rt_grown=Packaging.resolveVolumeTargets(split_retained,grown_vols)
+        t.eq(rt_grown[1].volume_key,"vol:A"); t.eq(rt_grown[1].matched,true)
+        t.eq(rt_grown[2].volume_key,"vol:B","unsafe pre-split family excluded before scoring so B updates cleanly")
+        t.eq(rt_grown[2].matched,true)
+
         -- 7. Renamed catalog chapter packages with its new title when reusing CAS bytes.
         local renamed_c1={kind="chapter",chapter_key=c1.chapter_key,title="Renamed Chapter One"}
         local pub_renamed=assert(reading:prepare(b45,{renamed_c1},{offline=true,pub_kind="offline_volume",volume_key="vol:ren",pinned=true}))

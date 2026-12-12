@@ -887,16 +887,33 @@ end)()
     while new_j.state ~= "READY" do new_j = assert(d95:step(new_j)); assert(d95:commitStep(new_j)) end
     assert(#assert(store:listPublications("95")) == 2)
     local p95_2 = new_j.publications[2].epub_path
-    -- Now resume the stale old FAILED job: its final commit must be rejected with LIBRARY_CHANGED!
+    -- Now resume the stale old FAILED job: preflight rejects it as FAILED / LIBRARY_CHANGED,
+    -- leaves no orphan EPUB, and does not block subsequent downloads with BOOK_BUSY!
     assert(d95:resume(old_j))
-    old_j = assert(d95:step(old_j)); assert(d95:commitStep(old_j)) -- fetches/caches chapter 1
-    old_j = assert(d95:step(old_j)) -- builds slice 1
-    assert(old_j.state == "READY")
-    local stale_ok, stale_err = d95:commitStep(old_j)
-    assert(stale_ok == nil and stale_err and stale_err.code == "LIBRARY_CHANGED",
-        "stale resumed job must be rejected with LIBRARY_CHANGED: " .. tostring(stale_err and stale_err.code))
+    old_j = assert(d95:step(old_j))
+    assert(old_j.state == "FAILED" and old_j.last_error == "LIBRARY_CHANGED",
+        "stale resumed job preflight fails cleanly: " .. tostring(old_j.state) .. "/" .. tostring(old_j.last_error))
+    assert(d95:commitStep(old_j))
+    local reloaded_stale = assert(store:getDownloadJob(old_j.job_id))
+    assert(reloaded_stale.state == "FAILED" and reloaded_stale.last_error == "LIBRARY_CHANGED")
     assert(#assert(store:listPublications("95")) == 2 and Epub.exists(p95_2),
         "newer 2-slice volume remains intact after stale job rejection")
+    -- Also verify transactional LIBRARY_CHANGED path (concurrent change after step() built an EPUB):
+    local race_j = assert(d95:enqueue({book = b95, entries = {e95_1}},
+        {pub_kind = "offline_volume", volume_key = "vol:95", volume_title = "V1", pinned = true}))
+    assert(race_j.state == "QUEUED" and race_j.job_id ~= old_j.job_id,
+        "stale FAILED job neither triggers BOOK_BUSY nor hijacks deduplication")
+    race_j = assert(d95:step(race_j)); assert(d95:commitStep(race_j))
+    race_j = assert(d95:step(race_j))
+    assert(race_j.state == "READY")
+    -- Simulate family changing between step() and commitStep() by mutating expected_family_rend_ids:
+    race_j.expected_family_rend_ids = {"rend:stale-other"}
+    local race_ok, race_err = d95:commitStep(race_j)
+    assert(race_ok == nil and race_err and race_err.code == "LIBRARY_CHANGED")
+    local reloaded_race = assert(store:getDownloadJob(race_j.job_id))
+    assert(reloaded_race.state == "FAILED" and reloaded_race.last_error == "LIBRARY_CHANGED",
+        "transactional LIBRARY_CHANGED persists terminal FAILED state")
+    assert(#assert(store:listPublications("95")) == 2 and Epub.exists(p95_2))
     store:close()
 end)()
 
