@@ -479,6 +479,7 @@ local sus_ui = {
     doc_settings = {
         readSetting = function(_, k) return sus_settings[k] end,
         saveSetting = function(_, k, v) sus_settings[k] = v end,
+        delSetting = function(_, k) sus_settings[k] = nil end,
     },
     rolling = {
         getLastProgress = function() return sus_xp end,
@@ -497,10 +498,17 @@ sus_port:attach(sus_ui, rec_pub)
 sus_settings.last_xpointer = "xp-ch1-start"
 sus_port:observe(sus_ui, "Suspend")
 sus_port:observe(sus_ui, "Resume")
-advance(0.2)
-check(sus_xp == "/body/DocFragment[2]/body/p/text().9" and sus_port.resume_precision == "same-content-xpointer",
-    "early FlushSettings+Suspend before capture must not defeat missing-sidecar restoration")
+-- P0-3 (Round 6): Wake-up profile closes ReaderUI BEFORE the rearmed 150ms capture fires!
 sus_port:observe(sus_ui, "CloseDocument")
+-- Fresh ReaderPort reopens with those flushed settings (last_xpointer="xp-ch1-start", esj_pending_restore=true):
+local sus_port2 = Reader.new{store = rec_store, on_intent = function() end, on_notice = function() end,
+    schedule = schedule, unschedule = unschedule, clock = function() return now end}
+sus_port2:attach(sus_ui, rec_pub)
+advance(0.2)
+check(sus_xp == "/body/DocFragment[2]/body/p/text().9" and sus_port2.resume_precision == "same-content-xpointer",
+    "interrupted capture closed before rearmed capture must not poison next attachment")
+check(sus_settings.esj_pending_restore == nil, "pending-restore marker cleared after verified restoration")
+sus_port2:observe(sus_ui, "CloseDocument")
 
 -- P0-3 (Round 5): Unverified single-chapter fallback blocks Suspend/CloseDocument saves until real movement!
 local blk_store = memoryStore()
@@ -526,6 +534,9 @@ local blk_port = Reader.new{store = blk_store, on_intent = function() end,
     schedule = schedule, unschedule = unschedule, clock = function() return now end}
 blk_port:attach(blk_ui, blk_pub); advance(0.2)
 check(blk_port.resume_precision == "unavailable" and blk_notices == 1)
+-- P2-1: Failed suppressAutomaticNavigation must preserve _save_blocked!
+local nav_fail = blk_port:suppressAutomaticNavigation(function() error("boom") end)
+check(nav_fail == nil and blk_port._save_blocked == true, "failed suppressed navigation keeps save block")
 blk_port:observe(blk_ui, "Suspend")
 blk_port:observe(blk_ui, "CloseDocument")
 check(blk_store:getProgress("blk").xpointer == "/body/DocFragment[1]/body/p[40]/text().0",

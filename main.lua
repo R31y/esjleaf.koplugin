@@ -158,7 +158,18 @@ end
 function ESJ:openNeighbor(step,from_boundary)
     if self.switching then return true end
     local context=self:readingContext(); if not context then return false end
-    local from=not from_boundary and self:currentIndex(context) or (step>0 and context.last or context.first)
+    local from
+    if not from_boundary then
+        from=self:currentIndex(context)
+    elseif step>0 then
+        from=context.last
+    else
+        from=context.first
+    end
+    if not from then
+        self.screens:info("目录已变更，无法定位当前章节，请从目录选择。")
+        return true
+    end
     local entry=neighbor(context.book.entries,from,step)
     if not entry then self.screens:info(step>0 and "已是最后一章" or "已是第一章"); return true end
     -- Within a multi-chapter volume/book EPUB, dismiss any ESJ overlays and jump in-place (0 reload).

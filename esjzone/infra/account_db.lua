@@ -20,7 +20,8 @@ AccountDB.STORE_METHODS = {
     getSyncBase = true, saveSyncBase = true, saveSyncBaseIfIdle = true, confirmSync = true,
     getChapterBlob = true, upsertChapterBlob = true,
     listPublications = true, listArchivedPublications = true, findPublicationByPath = true,
-    listPublicationBookIds = true, commitPublication = true, replacePublications = true,
+    listPublicationBookIds = true, listActiveFamilyRendIds = true,
+    commitPublication = true, replacePublications = true,
     archiveRenditions = true, purgeArchivedRendition = true, publicationGen = true,
     saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
     applyLibraryRemoval = true, commitJobStep = true,
@@ -551,6 +552,34 @@ end
 function AccountDB:listPublicationBookIds()
     local rows, err = self.db:queryAll(
         "SELECT DISTINCT book_id FROM publication_renditions WHERE archived = 0 ORDER BY book_id;", {})
+    if not rows then return nil, err end
+    local out = {}
+    for i = 1, #rows do out[i] = rows[i][1] end
+    return out
+end
+
+-- Narrow query returning only sorted active rendition IDs for a logical family (0 chapter rows
+-- hydrated), used by Download:enqueue / step preflight.
+function AccountDB:listActiveFamilyRendIds(book_id, kind, volume_key)
+    local sql, args
+    if kind == "offline_volume" and type(volume_key) == "string" and volume_key ~= "" then
+        sql = [[SELECT r.rend_id FROM publication_renditions r
+                JOIN publications p ON p.pub_id = r.pub_id
+                WHERE r.archived = 0 AND r.rend_id = p.active_rend_id
+                  AND r.book_id = ? AND p.kind = 'offline_volume' AND p.volume_key = ?
+                ORDER BY r.rend_id ASC;]]
+        args = {tostring(book_id), volume_key}
+    elseif kind == "offline_book" then
+        sql = [[SELECT r.rend_id FROM publication_renditions r
+                JOIN publications p ON p.pub_id = r.pub_id
+                WHERE r.archived = 0 AND r.rend_id = p.active_rend_id
+                  AND r.book_id = ? AND p.kind = 'offline_book'
+                ORDER BY r.rend_id ASC;]]
+        args = {tostring(book_id)}
+    else
+        return {}
+    end
+    local rows, err = self.db:queryAll(sql, args)
     if not rows then return nil, err end
     local out = {}
     for i = 1, #rows do out[i] = rows[i][1] end

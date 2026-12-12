@@ -289,6 +289,9 @@ function Download:_save(job, dirty)
     return self.store:saveDownloadJob(job, dirty)
 end
 local function active_family_rend_ids(store, book_id, pub_kind, volume_key)
+    if type(store.listActiveFamilyRendIds) == "function" then
+        return store:listActiveFamilyRendIds(book_id, pub_kind, volume_key)
+    end
     local pubs, err = store:listPublications(book_id)
     if not pubs then return nil, err end
     local ids = {}
@@ -300,6 +303,22 @@ local function active_family_rend_ids(store, book_id, pub_kind, volume_key)
     end
     table.sort(ids)
     return ids
+end
+
+local function check_catalog_fresh(store, book_id, catalog_revision, pub_kind)
+    if (pub_kind ~= "offline_volume" and pub_kind ~= "offline_book")
+        or type(store.getCacheEntry) ~= "function" then
+        return true
+    end
+    local cached, ce = store:getCacheEntry("cache/detail/" .. Util.digest(book_id))
+    if ce then return nil, ce end
+    local latest = cached and cached.value
+    local latest_rev = type(latest) == "table" and type(latest.catalog_revision) == "string"
+        and latest.catalog_revision ~= "" and latest.catalog_revision or nil
+    if latest_rev and catalog_revision ~= latest_rev then
+        return failure("CATALOG_STALE", "目录已有更新，请刷新详情后再下载")
+    end
+    return true
 end
 
 local function rend_lists_equal(a, b)
@@ -319,17 +338,8 @@ function Download:enqueue(selection, options)
     local volume_title=options.volume_title
     -- Refuse enqueuing a stale catalog selection for replacement-capable kinds when the cached
     -- detail already holds a newer catalog_revision (e.g. a stale action menu left underneath).
-    if (pub_kind == "offline_volume" or pub_kind == "offline_book")
-        and type(self.store.getCacheEntry) == "function" then
-        local cached, ce = self.store:getCacheEntry("cache/detail/" .. Util.digest(selection.book.book_id))
-        if ce then return nil, ce end
-        local latest = cached and cached.value
-        local latest_rev = type(latest) == "table" and type(latest.catalog_revision) == "string"
-            and latest.catalog_revision ~= "" and latest.catalog_revision or nil
-        if latest_rev and catalog_revision ~= latest_rev then
-            return failure("CATALOG_STALE", "目录已有更新，请刷新详情后再下载")
-        end
-    end
+    local fresh, fe = check_catalog_fresh(self.store, selection.book.book_id, catalog_revision, pub_kind)
+    if not fresh then return nil, fe end
     local ids = {tostring(selection.book.book_id), tostring(selection.book.title),
         tostring(catalog_revision or "derived"), options.image_policy or "all"}
     if pub_kind ~= "custom_selection" or volume_key then
@@ -375,7 +385,7 @@ function Download:enqueue(selection, options)
     local stale_matches = 0
     for _, job in ipairs(jobs) do
         if job.job_id == dedup_id or job.dedup_id == dedup_id then
-            if job.state == "FAILED" and job.last_error == "LIBRARY_CHANGED" then
+            if job.state == "FAILED" and (job.last_error == "LIBRARY_CHANGED" or job.last_error == "CATALOG_STALE") then
                 -- Terminal stale job: never deduplicate onto it; start a fresh task.
                 stale_matches = stale_matches + 1
                 refresh_generation = math.max(refresh_generation, job.refresh_generation or 0)
@@ -448,7 +458,18 @@ function Download:resume(value)
     local job, e = locate(self, value)
     if not job then if e then return nil,e end; return failure("NOT_FOUND", "Download task was not found") end
     local owned, oe=self:_owned(job); if not owned then return nil,oe end
-    if job.state ~= "READY" then job.state = "QUEUED"; job.last_error = nil end
+    if job.state ~= "READY" then
+        local fresh, fe = check_catalog_fresh(self.store, job.book_id, job.catalog_revision, job.pub_kind)
+        if not fresh then
+            if fe and fe.code == "CATALOG_STALE" then
+                job.state, job.last_error = "FAILED", "CATALOG_STALE"
+                local saved, se = self:_save(job, {})
+                if not saved then return nil, se end
+            end
+            return nil, fe
+        end
+        job.state = "QUEUED"; job.last_error = nil
+    end
     return self:_save(job, {})
 end
 -- One bounded unit of work per invocation. Caller runs it in the cancellable
@@ -462,16 +483,25 @@ function Download:step(value, options)
     job._dirty = {}
     if job.state == "READY" or job.state == "PAUSED" or job.state == "CANCELLED_RESUMABLE" then return job end
     if job.retry_at and os.time() < job.retry_at then job.state="RETRY_WAIT"; return job end
-    -- Preflight family staleness before doing network/build work so a resumed stale job fails
-    -- cleanly without writing orphan EPUBs or staying active (BOOK_BUSY).
-    if type(job.expected_family_rend_ids) == "table"
-        and (job.pub_kind == "offline_volume" or job.pub_kind == "offline_book") then
-        local cur_ids, cie = active_family_rend_ids(self.store, job.book_id, job.pub_kind, job.volume_key)
-        if not cur_ids then return nil, cie end
-        if not rend_lists_equal(cur_ids, job.expected_family_rend_ids) then
-            job.state = "FAILED"
-            job.last_error = "LIBRARY_CHANGED"
-            return job
+    -- Preflight catalog & family staleness before doing network/build work so a resumed stale job
+    -- fails cleanly without writing orphan EPUBs or staying active (BOOK_BUSY).
+    if job.pub_kind == "offline_volume" or job.pub_kind == "offline_book" then
+        local fresh, fe = check_catalog_fresh(self.store, job.book_id, job.catalog_revision, job.pub_kind)
+        if not fresh then
+            if fe and fe.code == "CATALOG_STALE" then
+                job.state, job.last_error = "FAILED", "CATALOG_STALE"
+                return job
+            end
+            return nil, fe
+        end
+        if type(job.expected_family_rend_ids) == "table" then
+            local cur_ids, cie = active_family_rend_ids(self.store, job.book_id, job.pub_kind, job.volume_key)
+            if not cur_ids then return nil, cie end
+            if not rend_lists_equal(cur_ids, job.expected_family_rend_ids) then
+                job.state = "FAILED"
+                job.last_error = "LIBRARY_CHANGED"
+                return job
+            end
         end
     end
     -- Chapters already marked complete are skipped without touching their files (O(1) each);
@@ -619,7 +649,8 @@ function Download:commitStep(job)
             job.state = "FAILED"
             job.last_error = "LIBRARY_CHANGED"
             job.publication, job.publications = nil, nil
-            pcall(self.store.saveDownloadJob, self.store, job, {})
+            local saved, se = self.store:saveDownloadJob(job, {})
+            if not saved then return nil, se end
             return nil, info
         end
         job._dirty = dirty

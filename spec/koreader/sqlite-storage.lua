@@ -906,14 +906,62 @@ end)()
     race_j = assert(d95:step(race_j)); assert(d95:commitStep(race_j))
     race_j = assert(d95:step(race_j))
     assert(race_j.state == "READY")
+    local rejected_epub = race_j.publication.epub_path
+    -- Capture newly built path (e95_1 was built fresh for this single-chapter offline_volume or reused;
+    -- if newly built, commitStep must unlink it on LIBRARY_CHANGED).
+    local was_newly_built = race_j._created_files and #race_j._created_files > 0
     -- Simulate family changing between step() and commitStep() by mutating expected_family_rend_ids:
     race_j.expected_family_rend_ids = {"rend:stale-other"}
     local race_ok, race_err = d95:commitStep(race_j)
     assert(race_ok == nil and race_err and race_err.code == "LIBRARY_CHANGED")
+    if was_newly_built then assert(not Epub.exists(rejected_epub), "newly built rejected EPUB must be unlinked") end
     local reloaded_race = assert(store:getDownloadJob(race_j.job_id))
     assert(reloaded_race.state == "FAILED" and reloaded_race.last_error == "LIBRARY_CHANGED",
         "transactional LIBRARY_CHANGED persists terminal FAILED state")
     assert(#assert(store:listPublications("95")) == 2 and Epub.exists(p95_2))
+
+    -- 15. Resumed stale contraction after refresh that reused identical rend_ids (real SQLite):
+    -- 2-ch book active -> catalog shrinks to 1-ch & fails -> catalog returns to 2-ch (same rend_ids!)
+    -- -> resuming old 1-ch job is rejected with CATALOG_STALE; chapter 2 stays active!
+    local Util = require("esjzone.domain.util")
+    local b96_v2 = {book_id = "96", title = "CatBounce", catalog_revision = "rev-2ch"}
+    local b96_v1 = {book_id = "96", title = "CatBounce", catalog_revision = "rev-1ch"}
+    local e96_1 = {kind = "chapter", chapter_key = "/f/96/1.html", title = "B1"}
+    local e96_2 = {kind = "chapter", chapter_key = "/f/96/2.html", title = "B2"}
+    local fail_96 = false
+    local r96 = Reading.new{root = fam_root, store = store, client = {chapter = function(_, entry)
+        if fail_96 then return nil, {code = "EMPTY_CHAPTER", message = "fail", retryable = false} end
+        return {xhtml = "<p>" .. entry.title .. "</p>", asset_refs = {}, completeness = "complete"}
+    end}}
+    local d96 = Download.new{store = store, reading = r96, account_key = "acct-j",
+        limits = {max_chapters = 1, max_xhtml_bytes = 1024 * 1024, max_asset_bytes = 1024 * 1024}}
+    assert(store:putCacheEntry("cache/detail/" .. Util.digest("96"), "detail", b96_v2, os.time()))
+    local j96_init = assert(d96:enqueue({book = b96_v2, entries = {e96_1, e96_2}, catalog_revision = "rev-2ch"},
+        {pub_kind = "offline_book", pinned = true}))
+    while j96_init.state ~= "READY" do j96_init = assert(d96:step(j96_init)); assert(d96:commitStep(j96_init)) end
+    local rids_before = assert(store:listActiveFamilyRendIds("96", "offline_book"))
+    assert(#rids_before == 2)
+    -- Catalog contracts temporarily to 1-ch; update job fails with original rend_ids snapshotted.
+    assert(store:putCacheEntry("cache/detail/" .. Util.digest("96"), "detail", b96_v1, os.time()))
+    fail_96 = true
+    local j96_stale = assert(d96:enqueue({book = b96_v1, entries = {e96_1}, catalog_revision = "rev-1ch"},
+        {pub_kind = "offline_book", pinned = true, refresh = true}))
+    j96_stale = assert(d96:step(j96_stale)); assert(d96:commitStep(j96_stale))
+    assert(j96_stale.state == "FAILED")
+    -- Catalog returns to 2-ch and refresh succeeds reusing the exact same rend_ids!
+    fail_96 = false
+    assert(store:putCacheEntry("cache/detail/" .. Util.digest("96"), "detail", b96_v2, os.time()))
+    local j96_back = assert(d96:enqueue({book = b96_v2, entries = {e96_1, e96_2}, catalog_revision = "rev-2ch"},
+        {pub_kind = "offline_book", pinned = true, refresh = true}))
+    while j96_back.state ~= "READY" do j96_back = assert(d96:step(j96_back)); assert(d96:commitStep(j96_back)) end
+    local rids_after = assert(store:listActiveFamilyRendIds("96", "offline_book"))
+    assert(#rids_after == 2 and rids_after[1] == rids_before[1] and rids_after[2] == rids_before[2])
+    -- Resuming old 1-ch failed job must be rejected with CATALOG_STALE!
+    local res_ok, res_err = d96:resume(j96_stale)
+    assert(res_ok == nil and res_err and res_err.code == "CATALOG_STALE",
+        "resuming stale contracted job must fail with CATALOG_STALE")
+    assert(#assert(store:listPublications("96")) == 2 and r96:resolveChapter(b96_v2, e96_2.chapter_key) ~= nil,
+        "chapter 2 survives stale contraction resume")
     store:close()
 end)()
 

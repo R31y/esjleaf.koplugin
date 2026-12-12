@@ -7,6 +7,15 @@ local pending_open = {}
 local pending_open_seq = 0
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
 local function ui_manager() return require("ui/uimanager") end
+local PENDING_RESTORE_KEY = "esj_pending_restore"
+local function clear_pending_restore_marker(ui)
+    if not (ui and ui.doc_settings) then return end
+    if type(ui.doc_settings.delSetting) == "function" then
+        ui.doc_settings:delSetting(PENDING_RESTORE_KEY)
+    elseif type(ui.doc_settings.saveSetting) == "function" then
+        ui.doc_settings:saveSetting(PENDING_RESTORE_KEY, nil)
+    end
+end
 -- True when ui is not covered by a fullscreen widget above it on KOReader's window stack.
 local function is_reader_visible(ui)
     local ok, mgr = pcall(ui_manager)
@@ -197,6 +206,7 @@ function ReaderPort:_scheduleInitialCapture(ui)
                     ui.rolling:onGotoXPointer(item.xpointer)
                 end
                 self.last_xpointer = self:_xpointer(ui)
+                clear_pending_restore_marker(ui)
                 if pending.user_initiated then self:_queueCandidate(ui, self.last_xpointer) end
             else
                 -- TOC failed verification (e.g. custom/handmade TOC): do not jump by ordinal,
@@ -204,8 +214,11 @@ function ReaderPort:_scheduleInitialCapture(ui)
                 self._save_blocked = true
                 self:_notice("目录结构已变更，无法自动定位到目标章节，请从目录选择。")
             end
-        elseif pending and pending.user_initiated and self.resume_precision ~= "unavailable" then
-            self:_queueCandidate(ui, self.last_xpointer)
+        else
+            if not self._save_blocked then clear_pending_restore_marker(ui) end
+            if pending and pending.user_initiated and self.resume_precision ~= "unavailable" then
+                self:_queueCandidate(ui, self.last_xpointer)
+            end
         end
     end
     self.capture_timer = capture
@@ -219,13 +232,19 @@ function ReaderPort:attach(ui, publication)
     self.publication = publication or self:findPublication(ui and ui.document and ui.document.file)
     self.last_xpointer, self.candidate, self.last_intent_chapter = nil, nil, nil
     self._toc_ref, self._toc_valid, self._last_saved, self._save_blocked = nil, nil, nil, false
-    -- Snapshot whether KOReader's doc_settings already held a native position at attach time
-    -- (BEFORE any early FlushSettings/Suspend can write the initial chapter-1 XPointer).
+    -- Snapshot whether KOReader's doc_settings already held a trustworthy native position at attach
+    -- time (BEFORE any early FlushSettings/Suspend can write the initial chapter-1 XPointer).
+    -- Persist a pending-restoration marker when untrusted so closing before capture completes
+    -- (e.g. a wake-up profile) cannot poison the next attachment's snapshot either.
     local had_native = true
     if ui and ui.doc_settings and type(ui.doc_settings.readSetting) == "function" then
+        local pending_marker = ui.doc_settings:readSetting(PENDING_RESTORE_KEY)
         local native_xp = ui.doc_settings:readSetting("last_xpointer")
         local native_per = ui.doc_settings:readSetting("last_percent")
-        had_native = (type(native_xp) == "string" and native_xp ~= "") or (native_per ~= nil)
+        had_native = (not pending_marker) and ((type(native_xp) == "string" and native_xp ~= "") or (native_per ~= nil))
+        if not had_native and self.publication and type(ui.doc_settings.saveSetting) == "function" then
+            ui.doc_settings:saveSetting(PENDING_RESTORE_KEY, true)
+        end
     end
     self._had_native_pos = had_native
     self.suspended, self.suppressed, self.capture_pending = false, true, false
@@ -272,6 +291,7 @@ function ReaderPort:gotoChapter(ui, chapter_key)
     local item = valid and toc and toc[index]
     if not (item and item.xpointer and item.title == self.publication.entries[index].title) then return false end
     self._save_blocked = false
+    clear_pending_restore_marker(ui)
     ui.rolling:onGotoXPointer(item.xpointer)
     return true
 end
@@ -461,6 +481,7 @@ function ReaderPort:observe(ui, event)
         if xp and xp ~= self.last_xpointer then
             self.last_xpointer = xp
             self._save_blocked = false
+            clear_pending_restore_marker(ui)
             self:_queueCandidate(ui, xp)
             if not self.save_timer then
                 self.save_timer = function() self.save_timer = nil; self:save(ui) end
@@ -517,15 +538,16 @@ function ReaderPort:suppressAutomaticNavigation(callback)
     self.generation = self.generation + 1
     local ok, result = pcall(callback)
     self.last_xpointer = self:_xpointer(self.ui)
+    self.capture_pending = false
+    self.suppressed = false
+    if not ok then return failure("POSITION_UNAVAILABLE", "Cannot navigate to the requested position") end
     -- Reset delivered-chapter baseline to the newly landed chapter without queueing an intent,
     -- so returning to a previously read chapter (A -> accept B -> back to A) properly syncs A.
     local pos = self.last_xpointer and self:_position(self.ui, self.last_xpointer) or nil
     self.last_intent_chapter = pos and pos.chapter_key or nil
     self._last_saved = nil
     self._save_blocked = false
-    self.capture_pending = false
-    self.suppressed = false
-    if not ok then return failure("POSITION_UNAVAILABLE", "Cannot navigate to the requested position") end
+    clear_pending_restore_marker(self.ui)
     return result
 end
 function ReaderPort:suspend()

@@ -226,6 +226,17 @@ function M:listPublicationBookIds()
     for _, row in ipairs(self.publications or {}) do if not row.archived then seen[row.book_id] = true end end
     return sorted_ids(seen)
 end
+function M:listActiveFamilyRendIds(book_id, kind, volume_key)
+    local out = {}
+    for _, row in ipairs(self.publications or {}) do
+        if not row.archived and row.is_active ~= false and row.book_id == tostring(book_id) and row.kind == kind
+            and (kind ~= "offline_volume" or row.volume_key == volume_key) then
+            out[#out + 1] = row.rend_id
+        end
+    end
+    table.sort(out)
+    return out
+end
 -- Same rules as AccountDB:commitPublication (Rendition.signature identity, observed-stale supersede).
 local function check_repeat(old, row, opts)
     local have = Rendition.signature(old)

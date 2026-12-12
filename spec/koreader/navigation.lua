@@ -249,6 +249,17 @@ local function wait_preloaded()
                                             assert(re_xp==mid_xp,
                                                 "missing native sidecar at same path must restore exact saved chapter-2 XPointer, got "..tostring(re_xp).." expected "..tostring(mid_xp))
                                             print("PASS same-path missing-sidecar reopen restores exact saved chapter-2 XPointer")
+                                            -- P0-2 (Round 6): When the cached catalog drops the final chapter of an
+                                            -- open offline volume (context.last == nil), a forward boundary turn must
+                                            -- NOT fall back to context.first and jump backward!
+                                            local shrunk_book={book_id="777",title="Tiered Volume Book",
+                                                entries={vol_book.entries[1]}}
+                                            assert(store:putCacheEntry(host.app:cacheKey("detail","777"),"detail",shrunk_book,os.time()))
+                                            local vp_re=active()
+                                            assert(vp_re:openNeighbor(1,true))
+                                            assert(vr_re.rolling:getLastProgress()==mid_xp,
+                                                "forward boundary turn with removed final chapter must not jump backward")
+                                            print("PASS forward boundary turn refuses backward jump when final catalog chapter disappeared")
                                             complete=true
                                             vr_re:onClose()
                                             UIManager:quit(0)
