@@ -116,8 +116,11 @@ function Screens:cachedView(kind,key,operation,render,options)
             if background and value.cache_state=="offline" and options.on_offline and view and not view.closed then
                 return options.on_offline(value,view)
             end
+            -- A first-page revalidation must not shorten a list that grew by appended pages; a
+            -- continuation page is always shorter than the combined list, and its own guard is
+            -- that the list is still the one shown when the request started.
             if background and (value.cache_state=="offline" or (view.books or view.sections)~=visible
-                or view.books and value.items and #view.books>#value.items) then return end
+                or not options.continuation and view.books and value.items and #view.books>#value.items) then return end
             if background and options.retain_view then return end
             view=render(value,view)
         end)
@@ -365,10 +368,7 @@ function Screens:libraryView(options)
     if options.notice and options.on_refresh and not options.notice.callback then
         options.notice.callback=function() if view and not view.closed then options.on_refresh(view) end end
     end
-    local seen=self.app.store:getSeenUpdates() or {}
-    for _,book in ipairs(options.books or {}) do
-        if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false end
-    end
+    self:applySeen(options.books)
     local urls,covers=self:coverURLs(),self:coverService()
     options.cover_path=function(book)
         if not self:coverService():isEnabled() then return nil end
@@ -550,6 +550,7 @@ function Screens:books(title,page,on_next,options)
     local target=self.extending
     self.extending,self.extending_quiet=nil,nil
     if target and not target.closed then
+        self:applySeen(books)
         -- A refresh that fell back to cached data keeps the open (possibly longer) list.
         if options.refresh and notice then
             notice.callback=options.on_refresh and function() options.on_refresh(target) end
@@ -594,7 +595,7 @@ function Screens:bookList(kind,cursor,previous_books,initial_page,refresh)
             empty_text="在发现页打开作品并加入收藏，就会出现在这里。"})
     end
     return self:cachedView(kind,tostring(cursor),function(c) return c[kind](c,cursor) end,render,
-        {target=target,quiet=quiet,refresh=refresh,on_failure=target and refresh and function(_,v)
+        {target=target,quiet=quiet,refresh=refresh,continuation=cursor~=nil,on_failure=target and refresh and function(_,v)
             v:setNotice{text="刷新失败，显示的是之前的内容",callback=function() self:refreshShelf(kind,v) end}
         end or nil})
 end
@@ -602,7 +603,6 @@ end
 -- book stay on screen; a failure keeps the old list and says so in the notice strip.
 function Screens:refreshShelf(kind,view)
     if view.closed then return end
-    view:setNotice(nil)
     self.extending,self.extending_quiet=view,false
     return self:bookList(kind,nil,nil,nil,true)
 end
@@ -693,7 +693,7 @@ function Screens:discovery()
     view=require("esjzone.ui.feed"):new{title="发现",caption="正在读取…",nav=self:nav("discover"),
         restore_page=(self:rootState("home") or {}).page or 1,
         actions=self:rootActions{self:searchAction(),{text="刷新",key="refresh",callback=function()
-            if view and not view.closed then view:setNotice(nil); self:loadDiscovery(view,true) end end}},
+            if view and not view.closed then self:loadDiscovery(view,true) end end}},
         cover_path=function(book)
             if not self:coverService():isEnabled() then return nil end
             return self:coverService():token(book)
@@ -722,7 +722,7 @@ end
 function Screens:loadDiscovery(view,refresh)
     local function offline_notice(home)
         return {text=require("esjzone.ui.messages").offline(home.fetched_at),
-            callback=function() if not view.closed then view:setNotice(nil); self:loadDiscovery(view,true) end end}
+            callback=function() if not view.closed then self:loadDiscovery(view,true) end end}
     end
     return self:cachedView("home","home",function(c) return c:home() end,function(home)
         if view.closed then return end
@@ -761,7 +761,7 @@ function Screens:loadDiscovery(view,refresh)
         -- A stale-cache refresh that fell back offline keeps the sections and says so.
         on_offline=function(home) view:setNotice(offline_notice(home)) end,
         on_failure=refresh and function()
-            view:setNotice{text="刷新失败，显示的是之前的内容",callback=function() view:setNotice(nil); self:loadDiscovery(view,true) end}
+            view:setNotice{text="刷新失败，显示的是之前的内容",callback=function() self:loadDiscovery(view,true) end}
         end or nil})
 end
 -- 搜索 opens the keyboard at once, over the history page (UX_SPEC §3.4); cancelling the
@@ -869,10 +869,18 @@ function Screens:list(opts,cursor,previous_books,initial_page,refresh)
              actions={self:searchAction()},
              on_refresh=function(v) self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end,
              refresh=refresh,previous_books=previous_books,initial_page=initial_page})
-    end,{target=target,quiet=quiet,refresh=refresh,on_failure=target and refresh and function(_,v)
+    end,{target=target,quiet=quiet,refresh=refresh,continuation=cursor~=nil,on_failure=target and refresh and function(_,v)
         v:setNotice{text="刷新失败，显示的是之前的内容",callback=function()
-            v:setNotice(nil); self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end}
+            self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end}
     end or nil})
+end
+-- Books whose latest chapter was already seen show no update badge (on construction, refresh
+-- and appended pages alike).
+function Screens:applySeen(books)
+    local seen=self.app.store:getSeenUpdates() or {}
+    for _,book in ipairs(books or {}) do
+        if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false end
+    end
 end
 -- Opening a book counts as seeing its latest chapter: its shelf update badge clears.
 function Screens:markSeen(book)

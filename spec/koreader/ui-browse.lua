@@ -45,6 +45,12 @@ local function books_list(n, prefix)
     for i = 1, n do list[i] = {book_id = (prefix or "b") .. i, title = "合成作品 " .. i} end
     return list
 end
+-- Deferred timers so a test can order network results.
+local scheduled = {}
+local function run_scheduled() local list = scheduled; scheduled = {}; for _, fn in ipairs(list) do fn() end end
+local orig_schedule = UIManager.scheduleIn
+local function defer_timers() UIManager.scheduleIn = function(_, _, fn) scheduled[#scheduled+1] = fn end end
+local function real_timers() UIManager.scheduleIn = orig_schedule; scheduled = {} end
 local function inside(rect, box)
     return rect.x >= box.x and rect.y >= box.y and rect.x + rect.w <= box.x + box.w and rect.y + rect.h <= box.y + box.h
 end
@@ -195,11 +201,28 @@ do
     UIManager:show(rlib); paint()
     rlib:goToPage(4); paint()
     local shown_first = rlib:visibleBooks()[1].book_id
+    local queued = 0
+    rlib.on_load_covers = function() queued = queued + 1 end
+    defer_timers()
     rlib:setNotice{text = "离线快照"}; paint()
+    run_scheduled(); real_timers()
     local visible = false
     for _, b in ipairs(rlib:visibleBooks()) do if b.book_id == shown_first then visible = true end end
     assert(visible, "a notice repack moved the first visible book off screen")
+    assert(queued == 1, "a notice repack that changed the page did not requeue its covers")
     rlib:close(); paint()
+    -- A refresh anchored on the trailing partial screen keeps it until more books arrive.
+    local plib = Library:new{title = "书架", books = books_list(1), on_next = function() end}
+    local p = plib.page_size
+    plib:free()
+    plib = Library:new{title = "书架", books = books_list(4 * p), on_next = function() end}
+    UIManager:show(plib); paint()
+    plib:goToPage(2); paint()
+    local fresh = {}
+    for i = 1, 2 * p - 1 do fresh[i] = {book_id = "b" .. i, title = "合成作品 " .. i} end
+    plib:updateBooks(fresh, nil, true); paint()
+    assert(plib.page == 2 and plib:visibleBooks()[1].book_id == "b" .. (p + 1), "the anchored partial screen was hidden")
+    plib:close(); paint()
     print("PASS notice strip appears once, updates in place, runs its action and disappears")
 end
 
@@ -230,6 +253,17 @@ do
     assert(real:saveProgress({book_id = "7", chapter_key = "/forum/7/3.html", local_seq = 2, updated_at = t + 60}))
     lead = assert(lead_screens:continueLead())
     assert(lead.title == "继续阅读 · 合成作品 7", "equal-second tie did not follow save order: " .. lead.title)
+    -- Newer breakpoints whose chapter was removed (other chapters still downloaded) are skipped.
+    for _, id in ipairs({"20", "21", "22"}) do
+        local pth = evidence .. "/lead-" .. id .. ".epub"
+        fh = assert(io.open(pth, "wb")); fh:write("synthetic"); fh:close()
+        assert(real:commitPublication({book_id = id, revision = "rev-" .. id, epub_path = pth, title = "部分 " .. id,
+            book_title = "部分 " .. id, author = "A", entries = {{chapter_key = "/forum/" .. id .. "/2.html", title = "第 2 章",
+                href = "c1.xhtml", content_revision = "cr1", spine_index = 1}}}))
+        assert(real:saveProgress({book_id = id, chapter_key = "/forum/" .. id .. "/1.html", local_seq = 1, updated_at = t + 90}))
+    end
+    lead = assert(lead_screens:continueLead(), "removed chapters hid the continue card")
+    assert(lead.title == "继续阅读 · 合成作品 7", "a breakpoint without its chapter was offered: " .. lead.title)
     print("PASS continue card reads the production account store (bounded recent progress)")
 end
 
@@ -260,6 +294,7 @@ function app:readCache(kind, key)
 end
 function app:cached(kind, key) local r = results[kind]; if type(r) == "function" then return r(key) end; return r and r[1], r and r[2] end
 local screens = Screens.new{app = app}
+screens.loadCovers = function() end
 function screens:task(fn, done) local ok, e = pcall(fn); if not ok then io.stderr:write(tostring(e) .. "\n") end; if done then done(ok) end; assert(ok, e) end
 
 -- 6. Shelf root: search, refresh, close; continue card from local progress; long-press menu.
@@ -295,6 +330,10 @@ do
     assert(screens.library == view and not view.closed, "a failed refresh replaced the shelf")
     assert(view.notice and view.notice.text == "刷新失败，显示的是之前的内容", "failed refresh has no notice")
     assert(view.page == page and view:visibleBooks()[1].book_id == first, "a failed refresh moved the shelf")
+    -- A second failure only updates the strip in place (no clear-then-show repack).
+    local g = view.render_generation
+    view.action_buttons.refresh.callback(); paint()
+    assert(view.render_generation == g and view.notice, "a repeated failure rebuilt the shelf twice")
     local fresh = books_list(20)
     table.insert(fresh, 1, {book_id = "new", title = "新收藏"})
     results.favorites = {{items = fresh, fetched_at = os.time()}}
@@ -334,9 +373,20 @@ do
     view.action_buttons.refresh.callback(); paint()
     assert(view.notice == nil and view.page == 1, "refresh did not restart at page 1")
     for _, b in ipairs(view.books) do assert(b.book_id ~= "moved", "a stale record survived the refresh") end
-    -- Page forward through the real cursor: the moved book arrives with its newer chapter.
+    -- Page forward through the real cursor. Its page was cached 13 hours ago with an older
+    -- chapter; the background revalidation brings the newer one onto the mounted card.
+    results["cache:favorites"] = function(key)
+        if key == "/p2" then
+            return {items = {{book_id = "moved", title = "移到第二页", last_viewed_title = "第 1 话", latest_title = "第 9 话",
+                has_update = true}}, fetched_at = os.time() - 13 * 3600, cache_state = "cached"}
+        end
+    end
+    defer_timers()
     while view.page < view:pageCount() do view:onNextPage(); paint() end
     view:onNextPage(); paint()
+    run_scheduled(); run_scheduled(); real_timers()
+    results["cache:favorites"] = nil
+    paint()
     local moved
     for n, b in ipairs(view.books) do if b.book_id == "moved" then moved = n end end
     assert(moved and view.books[moved].latest_title == "第 10 话", "the next website page lost the updated record")
@@ -350,6 +400,10 @@ do
     end
     paint()
     assert((global:getSeenUpdates() or {}).moved == "第 10 话", "marked an outdated chapter as read")
+    -- A refresh that lists the same chapter again keeps the badge cleared.
+    first_page = {{book_id = "moved", title = "移到第二页", last_viewed_title = "第 1 话", latest_title = "第 10 话", has_update = true}}
+    view.action_buttons.refresh.callback(); paint()
+    assert(view.books[1].book_id == "moved" and view.books[1].has_update == false, "refresh resurrected a read update badge")
     -- A terminal empty response proves the list is empty.
     results.favorites = {{items = {}, fetched_at = os.time()}}
     view.action_buttons.refresh.callback(); paint()
@@ -398,11 +452,6 @@ do
     print("PASS discovery: row pagination, headings kept with a row, exact heights, current-page decodes only, 44 px lines")
 end
 
--- Deferred tasks and timers so a test can order network results.
-local scheduled = {}
-local function run_scheduled() local list = scheduled; scheduled = {}; for _, fn in ipairs(list) do fn() end end
-local orig_schedule = UIManager.scheduleIn
-screens.loadCovers = function() end
 
 -- 9. Discovery: a stale cache that refreshes offline keeps the sections and shows the snapshot
 --    age; a failed manual refresh keeps them and says so.
@@ -410,7 +459,7 @@ do
     local sections = {{title = "熱門推薦", items = books_list(4)}, {title = "上週最熱門", kind = "rank", items = books_list(4)}}
     results["cache:home"] = {sections = sections, fetched_at = os.time() - 13 * 3600, cache_state = "cached"}
     results.home = {{sections = sections, fetched_at = os.time() - 13 * 3600, cache_state = "offline"}}
-    UIManager.scheduleIn = function(_, _, fn) scheduled[#scheduled+1] = fn end
+    defer_timers()
     local view = assert(screens:discovery())
     local shown = #view.sections
     run_scheduled(); run_scheduled()

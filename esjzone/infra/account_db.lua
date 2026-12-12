@@ -1303,14 +1303,15 @@ function AccountDB:listProgress()
     return out
 end
 
--- The most recently saved breakpoints of books that still have a local EPUB, newest first (the
+-- The most recently saved breakpoints whose chapter is still in a local EPUB, newest first (the
 -- shelf's continue card reads a few). Progress is written with INSERT OR REPLACE, so rowid
 -- follows save order across books and breaks equal-second ties.
 function AccountDB:listRecentProgress(limit)
     local rows, err = self.db:queryAll(
         [[SELECT book_id, chapter_key, rend_id, publication_rev, updated_at
           FROM progress
-          WHERE book_id IN (SELECT book_id FROM publication_renditions WHERE archived = 0)
+          WHERE EXISTS (SELECT 1 FROM publication_renditions r JOIN rendition_chapters c ON c.rend_id = r.rend_id
+                        WHERE r.book_id = progress.book_id AND r.archived = 0 AND c.chapter_key = progress.chapter_key)
           ORDER BY updated_at DESC, rowid DESC LIMIT ?;]], {math.max(1, math.floor(tonumber(limit) or 1))}
     )
     if not rows then return nil, err end

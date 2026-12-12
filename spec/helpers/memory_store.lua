@@ -74,12 +74,14 @@ function M:saveProgress(progress, outbox)
 end
 function M:listProgressBookIds() return sorted_ids(self.progress) end
 function M:listRecentProgress(limit)
-    local local_books = {}
+    local local_chapters = {}
     for _, pub in ipairs(self.publications or {}) do
-        if not pub.archived then local_books[tostring(pub.book_id)] = true end
+        if not pub.archived then
+            for _, entry in ipairs(pub.entries or {}) do local_chapters[tostring(pub.book_id) .. "\0" .. entry.chapter_key] = true end
+        end
     end
     local list = {}
-    for id, p in pairs(self.progress) do if local_books[id] then list[#list+1] = p end end
+    for id, p in pairs(self.progress) do if local_chapters[id .. "\0" .. tostring(p.chapter_key)] then list[#list+1] = p end end
     table.sort(list, function(a, b)
         if (a.updated_at or 0) ~= (b.updated_at or 0) then return (a.updated_at or 0) > (b.updated_at or 0) end
         return (a._order or 0) > (b._order or 0)

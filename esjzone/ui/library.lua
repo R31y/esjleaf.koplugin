@@ -39,14 +39,21 @@ end
 -- The notice strip changes the grid height, and with it the rows per page.
 function Library:setNotice(notice)
     local first = (self:visibleBooks()[1] or {}).book_id
+    local page, size = self.page, self.page_size
     Shell.setNotice(self, notice)
     self:_restoreAnchor(first)
+    if self.page ~= page or self.page_size ~= size then self:queueCovers() end
 end
 -- While more website pages exist, only full screens are shown; the remainder waits
 -- for the next page so no screen is ever half empty.
 function Library:pageCount()
-    if self.on_next and #self.books >= self.page_size then return math.floor(#self.books / self.page_size) end
-    return math.max(1, math.ceil(#self.books / self.page_size))
+    local full = math.max(1, math.ceil(#self.books / self.page_size))
+    if self.on_next and #self.books >= self.page_size then
+        -- A refresh anchored on the trailing partial screen keeps it until more books arrive.
+        if self._keep_partial then return full end
+        return math.floor(#self.books / self.page_size)
+    end
+    return full
 end
 function Library:onPrevPage()
     self.advance_pending = nil
@@ -188,12 +195,16 @@ function Library:updateBooks(books, anchor, reset_missing)
     local shown = self:visibleBooks()
     local first = anchor or (shown[1] or {}).book_id
     self.books = books or {}
+    self._keep_partial = nil
     if self.advance_pending then
         self.advance_pending = nil
         if self.page < self:pageCount() then self.page = self.page + 1 end
     elseif first then
         local page = self:_pageOf(first)
-        if page then self.page = page elseif reset_missing then self.page = 1 end
+        if page then
+            self.page = page
+            if page > self:pageCount() then self._keep_partial = true end
+        elseif reset_missing then self.page = 1 end
     end
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     -- Mounted cards keep closures over their book tables: the pager-only path needs the very same
