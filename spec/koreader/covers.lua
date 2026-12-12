@@ -1,4 +1,5 @@
--- Real fork/pipe cover completion with a warm disk cache and cold UI index.
+-- Native cover pipeline: real MuPDF decode + ZSTD BB8 encode, the worker's cover job, receipt
+-- commit into the SQLite global store, token rendering in a real Library view, and EPUB export.
 -- luacheck: globals G_defaults G_reader_settings
 require("setupkoenv")
 local root=assert(os.getenv("ESJ_SOURCE_DIR"))
@@ -12,60 +13,118 @@ require("ui/bidi").setup("zh_CN")
 local UIManager=require("ui/uimanager")
 local BB=require("ffi/blitbuffer")
 local ffi=require("ffi")
+local Jpeg=require("ffi/jpeg")
 local clock=require("socket").gettime
+local App=require("esjzone.services.application")
+local CoverCodec=require("esjzone.infra.cover_codec")
+local CoverJob=require("esjzone.worker.cover_job")
 local Covers=require("esjzone.services.covers")
 local Library=require("esjzone.ui.library")
 local Screens=require("esjzone.ui.screens")
-local sample=BB.new(60,90,BB.TYPE_BB8)
-sample:fill(BB.COLOR_GRAY); sample:writePNG(evidence.."/source.png"); sample:free()
-local file=assert(io.open(evidence.."/source.png","rb"))
-local bytes=file:read("*a"); file:close()
-local cache_root=evidence.."/covers"
-local producer=Covers.new{root=cache_root,http={fetchAsset=function() return {body=bytes,mime="image/png"} end}}
+
+local function read(path) local f=assert(io.open(path,"rb")); local s=f:read("*a"); f:close(); return s end
+
+-- 1. Real decode: a 600x900 color image (left half dark, right half light) as PNG and JPEG.
+local W,H=600,900
+local src=BB.new(W,H,BB.TYPE_BBRGB24)
+src:fill(BB.ColorRGB24(230,230,230))
+src:paintRectRGB32(0,0,W/2,H,BB.ColorRGB32(20,20,20,0xFF))
+src:writePNG(evidence.."/c.png")
+Jpeg.encodeToFile(evidence.."/c.jpg",ffi.cast("const unsigned char*",src.data),W,H,3,90,src.stride)
+src:free()
+local sources={png={read(evidence.."/c.png"),"image/png"},jpeg={read(evidence.."/c.jpg"),"image/jpeg"}}
+for name,source in pairs(sources) do
+    local t0=clock()
+    local enc=assert(CoverCodec.encode(source[1],source[2]))
+    local took=clock()-t0
+    assert(enc.w==300 and enc.h==450 and enc.bb_type==BB.TYPE_BB8,name.." must be fitted to 300x450 BB8")
+    local bb=assert(CoverCodec.decode(enc,enc.bytes))
+    local dark,light=bb:getPixel(60,200):getColor8().a,bb:getPixel(240,200):getColor8().a
+    bb:free()
+    assert(dark<60 and light>200,name.." pixels must survive: "..dark.."/"..light)
+    print(string.format("PASS native encode %s: %d bytes -> %d (%.1f ms)",name,#source[1],#enc.bytes,took*1000))
+end
+local broken=sources.png[1]:sub(1,200)
+local bad,be=CoverCodec.encode(broken,"image/png")
+assert(bad==nil and (be.code=="COVER_DECODE" or be.code=="COVER_FORMAT"),"a truncated image fails cleanly")
+
+-- 2. The worker's cover job (unknown URL -> detail page -> asset) with injected HTTP and staging,
+--    then Covers:commit into the real global SQLite store.
+local fetches=0
+local http={
+    request=function(_,req)
+        assert(req.anonymous==true and req.path=="/detail/1.html")
+        return {status=200,body='<div class="book-detail"><h2>书</h2></div><div class="product-gallery"><img src="https://covers.invalid/1.png"></div><ul class="book-detail"><li>作者：甲</li></ul><div id="chapterList"></div>'}
+    end,
+    fetchAsset=function(_,url,opts)
+        fetches=fetches+1
+        assert(opts.allow_webp==true)
+        local n=tonumber(url:match("/(%d+)%.png$"))
+        return {body=n%2==0 and sources.jpeg[1] or sources.png[1],mime=n%2==0 and "image/jpeg" or "image/png"}
+    end,
+}
+local stage_n=0
+local function stage(bytes)
+    stage_n=stage_n+1
+    local path=evidence.."/staged-"..stage_n..".part"
+    local f=assert(io.open(path,"wb")); f:write(bytes); f:close()
+    return path
+end
+local data=evidence.."/app"
+local store=App.globalStore(data)
+local covers=Covers.new{store=store,http=http}
+local first=assert(CoverJob.run(http,{book_id="1"},stage))
+assert(first.cover_url=="https://covers.invalid/1.png" and first.zstd_bytes>0)
+assert(covers:commit(first))
+assert(io.open(first.path,"rb")==nil,"the staged file is removed after commit")
+assert(covers:rememberUrls({["1"]=first.cover_url}))
 local books={}
 for n=1,12 do
     books[n]={book_id=tostring(n),title="合成封面 "..n,cover_url="https://covers.invalid/"..n..".png"}
-    assert(producer:fetch{books[n]}.fetched==1)
+    if n>1 then assert(covers:commit(assert(CoverJob.run(http,{book_id=books[n].book_id,url=books[n].cover_url},stage)))) end
 end
-local covers=Covers.new{root=cache_root,http={fetchAsset=function() error("warm cache must not download") end}}
-local parent_pid=ffi.C.getpid()
-local original=covers.cached
-covers.cached=function(self,book,fast)
-    assert(fast or ffi.C.getpid()~=parent_pid,"UI thread performed full cover validation")
-    return original(self,book,fast)
-end
-local screens=Screens.new{app={client={},store={put=function() return true end}}}
-screens.preferences=function() return {cover_concurrency=2} end
-screens.coverURLs=function() return {} end
-screens.coverService=function() return covers end
-local started=clock()
-local view=Library:new{title="封面回归",books=books,cover_path=function(book) return covers:cached(book,true) end}
+assert(fetches==12)
+
+-- 3. A fresh Covers (cold process) renders from SQLite: tokens from the key index, images from blobs.
+local cold=Covers.new{store=App.globalStore(data),http={fetchAsset=function() error("stored covers must not download") end}}
+local screens=Screens.new{app={store=cold.store,client={}}}
+screens.cover_service=cold
+require("esjzone.ui.kit").setCoverLoader(function(token) return cold:image(token) end)
+local t0=clock()
+local view=Library:new{title="封面回归",books=books,cover_path=function(book) return cold:token(book) end}
 UIManager:show(view); UIManager:forceRePaint()
-print(string.format("PASS native first paint with cold cover index %.3fs; zero UI content validation",clock()-started))
-local layout=view[1]
-for _,entry in ipairs(view.cover_widgets) do assert(not entry.widget.cover_path) end
-screens:loadCovers(books,view)
-local finished=false
-local function check()
-    local ok,e=xpcall(function()
-        if next(screens.cover_jobs) then UIManager:scheduleIn(0.1,check); return end
-        for _,entry in ipairs(view.cover_widgets) do
-            assert(entry.widget.cover_path==covers:peek(entry.book),"worker receipt did not update the native cover")
-            assert(entry.widget.cover_path,"cover was not verified")
-        end
-        assert(view[1]==layout,"background completion rebuilt the native page")
-        UIManager:forceRePaint(); Device.screen:shot(evidence.."/covers-ready.png")
-        print("PASS native fork/pipe receipts: cold index, warm files, no HTTP, no UI full verification, partial repaint")
-        local start=clock()
-        screens:loadCovers(books,view)
-        assert(not next(screens.cover_jobs),"warm scheduling started redundant workers")
-        print(string.format("PASS native warm cover queue %.6fs",clock()-start))
-        view:close(); view:refreshCovers({["1"]=true})
-        finished=true; UIManager:quit(0)
-    end,debug.traceback)
-    if not ok then io.stderr:write(tostring(e).."\n"); UIManager:quit(1) end
+local first_paint=clock()-t0
+for _,entry in ipairs(view.cover_widgets) do
+    assert(entry.widget.cover_path==cold:token(entry.book) and entry.widget.cover_path,"every stored cover renders by token")
 end
-UIManager:scheduleIn(0.1,check)
-UIManager:scheduleIn(15,function() if not finished then UIManager:quit(1) end end)
-UIManager:run()
-assert(finished,"cover subprocess regression did not complete")
+local reads=0
+local real_get=cold.store.getCoverBlob
+cold.store.getCoverBlob=function(...) reads=reads+1; return real_get(...) end
+t0=clock()
+view:refresh(); UIManager:forceRePaint()
+local warm_paint=clock()-t0
+assert(reads==0,"a repaint is served from the memory LRU, not SQLite")
+cold.store.getCoverBlob=real_get
+Device.screen:shot(evidence.."/covers-ready.png")
+print(string.format("PASS native render: first paint %.1f ms (SQLite + ZSTD), repaint %.1f ms (memory, 0 DB reads)",
+    first_paint*1000,warm_paint*1000))
+
+-- 4. A cover arriving later repaints only its slot.
+local late={book_id="99",title="后到",cover_url="https://covers.invalid/99.png"}
+local view2=Library:new{title="后到",books={late},cover_path=function(book) return cold:token(book) end}
+UIManager:show(view2); UIManager:forceRePaint()
+local layout=view2[1]
+assert(not view2.cover_widgets[1].widget.cover_path)
+assert(cold:commit(assert(CoverJob.run(http,{book_id="99",url=late.cover_url},stage))))
+view2:refreshCovers({["99"]=true})
+assert(view2.cover_widgets[1].widget.cover_path and view2[1]==layout,"late cover updates its slot without a rebuild")
+view2:close(); view:close()
+
+-- 5. EPUB packaging gets a PNG exported from the stored cover; the stored blob is untouched.
+local png_path=assert(cold:exportPng(books[3],evidence.."/epub-covers"))
+local reread=assert(require("ui/renderimage"):renderImageFile(png_path,false))
+assert(reread:getWidth()==300 and reread:getHeight()==450); reread:free()
+assert(cold:exportPng({book_id="77",cover_url="https://covers.invalid/77.png"},evidence.."/epub-covers")==nil,
+    "no fetch unless asked")
+print("PASS native cover job + commit + cold SQLite render + slot repaint + EPUB PNG export")
+UIManager:quit(0)

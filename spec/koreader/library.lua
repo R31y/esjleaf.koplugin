@@ -30,6 +30,12 @@ end
 sample:free()
 local broken_cover=assert(io.open(cover_dir.."/broken.png","wb"))
 broken_cover:write("invalid image fixture"); broken_cover:close()
+-- Cover slots render through the registered loader (production: SQLite ZSTD blobs). Here the
+-- fixture tokens are PNG paths; renderImageFile is looked up per call so decodes can be counted.
+require("esjzone.ui.kit").setCoverLoader(function(path)
+    local ok, bb = pcall(function() return require("ui/renderimage"):renderImageFile(path, false) end)
+    return ok and bb or nil
+end)
 local tab_taps, filter_taps, toolbar_taps, close_calls = 0, 0, 0, 0
 local long_title = "这是必须显示成两行并在边界内截断的合成中文长书名：勇者与夏日图书馆的八个故事"
 for n = 1, 14 do

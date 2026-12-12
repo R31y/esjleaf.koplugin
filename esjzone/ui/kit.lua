@@ -82,11 +82,13 @@ function K.badge(label)
         margin=0, bordersize=0, background=K.BLACK, K.text(label, {size=11, bold=true, color=K.WHITE})}
 end
 
--- ImageWidget silently substitutes a checkerboard for undecodable files, so
--- decode here and fall back to a typographic jacket instead.
-local function valid_image(path, w, h)
-    if type(path) ~= "string" or path == "" then return nil end
-    local ok, bb = pcall(require("ui/renderimage").renderImageFile, require("ui/renderimage"), path, false)
+-- Stored covers are shown through display tokens ("esjcover:<key>"); the loader returns a fresh
+-- BB8 that the ImageWidget owns and frees. Without an image, a typographic jacket is drawn.
+local cover_loader
+function K.setCoverLoader(fn) cover_loader = fn end
+local function valid_image(token, w, h)
+    if type(token) ~= "string" or token == "" or not cover_loader then return nil end
+    local ok, bb = pcall(cover_loader, token)
     if not ok or not bb then return nil end
     return ImageWidget:new{image=bb, image_disposable=true, width=w, height=h, scale_factor=0, alpha=false}
 end

@@ -206,11 +206,8 @@ end
 function ESJ:coverFor(book,options)
     if self.screens:preferences().covers==false then return nil end
     local covers=self.screens:coverService()
-    book.cover_url=book.cover_url or self.screens:coverURLs()[book.book_id]
-    if not book.cover_url then return nil end
-    local path=covers:cached(book)
-    if not path and not (options and options.skip_cover_fetch) then covers:fetch{book}; path=covers:cached(book) end
-    return path
+    -- A PNG of the stored grayscale cover; fetched in this task when it is not stored yet.
+    return covers:exportPng(book,self.app.root.."/cache/epub-covers",{fetch=not (options and options.skip_cover_fetch)})
 end
 -- Compare a captured context with the CURRENT binding from the same identity source
 -- (the configured port when present, otherwise the legacy client).

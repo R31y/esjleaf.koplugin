@@ -15,6 +15,8 @@ GlobalDB.STORE_METHODS = {
     getPreferences = true, setPreferences = true, getAllCoverUrls = true, setCoverUrls = true,
     getSeenUpdates = true, setSeenUpdate = true, getSearchHistory = true, setSearchHistory = true,
     getCacheEntry = true, putCacheEntry = true,
+    putCoverBlob = true, getCoverBlob = true, listCoverKeys = true, touchCoverBlobs = true,
+    evictCoversToBudget = true, deleteCoverBlob = true,
 }
 
 local SCHEMA_SQL = [[
@@ -302,19 +304,47 @@ function GlobalDB:touchCoverBlob(cover_key, variant)
     )
 end
 
+-- Set of cover keys stored for a variant (a few KB even for a large library).
+function GlobalDB:listCoverKeys(variant)
+    local rows, err = self.db:queryAll("SELECT cover_key FROM cover_blobs WHERE variant = ?;", {tostring(variant or "grid")})
+    if not rows then return nil, err end
+    local out = {}
+    for i = 1, #rows do out[rows[i][1]] = true end
+    return out
+end
+
+-- Record recent use of several covers in one transaction (used before eviction, not per render).
+function GlobalDB:touchCoverBlobs(keys, variant, at)
+    at = math.floor(at or self.clock())
+    return self.db:transaction(function()
+        for key in pairs(keys or {}) do
+            local ok, e = self.db:run("UPDATE cover_blobs SET last_used_at = ? WHERE cover_key = ? AND variant = ?;",
+                at, tostring(key), tostring(variant or "grid"))
+            if not ok then return nil, e end
+        end
+        return true
+    end)
+end
+
+function GlobalDB:deleteCoverBlob(cover_key, variant)
+    return self.db:run("DELETE FROM cover_blobs WHERE cover_key = ? AND variant = ?;",
+        tostring(cover_key), tostring(variant or "grid"))
+end
+
+-- Removes least recently used covers until the total fits; returns the count and the removed keys.
 function GlobalDB:evictCoversToBudget(max_bytes, pinned_set)
     pinned_set = pinned_set or {}
     local row, err = self.db:queryOne("SELECT COALESCE(SUM(zstd_bytes), 0) FROM cover_blobs;", {})
     if err then return nil, err end
     local total = row and row[1] or 0
-    if total <= max_bytes then return 0 end
+    if total <= max_bytes then return 0, {} end
 
     local victims, verr = self.db:queryAll(
         "SELECT cover_key, variant, zstd_bytes FROM cover_blobs ORDER BY last_used_at ASC;", {}
     )
     if not victims then return nil, verr end
 
-    local removed = 0
+    local removed, removed_keys = 0, {}
     local ok, terr = self.db:transaction(function()
         for i = 1, #victims do
             if total <= max_bytes then break end
@@ -326,12 +356,13 @@ function GlobalDB:evictCoversToBudget(max_bytes, pinned_set)
                 if not del_ok then return nil, de end
                 total = total - sz
                 removed = removed + 1
+                removed_keys[ck] = true
             end
         end
         return true
     end)
     if not ok then return nil, terr end
-    return removed
+    return removed, removed_keys
 end
 
 -- Seen-update markers (book_id -> last seen update marker)

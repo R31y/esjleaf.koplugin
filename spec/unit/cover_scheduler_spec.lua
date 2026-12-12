@@ -1,143 +1,111 @@
 return function(t)
-    local function fake_cache(impl)
-        impl.peek=impl.cached
-        impl.verification=function(self,book)
-            local path=self:cached(book)
-            return path and {path=path}
+    local Covers=require("esjzone.services.covers")
+    local CoverCodec=require("esjzone.infra.cover_codec")
+    local Hash=require("esjzone.infra.hash")
+    local MemoryStore=require("spec.helpers.memory_store")
+    local fs=require("lfs")
+    local serial=0
+    -- A worker bus whose jobs complete when the test says so.
+    local function fake_bus(opts)
+        opts=opts or {}
+        local bus={jobs={},submitted=0}
+        function bus:submit(op,payload,options,cb)
+            t.eq(op,"fetch_cover"); t.eq(options.lane,"cover")
+            if opts.refuse then cb(nil,{code="IPC_BACKPRESSURE",retryable=true}); return nil end
+            self.submitted=self.submitted+1
+            self.jobs[#self.jobs+1]={payload=payload,cb=cb}
+            return "j"..self.submitted
         end
-        impl.accept=function(_,_,receipt) return receipt and receipt.path end
-        return impl
+        function bus:find(id) for i,job in ipairs(self.jobs) do if job.payload.book_id==id then return job,i end end end
+        function bus:ids()
+            local out={}
+            for _,job in ipairs(self.jobs) do out[#out+1]=job.payload.book_id end
+            return table.concat(out,",")
+        end
+        function bus:complete(id,ok,url)
+            local job,i=self:find(id); assert(job,"no job for "..id)
+            table.remove(self.jobs,i)
+            if not ok then return job.cb(nil,{code="COVER_FETCH_FAILED"}) end
+            if url=="" then return job.cb({book_id=id,cover_url="",missing=true}) end
+            url=url or job.payload.url
+            local bytes="zstd-"..id
+            serial=serial+1; fs.mkdir(".work"); fs.mkdir(".work/cover-tests")
+            local path=".work/cover-tests/sched-"..os.time().."-"..serial
+            local f=assert(io.open(path,"wb")); f:write(bytes); f:close()
+            job.cb({book_id=id,cover_url=url,cover_key=CoverCodec.key(url),variant="grid",w=2,h=3,bb_type=1,stride=2,
+                decoded_bytes=6,zstd_bytes=#bytes,sha256=Hash.sha256(bytes),path=path})
+        end
+        return bus
     end
-    local function run_test(fn)
-        local names={"ui/uimanager","ui/widget/inputdialog","ui/widget/infomessage","ui/widget/confirmbox","ui/trapper","ffi/util"}
-        local old,jobs,writes={}, {},{}
-        for _,name in ipairs(names) do old[name]=package.loaded[name] end
-        for i=1,5 do package.loaded[names[i]]={} end
-        package.loaded[names[1]].scheduleIn=function() end
-        local started=0
-        package.loaded[names[6]]={runInSubProcess=function(task)
-            started=started+1; jobs[started]={done=true}; task(nil,started); return started,started
-        end,writeToFD=function(fd,value) writes[fd]=value end,
-            isSubProcessDone=function(id) return jobs[id].done end,readAllFromFD=function(fd) return writes[fd] end}
-        local ok,e=pcall(function() fn(assert(loadfile("esjzone/ui/screens.lua"))(),jobs,function() return started end) end)
-        for _,name in ipairs(names) do package.loaded[name]=old[name] end
-        assert(ok,e)
+    local function books(n,offset)
+        local out={}
+        for i=1,n do
+            local id=tostring((offset or 0)+i)
+            out[i]={book_id=id,cover_url="https://covers.invalid/"..id..".png"}
+        end
+        return out
     end
-    t.test("Warm cover scheduling performs no disk validation or worker work",function()
-        run_test(function(Screens,_,started)
-            local s=Screens.new{app={client={}}}
-            s.preferences=function() return {} end
-            s.coverURLs=function() return {} end
-            s.coverService=function() return {peek=function() return "verified.png" end,
-                cached=function() error("scheduler must not read cached files") end} end
-            local books={}
-            for i=1,36 do books[i]={book_id=tostring(i),cover_url="https://covers.invalid/"..i..".png"} end
-            s:loadCovers(books,{page=1,refresh=function() error("no repaint needed") end})
-            t.eq(started(),0)
-        end)
+    t.test("Stored covers are not scheduled again",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus}
+        local list=books(2)
+        covers:schedule(list,nil,function() end,"a"); bus:complete("1",true); bus:complete("2",true)
+        t.eq(bus.submitted,2)
+        covers:schedule(list,nil,function() error("nothing to repaint") end,"a"); t.eq(bus.submitted,2)
     end)
-    t.test("Cover completions update only completed IDs instead of rebuilding the view",function()
-        run_test(function(Screens)
-            local ready,changed={},nil
-            local s=Screens.new{app={client={},store={put=function() return true end}}}
-            s.preferences=function() return {} end
-            s.coverURLs=function() return {} end
-            s.coverService=function() return fake_cache{cached=function(_,book) return ready[book.book_id] end,
-                fetch=function(_,books) ready[books[1].book_id]="cover.png" end} end
-            s:loadCovers({{book_id="1",cover_url="https://covers.invalid/1.png"}},
-                {refresh=function() error("cover completion rebuilt the whole page") end,
-                    refreshCovers=function(_,ids) changed=ids end})
-            s:pollCovers(); t.ok(changed["1"]); t.eq(changed["2"],nil)
-        end)
+    t.test("A finished cover repaints only its own slot and the queue refills",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=2}
+        local updates={}
+        covers:schedule(books(3),nil,function(ready) updates[#updates+1]=ready end,"a")
+        t.eq(bus:ids(),"1,2")
+        bus:complete("2",true) -- 1 is still running; 3 takes the free slot
+        t.eq(#updates,1); t.ok(updates[1]["2"]); t.eq(updates[1]["1"],nil); t.eq(bus:ids(),"1,3")
+        t.ok(covers:token({book_id="2",cover_url="https://covers.invalid/2.png"}))
     end)
-    t.test("Cover failure retries without restarting the application",function()
-        run_test(function(Screens,_,started)
-            local attempts,ready,urls=0,{},{}
-            local s=Screens.new{app={client={},store={put=function() return true end}}}
-            s.preferences=function() return {cover_concurrency=2} end
-            s.coverURLs=function() return urls end
-            s.coverService=function() return fake_cache{
-                cached=function(_,book) return ready[book.book_id] end,
-                fetch=function(_,books) attempts=attempts+1; if attempts>1 then ready[books[1].book_id]="cover.png" end end,
-            } end
-            local view={refresh=function() end}
-            s:loadCovers({{book_id="1",cover_url="https://covers.invalid/1.png"}},view)
-            s:pollCovers(); t.eq(started(),2)
-            s:pollCovers(); t.ok(ready["1"]); t.eq(next(s.cover_jobs),nil)
-            t.eq(s.cover_failed["1"],nil)
-        end)
+    t.test("Visible covers finish before the next pages use slots",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=4}
+        local list=books(4)
+        covers:schedule(list,{["1"]=1,["2"]=1,["3"]=2,["4"]=2},function() end,"a")
+        t.eq(bus:ids(),"1,2","a spare slot must not bypass unfinished visible covers")
+        bus:complete("1",true); t.eq(bus:ids(),"2")
+        bus:complete("2",true); t.eq(bus:ids(),"3,4")
     end)
-    t.test("Cover queue fills free slots while a slower download is still running",function()
-        run_test(function(Screens,jobs,started)
-            local ready={}
-            local s=Screens.new{app={client={},store={put=function() return true end}}}
-            s.preferences=function() return {cover_concurrency=2} end
-            s.coverURLs=function() return {} end
-            s.coverService=function() return fake_cache{cached=function(_,book) return ready[book.book_id] end,
-                fetch=function(_,books) ready[books[1].book_id]="cover.png" end} end
-            local books={}
-            for i=1,3 do books[i]={book_id=tostring(i),cover_url="https://covers.invalid/"..i..".png"} end
-            s:loadCovers(books,{refresh=function() end}); t.eq(started(),2)
-            jobs[1].done=false
-            s:pollCovers(); t.eq(started(),3); t.ok(s.cover_jobs["1"])
-        end)
+    t.test("A failing cover gets three attempts per page, and a new page starts over",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus}
+        local list={{book_id="9",cover_url="https://covers.invalid/9.png"}}
+        covers:schedule(list,nil,function() end,"page-1")
+        for _=1,3 do bus:complete("9",false) end
+        t.eq(bus.submitted,3); t.eq(#bus.jobs,0)
+        covers:schedule(list,nil,function() end,"page-1"); t.eq(bus.submitted,3)
+        covers:schedule(list,nil,function() end,"page-2"); t.eq(bus.submitted,4)
     end)
-    t.test("Visible-page covers finish before the next two pages can consume slots",function()
-        run_test(function(Screens,jobs,started)
-            local ready,order={},{}
-            local s=Screens.new{app={client={},store={put=function() return true end}}}
-            s.preferences=function() return {cover_concurrency=4} end
-            s.coverURLs=function() return {} end
-            s.coverService=function() return fake_cache{cached=function(_,book) return ready[book.book_id] end,
-                fetch=function(_,books) local id=books[1].book_id; order[#order+1]=id; ready[id]="cover.png" end} end
-            local books,priorities={},{}
-            for i=1,6 do books[i]={book_id=tostring(i),cover_url="https://covers.invalid/"..i..".png"}; priorities[tostring(i)]=math.ceil(i/2) end
-            s:loadCovers(books,{page=1,refresh=function() end},nil,priorities)
-            t.eq(started(),2); jobs[2].done=false
-            s:pollCovers(); t.eq(started(),2,"a spare slot must not bypass unfinished visible covers")
-            jobs[2].done=true; s:pollCovers(); t.eq(started(),4)
-            s:pollCovers(); t.eq(started(),6); t.eq(table.concat(order,","),"1,2,3,4,5,6")
-        end)
+    t.test("Unknown URLs are resolved by the worker and remembered, including books without covers",function()
+        local bus=fake_bus()
+        local store=MemoryStore.new()
+        local covers=Covers.new{store=store,bus=bus}
+        covers:schedule({{book_id="5"},{book_id="6"}},nil,function() end,"a")
+        t.eq(bus:find("5").payload.url,nil)
+        bus:complete("5",true,"https://covers.invalid/5.png"); bus:complete("6",true,"")
+        t.eq(store.cover_urls["5"],"https://covers.invalid/5.png"); t.eq(store.cover_urls["6"],false)
+        t.ok(covers:token({book_id="5"}))
+        covers:schedule({{book_id="5"},{book_id="6"}},nil,function() end,"a"); t.eq(bus.submitted,2)
     end)
-    t.test("Changing pages reprioritizes queued covers without retrying permanently broken ones forever",function()
-        run_test(function(Screens,jobs,started)
-            local ready={}
-            local s=Screens.new{app={client={},store={put=function() return true end}}}
-            s.preferences=function() return {cover_concurrency=2} end
-            s.coverURLs=function() return {} end
-            s.coverService=function() return fake_cache{cached=function(_,book) return ready[book.book_id] end,
-                fetch=function(_,books) if books[1].book_id~="broken" then ready[books[1].book_id]="cover.png" end end} end
-            local a={book_id="old",cover_url="https://covers.invalid/a.png"}
-            local b={book_id="new",cover_url="https://covers.invalid/b.png"}
-            local c={book_id="broken",cover_url="https://covers.invalid/c.png"}
-            local view={page=1,refresh=function() end}
-            s:loadCovers({a,b},view,nil,{old=1,new=2}); jobs[1].done=false
-            view.page=2; s:loadCovers({b,c},view,nil,{new=1,broken=2})
-            t.eq(started(),2); t.ok(s.cover_jobs.new)
-            jobs[1].done=true
-            for _=1,5 do s:pollCovers() end
-            t.eq(s.cover_failed.broken,3); t.eq(started(),5); t.eq(next(s.cover_jobs),nil)
-        end)
+    t.test("A refused submission counts once and never recurses; without a worker nothing runs",function()
+        local bus=fake_bus{refuse=true}
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus}
+        covers:schedule(books(1),nil,function() error("no repaint") end,"a")
+        t.eq(covers._failed["1"],1); t.eq(covers:inFlight(),0)
+        local idle=Covers.new{store=MemoryStore.new()}
+        idle:schedule(books(1),nil,function() end,"a"); t.eq(idle:inFlight(),0)
     end)
-    t.test("Thumbnail repaints cannot cancel the current library page's cover queue",function()
-        local names={"ui/widget/container/centercontainer","ui/widget/container/framecontainer","ui/geometry",
-            "ui/widget/horizontalgroup","ui/uimanager","ui/widget/verticalgroup","ui/widget/button","esjzone.ui.kit","esjzone.ui.shell"}
-        local saved,timers={},{}
-        for _,name in ipairs(names) do saved[name]=package.loaded[name]; package.loaded[name]={} end
-        package.loaded["esjzone.ui.shell"]={extend=function(_,value) return value end}
-        package.loaded["ui/uimanager"]={scheduleIn=function(_,_,fn) timers[#timers+1]=fn end}
-        local ok,e=pcall(function()
-            local Library=assert(loadfile("esjzone/ui/library.lua"))()
-            local loaded={}
-            local view=setmetatable({page=1,books={{book_id="1"},{book_id="2"}},page_size=1,render_generation=1,
-                on_load_covers=function(books) loaded[#loaded+1]=books[1].book_id end},{__index=Library})
-            view:queueCovers(); view.render_generation=2; table.remove(timers,1)()
-            t.eq(loaded[1],"1")
-            view:queueCovers(); view.page=2; view:queueCovers(); view.render_generation=3
-            table.remove(timers,1)(); table.remove(timers,1)()
-            t.eq(#loaded,2); t.eq(loaded[2],"2")
-        end)
-        for _,name in ipairs(names) do package.loaded[name]=saved[name] end
-        assert(ok,e)
+    t.test("After stop(), finished covers are stored but nothing new starts",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
+        covers:schedule(books(2),nil,function() error("no repaint after stop") end,"a")
+        covers:stop(); bus:complete("1",true)
+        t.eq(bus.submitted,1); t.ok(covers:token({book_id="1",cover_url="https://covers.invalid/1.png"}))
     end)
 end

@@ -278,6 +278,23 @@ local function execute_job(task)
         }
     end
 
+    if op == "fetch_cover" then
+        -- Anonymous: a cover never touches the account session. Without a known URL, the public
+        -- detail page names it ("" = the book has no cover).
+        local h = build_http({
+            origin = auth_origin,
+            test_mode = auth_test_mode,
+            cafile = payload.cafile or auth_cafile,
+            keep_alive = bool_opt(payload.keep_alive, auth_keep_alive),
+            allow_gzip = bool_opt(payload.allow_gzip, auth_allow_gzip),
+            anonymous = true,
+            max_bytes = 4 * 1024 * 1024,
+        }, task)
+        return require("esjzone.worker.cover_job").run(h, payload, function(bytes)
+            return write_staged(task.job_id, bytes)
+        end)
+    end
+
     return nil, {code = "UNKNOWN_OP", message = "不支援的 worker 操作：" .. tostring(op), retryable = false}
 end
 

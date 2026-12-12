@@ -258,6 +258,61 @@ function M:commitJobStep(job, dirty, publication, opts)
     return true
 end
 
+-- Global-store cover methods (same names and semantics as GlobalDB)
+function M:getAllCoverUrls() return Util.copy(self.cover_urls or {}) end
+function M:setCoverUrls(map)
+    self.cover_urls = self.cover_urls or {}
+    for id, url in pairs(map or {}) do self.cover_urls[id] = url or false end
+    self.writes = (self.writes or 0) + 1
+    return true
+end
+function M:listCoverKeys(variant)
+    local out = {}
+    for k, row in pairs(self.cover_blobs or {}) do if row.variant == (variant or "grid") then out[k] = true end end
+    return out
+end
+function M:putCoverBlob(meta, bytes)
+    self.cover_blobs = self.cover_blobs or {}
+    local row = Util.copy(meta)
+    row.variant = row.variant or "grid"
+    row.bytes, row.zstd_bytes = bytes, #bytes
+    row.seq = (self.cover_seq or 0) + 1; self.cover_seq = row.seq
+    self.cover_blobs[meta.cover_key] = row
+    self.writes = (self.writes or 0) + 1
+    return true
+end
+function M:getCoverBlob(key)
+    self.cover_reads = (self.cover_reads or 0) + 1
+    local row = self.cover_blobs and self.cover_blobs[key]
+    return row and Util.copy(row) or nil
+end
+function M:touchCoverBlobs(keys)
+    for k in pairs(keys or {}) do
+        local row = self.cover_blobs and self.cover_blobs[k]
+        if row then row.seq = (self.cover_seq or 0) + 1; self.cover_seq = row.seq end
+    end
+    self.writes = (self.writes or 0) + 1
+    return true
+end
+function M:deleteCoverBlob(key)
+    if self.cover_blobs then self.cover_blobs[key] = nil end
+    return true
+end
+function M:evictCoversToBudget(budget, pinned)
+    local rows, total = {}, 0
+    for k, row in pairs(self.cover_blobs or {}) do rows[#rows + 1] = {k, row}; total = total + row.zstd_bytes end
+    table.sort(rows, function(a, b) return a[2].seq < b[2].seq end)
+    local removed, keys = 0, {}
+    for _, entry in ipairs(rows) do
+        if total <= budget then break end
+        if not (pinned or {})[entry[1]] then
+            self.cover_blobs[entry[1]] = nil; total = total - entry[2].zstd_bytes
+            removed = removed + 1; keys[entry[1]] = true
+        end
+    end
+    return removed, keys
+end
+
 function M:recordReading(position, make_intent)
     local old = self:getProgress(position.book_id)
     local base = self:getSyncBase(position.book_id)

@@ -87,6 +87,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path in ("/detail/7001.html", "/detail/7002.html"):
+            cover = '<div class="product-gallery"><img src="https://covers.invalid/7002.png"></div>' if self.path.endswith("7002.html") else ""
+            body = ('<div class="book-detail"><h2>封面</h2></div>' + cover + '<ul class="book-detail"><li>作者：作家</li></ul><div id="chapterList"></div>').encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/echo-cookie":
             body = (self.headers.get("Cookie") or "NONE").encode("utf-8")
             self.send_response(200)
@@ -215,6 +224,19 @@ UIManager:scheduleIn(0.05, function()
         local esc_bytes = ef:read("*a"); ef:close()
         assert(esc_bytes == string.rep('"', 35000))
         os.remove(esc.body_path)
+
+        -- 2B. fetch_cover in the clean worker: an unknown URL is resolved anonymously from the
+        -- public detail page (no cover -> missing); an unreachable cover fails without staging.
+        local miss = assert(run_sync("fetch_cover", {book_id = "7001"}, {lane = "cover"}))
+        assert(miss.missing == true and miss.cover_url == "", "a coverless book resolves to missing")
+        local none, cerr = run_sync("fetch_cover", {book_id = "7002"}, {lane = "cover"})
+        assert(none == nil and type(cerr) == "table" and cerr.code, "an unreachable cover must fail")
+        local leftovers = 0
+        for name in require("libs/libkoreader-lfs").dir(bus:stagingDir()) do
+            if name ~= "." and name ~= ".." and name:find("%.part$") then leftovers = leftovers + 1 end
+        end
+        assert(leftovers == 0, "a failed cover must not leave staged files")
+        print("PASS worker fetch_cover: anonymous detail resolution, missing cover, failure without staging (" .. tostring(cerr.code) .. ")")
 
         -- 3. Zero timers when idle.
         assert(bus:inFlightCount() == 0 and not bus:hasActiveTimer(), "bus must have ZERO active timers when idle")

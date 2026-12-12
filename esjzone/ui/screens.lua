@@ -5,7 +5,6 @@ local InputDialog=require("ui/widget/inputdialog")
 local InfoMessage=require("ui/widget/infomessage")
 local ConfirmBox=require("ui/widget/confirmbox")
 local Trapper=require("ui/trapper")
-local Codec=require("esjzone.infra.codec")
 local Screens={}; Screens.__index=Screens
 local CACHE_MAX_AGE=12*60*60
 function Screens.new(opts) return setmetatable(opts,Screens) end
@@ -40,7 +39,7 @@ end
 function Screens:exit()
     if self.exiting then return end
     self.exiting=true
-    self.cover_target=nil
+    if self.cover_service then self.cover_service:stop() end
     self.extending,self.extending_quiet=nil,nil
     local open={}
     for i=#(UIManager._window_stack or {}),1,-1 do
@@ -184,126 +183,41 @@ function Screens:savePreferences(prefs,read_error,committed)
 end
 function Screens:coverService()
     if not self.cover_service then
-        self.cover_service=require("esjzone.services.covers").new{root=self.app.root.."/cache/covers",http=self.app.client.http}
+        local Covers=require("esjzone.services.covers")
+        self.cover_service=Covers.new{store=self.app.store,bus=self.plugin and self.plugin.worker_bus,
+            http=self.app.client and self.app.client.http}
+        -- Cover slots render stored covers through this loader (a fresh BB8 per widget).
+        require("esjzone.ui.kit").setCoverLoader(function(token) return self.cover_service:image(token) end)
     end
     return self.cover_service
 end
 -- Second value is false when the cache could not be read, so callers never write it back.
 function Screens:coverURLs()
-    local urls=self.app.store:getAllCoverUrls()
+    local urls=self:coverService():urls()
     return urls or {},urls~=nil
 end
 -- Remember cover URLs seen on any listing so shelves rarely need a detail lookup.
 function Screens:rememberCovers(books)
-    local urls,readable=self:coverURLs()
-    if not readable then return end
     local changed=nil
     for _,book in ipairs(books or {}) do
-        if book.book_id and book.cover_url and urls[book.book_id]~=book.cover_url then
-            urls[book.book_id]=book.cover_url; changed=changed or {}; changed[book.book_id]=book.cover_url
+        if book.book_id and type(book.cover_url)=="string" and book.cover_url~="" then
+            changed=changed or {}; changed[book.book_id]=book.cover_url
         end
     end
-    if changed then self.app.store:setCoverUrls(changed) end
+    if changed then self:coverService():rememberUrls(changed) end
 end
--- Each cover runs in its own subprocess (default 16 at once) so they download in
--- parallel; finished covers are shown together on the next 0.3 s poll. Children
--- only report the resolved URL; the parent is the single writer of the URL cache.
+-- The resident worker fetches, decodes and compresses missing covers (visible tier first); each
+-- finished cover repaints only its own slot. Nothing polls: completion arrives with worker results.
 function Screens:loadCovers(books,view,on_done,priorities)
     if self:preferences().covers==false or view.closed then return end
-    local ffiutil=require("ffi/util")
-    local covers,urls=self:coverService(),self:coverURLs()
-    self.cover_failed=self.cover_failed or {}
-    self.cover_jobs=self.cover_jobs or {}
-    if self.cover_target and (self.cover_target.view~=view or self.cover_target.page~=view.page) then self.cover_failed={} end
-    priorities=priorities or {}
-    self.cover_target={books=books,view=view,page=view.page,on_done=on_done,priorities=priorities}
-    local limit=tonumber(self:preferences().cover_concurrency) or 16
-    local running=0
-    for _ in pairs(self.cover_jobs) do running=running+1 end
-    local client=self.app.client
-    local active_priority,needed=nil,{}
-    for _,book in ipairs(books) do
-        local id=book.book_id
-        book.cover_url=book.cover_url or urls[id] or nil
-        if id then
-            needed[id]=(self.cover_failed[id] or 0)<3 and
-                (book.cover_url and not covers:peek(book) or not book.cover_url and urls[id]==nil)
-            if needed[id] or self.cover_jobs[id] then
-                active_priority=math.min(active_priority or math.huge,priorities[id] or 1)
-            end
-        end
-    end
-    for _,book in ipairs(books) do
-        local id=book.book_id
-        if running<limit and id and needed[id] and not self.cover_jobs[id] and (priorities[id] or 1)==active_priority then
-            local known=book.cover_url
-            local pid,fd=ffiutil.runInSubProcess(function(_,write_fd)
-                local url,status=known,nil
-                if not url then
-                    local detail=client:detail(id)
-                    url=detail and detail.cover_url
-                    if not detail then status="!" end
-                end
-                local receipt
-                if url then
-                    local cover={book_id=id,cover_url=url}
-                    covers:fetch{cover}
-                    receipt=covers:verification(cover)
-                end
-                ffiutil.writeToFD(write_fd,Codec.encode{url=status or url or "",verified=receipt},true)
-            end,true)
-            if pid then self.cover_jobs[id]={pid=pid,fd=fd}; running=running+1 end
-        end
-    end
-    if running>0 and not self.cover_poll then
-        self.cover_poll=function() self:pollCovers() end
-        UIManager:scheduleIn(0.3,self.cover_poll)
-    end
-end
-function Screens:pollCovers()
-    local ffiutil=require("ffi/util")
-    local covers,urls,changed=self:coverService(),nil,false
-    local urls_readable,url_changes=true,nil
-    local ready={}
-    for id,job in pairs(self.cover_jobs) do
-        if ffiutil.isSubProcessDone(job.pid) then
-            local ok,packet=pcall(Codec.decode,ffiutil.readAllFromFD(job.fd) or "")
-            local url=ok and type(packet)=="table" and type(packet.url)=="string" and packet.url or "!"
-            self.cover_jobs[id]=nil
-            if not urls then urls,urls_readable=self:coverURLs() end
-            -- "!" means the lookup itself failed, so it remains eligible for a bounded retry.
-            if url=="!" then self.cover_failed[id]=(self.cover_failed[id] or 0)+1; changed=changed or true; goto continue end
-            if urls[id]~=(url~="" and url or false) then
-                urls[id]=url~="" and url or false; changed="urls"
-                url_changes=url_changes or {}; url_changes[id]=urls[id]
-            end
-            local book={book_id=id,cover_url=url}
-            local path=url~="" and covers:accept(book,packet.verified)
-            if url~="" and not path then
-                self.cover_failed[id]=(self.cover_failed[id] or 0)+1
-            else self.cover_failed[id]=nil; if url~="" then ready[id]=true end end
-            changed=changed or true
-        end
-        ::continue::
-    end
-    if changed=="urls" and urls_readable then self.app.store:setCoverUrls(url_changes) end
-    local target=self.cover_target
-    if changed and target and not target.view.closed then
-        urls=self:coverURLs()
-        for _,book in ipairs(target.books) do book.cover_url=book.cover_url or urls[book.book_id] or nil end
-        if target.on_done then target.on_done()
-        elseif next(ready) then
-            if target.view.refreshCovers then target.view:refreshCovers(ready) else target.view:refresh() end
-        end
-    end
-    -- Refill free slots immediately instead of waiting for the slowest image in
-    -- the whole batch. A failed image gets two more attempts, not a session ban.
-    if changed and target and not target.view.closed then self:loadCovers(target.books,target.view,target.on_done,target.priorities) end
-    if next(self.cover_jobs) then
-        UIManager:scheduleIn(0.3,self.cover_poll)
-    else
-        self.cover_poll=nil
-    end
+    local covers=self:coverService()
+    local target=tostring(view)..":"..tostring(view.page)
+    covers:schedule(books,priorities,function(ready)
+        if view.closed then return end
+        if on_done then on_done()
+        elseif view.refreshCovers then view:refreshCovers(ready)
+        else view:refresh() end
+    end,target)
 end
 function Screens:nav(active)
     return {active=active,items={
@@ -367,10 +281,8 @@ function Screens:libraryView(options)
     local urls,covers=self:coverURLs(),self:coverService()
     options.cover_path=function(book)
         if not show_covers then return nil end
-        book.cover_url=book.cover_url or urls[book.book_id]
-        local url=book.cover_url
-        if not url then return nil end
-        return covers:cached(book,true)
+        book.cover_url=book.cover_url or urls[book.book_id] or nil
+        return covers:token(book)
     end
     options.on_load_covers=function(books,view)
         -- Finish the visible screen before spending slots on either following
@@ -427,14 +339,6 @@ function Screens:more()
         {section=true,text="设置"},
         {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
             prefs.covers=prefs.covers==false
-            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
-            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
-            if not ok then self:more(); return self:error(e) end
-            self:more()
-        end},
-        {text="封面并发",value=(tonumber(prefs.cover_concurrency) or 16).." 张",callback=function()
-            local next_value={[4]=8,[8]=16,[16]=4}
-            prefs.cover_concurrency=next_value[tonumber(prefs.cover_concurrency) or 16] or 16
             local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
             -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
             if not ok then self:more(); return self:error(e) end
@@ -586,7 +490,7 @@ function Screens:discovery()
         actions=self:rootActions{self:searchAction()},
         cover_path=function(book)
             if self:preferences().covers==false then return nil end
-            return (self:coverService():cached(book,true))
+            return self:coverService():token(book)
         end,
         on_load_covers=function(books,v)
             local all,priorities={},{}
@@ -763,7 +667,7 @@ function Screens:showDetail(book)
     local show_covers=self:preferences().covers~=false
     local entry,progress=self:localProgress(book)
     local view
-    view=Detail:new{book=book,cover_path=show_covers and (covers:cached(book,true)) or nil,
+    view=Detail:new{book=book,cover_path=show_covers and covers:token(book) or nil,
         read_label=entry and ("继续阅读 · "..entry.title) or progress and "继续阅读" or "开始阅读",
         on_catalog=function() self:catalog(book) end,
         on_read=function() self:continueLocal(book) end,
@@ -775,8 +679,8 @@ function Screens:showDetail(book)
             self:showWindow(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
         end}
     self:showWindow(view)
-    if show_covers and book.cover_url and not view.cover_path then
-        self:loadCovers({book},view,function() view:setCover((covers:cached(book,true))) end)
+    if show_covers and not view.cover_path then
+        self:loadCovers({book},view,function() view:setCover(covers:token(book)) end)
     end
     return view
 end
