@@ -33,7 +33,9 @@ function Viewport:paintTo(bb, x, y)
 end
 function Viewport:propagateEvent(event)
     local r = self._painted
-    if r and event.handler == "onGesture" then
+    if event.handler == "onGesture" then
+        -- Unpainted content still has default (0,0) origins: it takes no gestures until painted.
+        if not r then return false end
         local pos = event.args[1] and event.args[1].pos
         if pos and (pos.x < r.x or pos.x >= r.x + r.w or pos.y < r.y or pos.y >= r.y + r.h) then
             return false
@@ -305,6 +307,7 @@ function Shell:refreshBody()
     local body = self:renderBody(self.width, self._body_h)
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     self._viewport[1] = body
+    self._viewport._painted = nil
     if old and old ~= body then old:free() end
     self:_updatePager(self.width)
     if self.prev_button and self._pager_slot[1] ~= self._pager_blank then

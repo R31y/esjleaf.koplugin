@@ -263,6 +263,12 @@ UIManager:sendEvent(Event:new("Gesture", {ges = "tap", pos = Geom:new{x = tfeed.
     y = vp.y + vp.h, w = 0, h = 0}, time = require("ui/time").now()}))
 paint()
 assert(picked == 1 and tfeed.page == 2, "a tap on the viewport's bottom edge went to the card")
+-- Before the replaced body is painted its widgets sit at (0,0): no gesture may reach them.
+tfeed:refreshBody()
+UIManager:sendEvent(Event:new("Gesture", {ges = "tap", pos = Geom:new{x = vp.x + 10, y = vp.y + 10, w = 0, h = 0},
+    time = require("ui/time").now()}))
+assert(picked == 1, "an unpainted body took a gesture")
+paint()
 tfeed:close(); paint()
 print("PASS gestures outside the viewport go to the pager, not to oversized content")
 
