@@ -31,7 +31,7 @@ function Covers.new(opts)
         _known = nil, _urls = nil,
         _mem = {}, _mem_bytes = 0, _mem_seq = 0,
         _touched = {}, _corrupt = {},
-        _jobs = {}, _job_seq = 0, _in_flight = 0, _failed = {}, _target = nil, _stack = {}, _paused = false,
+        _jobs = {}, _job_seq = 0, _in_flight = 0, _failed = {}, _target = nil, _views = {}, _paused = false,
     }, Covers)
 end
 
@@ -196,8 +196,10 @@ end
 -- stored blob is used when present; otherwise (with opts.fetch) the cover is fetched and encoded
 -- for this package only. Each call writes a new file, so a stale or damaged PNG is never reused.
 local export_seq, swept = 0, {}
--- Temporary PNGs of a packaging task that was killed (KOReader cancels tasks with SIGKILL) are
--- removed by the next export: only our own names, only regular files, only for dead PIDs.
+-- Normal packaging removes its PNG at once (Reading:prepare releases it on every outcome). A task
+-- killed by KOReader (SIGKILL) cannot; its PNG is removed by a later export once the PID is gone
+-- (KOReader reaps killed tasks after a few seconds, so cleanup is eventual). Only our own names,
+-- only regular files, only for dead PIDs.
 local function sweep_exports(directory, me)
     if swept[directory] then return end
     swept[directory] = true
@@ -236,16 +238,19 @@ function Covers:exportPng(book, directory, opts)
 end
 
 -- Scheduling ---------------------------------------------------------------------------------------
--- schedule(books, priorities, on_update, target, alive, owner): fetch missing covers through the
--- worker, the lowest priority tier first (1 = visible), at most max_in_flight at once, up to
--- MAX_ATTEMPTS per cover URL for the current target. Registering a target first repaints its slots
--- for covers already stored (one may have finished while the view was being built). on_update
--- (ready_ids) runs after each stored cover that the live target shows. alive() false (the view
--- closed) ends the target: running covers are still stored, nothing new starts, and wake() hands
--- over to the newest live view underneath (a small stack keyed by owner, i.e. the view).
+-- schedule(books, priorities, on_update, target, alive, owner, depth) registers the cover queue of
+-- one view (owner): its latest snapshot replaces the previous one. alive() is false once the view
+-- closed or left that page. The active queue is the live snapshot whose view is topmost
+-- (depth(), e.g. its position in the window stack; registration order otherwise), so the order
+-- in which views register does not matter, and when a view closes, wake() makes the next one
+-- active. The active queue fetches missing covers, the lowest priority tier first (1 = visible),
+-- at most max_in_flight at once, up to MAX_ATTEMPTS per book and cover URL. Becoming active first
+-- repaints the view's slots for covers stored already; each stored cover then repaints the active
+-- view's slots that show it (several books may share one cover).
 -- While the bus is suspended or offline, and for worker cancellations, the queue pauses without
 -- using attempts; resume() continues it. One unreachable image host is an ordinary failure. A
--- site rate limit pauses until the latest Retry-After deadline has passed.
+-- site rate limit holds anonymous lookups until the latest Retry-After deadline, which the shared
+-- bus keeps across worker replacement, suspend and new screens.
 local LIFECYCLE = {SUSPENDED = true, NETWORK_OFFLINE = true, CANCELLED = true}
 local MAX_TIMER = 300
 
@@ -255,65 +260,84 @@ end
 
 local function attempt_key(id, url) return tostring(id) .. "\n" .. tostring(url or "") end
 
-local function contains(target, id)
-    for _, book in ipairs(target and target.books or {}) do
-        if book.book_id == id then return true end
-    end
-    return false
-end
-
-function Covers:schedule(books, priorities, on_update, target, is_alive, owner)
+function Covers:schedule(books, priorities, on_update, target, is_alive, owner, depth)
     if not self.bus then return end
     self._stopped = false
+    self._snap_seq = (self._snap_seq or 0) + 1
     owner = owner or target
-    local current = self._target
-    if not current or current.id ~= target then self._failed = {} end
-    if current and current.owner ~= owner and alive(current) then
-        -- Keep the view being covered, newest last (one entry per view, at most four).
-        local stack = {}
-        for _, t in ipairs(self._stack) do if t.owner ~= current.owner and t.owner ~= owner then stack[#stack + 1] = t end end
-        stack[#stack + 1] = current
-        while #stack > 4 do table.remove(stack, 1) end
-        self._stack = stack
-    end
-    self._target = {id = target, owner = owner, books = books, priorities = priorities or {}, on_update = on_update,
-        alive = is_alive}
-    if not self._rate_until then self._paused = false end
+    self._views[owner] = {id = target, owner = owner, books = books, priorities = priorities or {},
+        on_update = on_update, alive = is_alive, depth = depth, seq = self._snap_seq}
     self._stalled = false
-    self:_reconcile(self._target)
+    if not (self.bus.isPaused and self.bus:isPaused()) then self._paused = false end
+    self:_activate()
+end
+
+-- The live snapshot on top; dead snapshots are dropped.
+function Covers:_top()
+    local best, best_depth
+    for owner, snap in pairs(self._views) do
+        if not alive(snap) then
+            self._views[owner] = nil
+        else
+            local d = snap.depth and snap.depth() or 0
+            if not best or d > best_depth or (d == best_depth and snap.seq > best.seq) then best, best_depth = snap, d end
+        end
+    end
+    return best
+end
+
+function Covers:_activate()
+    local top = self:_top()
+    local changed = top ~= self._target
+    if changed and (not top or not self._target or top.id ~= self._target.id) then self._failed = {} end
+    self._target = top
+    if changed and top then self:_repaint(top) end
     self:_pump()
 end
 
--- Repaint the target's slots for covers that are stored already.
-function Covers:_reconcile(target)
+-- Repaint a view's slots for stored covers (all of them, or those using one cover key).
+function Covers:_repaint(target, only_key)
     if not (alive(target) and target.on_update) then return end
     local ids
     for _, book in ipairs(target.books or {}) do
-        if book.book_id and self:token(book) then ids = ids or {}; ids[book.book_id] = true end
+        local key = book.book_id and self:token(book) and self:key(book)
+        if key and (not only_key or key == only_key) then ids = ids or {}; ids[book.book_id] = true end
     end
     if ids then target.on_update(ids) end
 end
 
--- After a view closed: the newest live view underneath becomes current again, its slots are
--- repainted for covers stored meanwhile, and its queue continues.
+-- A view closed (or was uncovered): the next live view on top takes over the queue.
 function Covers:wake()
     if self._stopped then return end
-    if alive(self._target) then return self:_pump() end
-    self._target = nil
-    while #self._stack > 0 do
-        local previous = table.remove(self._stack)
-        if alive(previous) then
-            self._target, self._failed = previous, {}
-            self:_reconcile(previous)
-            return self:_pump()
-        end
-    end
+    self:_activate()
+end
+
+function Covers:_deadline()
+    local bus_until = self.bus.coverRetryUntil and self.bus:coverRetryUntil() or 0
+    return math.max(self._rate_until or 0, bus_until or 0)
+end
+
+-- One timer while rate limited, re-armed in steps of at most MAX_TIMER until the deadline.
+function Covers:_armRateTimer(left)
+    if self._rate_timer then return end
+    self._rate_timer = true
+    self:_after(math.min(math.max(1, left), MAX_TIMER), function()
+        self._rate_timer = nil
+        if self._stopped then return end
+        self:_pump()
+    end)
 end
 
 function Covers:_pump()
     local target = self._target
-    if not alive(target) then self._target = nil; return end
+    if not alive(target) then
+        self._target = nil
+        if next(self._views) and not self._stopped then return self:_activate() end
+        return
+    end
     if self._paused or self._pumping or self._stalled then return end
+    local left = self:_deadline() - self.clock()
+    if left > 0 then return self:_armRateTimer(left) end
     local urls, known = self:urls(), self:_knownKeys()
     if not urls or not known then return end
     self._pumping = true
@@ -339,7 +363,7 @@ function Covers:_pump()
     self._pumping = false
 end
 
--- Covers of the visible tier (priority 1) are never evicted while a cover is stored.
+-- Covers of the active view's visible tier (priority 1) are never evicted while a cover is stored.
 function Covers:_pinned()
     local pinned, target = {}, self._target
     for _, book in ipairs(target and target.books or {}) do
@@ -351,23 +375,6 @@ end
 
 function Covers:_after(delay, fn)
     if self.timer then self.timer(delay, fn) end
-end
-
--- One timer, re-armed until the latest Retry-After deadline has passed.
-function Covers:_rateLimited(retry_after)
-    local deadline = self.clock() + math.max(1, tonumber(retry_after) or 60)
-    self._rate_until = math.max(self._rate_until or 0, deadline)
-    self._paused = true
-    if self._rate_timer then return end
-    local function check()
-        local left = (self._rate_until or 0) - self.clock()
-        if left > 0 then return self:_after(math.min(left, MAX_TIMER), check) end
-        self._rate_timer, self._rate_until = nil, nil
-        self._paused = false
-        self:_pump()
-    end
-    self._rate_timer = true
-    self:_after(math.min(self._rate_until - self.clock(), MAX_TIMER), check)
 end
 
 function Covers:_submit(book, target)
@@ -390,7 +397,7 @@ function Covers:_submit(book, target)
         done = true
         if self._jobs[id] == token then self._jobs[id] = nil end
         self._in_flight = math.max(0, self._in_flight - 1)
-        local ready, failed, stalled = false, false, false
+        local committed_key, failed, stalled = nil, false, false
         if not result then
             local code = err and err.code
             if LIFECYCLE[code] and self.bus.isPaused and self.bus:isPaused() then
@@ -400,7 +407,10 @@ function Covers:_submit(book, target)
             elseif code == "IPC_BACKPRESSURE" then
                 stalled = true
             elseif code == "RATE_LIMITED" then
-                self:_rateLimited(err.retry_after)
+                local deadline = tonumber(err.cover_retry_until)
+                    or (self.clock() + math.max(1, tonumber(err.retry_after) or 60))
+                self._rate_until = math.max(self._rate_until or 0, deadline)
+                if self.bus.noteCoverRetryUntil then self.bus:noteCoverRetryUntil(deadline) end
             else
                 failed = true
             end
@@ -408,9 +418,9 @@ function Covers:_submit(book, target)
             if not remember(false) then failed = true end
         else
             if result.cover_url ~= url and not remember(result.cover_url) then failed = true end
-            if self:commit(result, self:_pinned()) then ready = true else failed = true end
+            if self:commit(result, self:_pinned()) then committed_key = result.cover_key else failed = true end
         end
-        -- Attempts belong to the page and URL that asked; a stored cover reaches any live page showing it.
+        -- Attempts belong to the page and URL that asked.
         local current = self._target
         if failed and current and current.id == target.id then
             local k = attempt_key(id, url)
@@ -420,7 +430,7 @@ function Covers:_submit(book, target)
             if stalled then self._stalled = true end
             return
         end
-        if ready and alive(current) and current.on_update and contains(current, id) then current.on_update({[id] = true}) end
+        if committed_key and alive(current) then self:_repaint(current, committed_key) end
         if stalled then
             self._stalled = true
             if self._in_flight == 0 then self:_after(1, function() self._stalled = false; self:_pump() end) end
@@ -441,9 +451,10 @@ function Covers:_submit(book, target)
     end
 end
 
--- Continue after suspend or a lost connection (a rate limit ends by its own timer).
+-- Continue after suspend or a lost connection. A rate limit is re-checked against the wall clock
+-- (the device may have slept past it).
 function Covers:resume()
-    if not self._paused or self._rate_until or self._stopped then return end
+    if self._stopped then return end
     self._paused = false
     self:_pump()
 end
@@ -453,7 +464,7 @@ function Covers:inFlight() return self._in_flight end
 -- Stop scheduling follow-up covers (e.g. on exit); results already in flight are still stored.
 -- Nothing restarts the queue afterwards except a new schedule() call.
 function Covers:stop()
-    self._target, self._stack, self._stopped = nil, {}, true
+    self._target, self._views, self._stopped = nil, {}, true
 end
 
 return Covers

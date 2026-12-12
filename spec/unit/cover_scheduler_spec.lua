@@ -333,4 +333,65 @@ return function(t)
         t.eq(covers._target.id,"all:2")
         open.all=false; covers:wake(); t.eq(covers._target.id,"shelf:1")
     end)
+    t.test("The topmost view gets the queue whatever order views register in",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
+        local depth={shelf=1,detail=2}
+        local detail_open=true
+        local shown={}
+        covers:schedule({{book_id="9",cover_url="https://covers.invalid/9.png"}},nil,
+            function(ready) for id in pairs(ready) do shown[id]=true end end,"detail",
+            function() return detail_open end,"detail",function() return depth.detail end)
+        -- The shelf's delayed registration (or a background refresh) arrives while the detail is on top.
+        covers:schedule(books(2),nil,function() error("the covered shelf is not repainted") end,"shelf",nil,"shelf",
+            function() return depth.shelf end)
+        t.eq(bus:ids(),"9")
+        bus:complete("9",true); t.ok(shown["9"],"the visible detail gets its cover")
+        detail_open=false; covers:wake(); t.eq(bus:ids(),"1")
+    end)
+    t.test("A view that left its page is not restored as it was",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
+        local page=1
+        covers:schedule(books(1),nil,function() end,"shelf:1",function() return page==1 end,"shelf")
+        local open=true
+        covers:schedule({{book_id="9",cover_url="https://covers.invalid/9.png"}},nil,function() end,"detail",
+            function() return open end,"detail")
+        page=2; open=false -- the shelf turned its page; its new registration has not run yet
+        bus:complete("1",true); covers:wake()
+        t.eq(covers._target,nil); t.eq(bus.submitted,1,"nothing from the outdated page")
+    end)
+    t.test("A rate limit kept by the shared bus also holds a new screen's queue",function()
+        local bus=fake_bus()
+        local deadline=0
+        bus.coverRetryUntil=function() return deadline end
+        bus.noteCoverRetryUntil=function(_,v) deadline=math.max(deadline,v) end
+        local now,timers=1000,{}
+        local first=Covers.new{store=MemoryStore.new(),bus=bus,clock=function() return now end,
+            schedule=function(d,fn) timers[#timers+1]={at=now+d,fn=fn} end}
+        first:schedule(books(1),nil,function() end,"a")
+        local job=bus.jobs[1]; bus.jobs={}
+        job.cb(nil,{code="RATE_LIMITED",retry_after=600,cover_retry_until=1600})
+        t.eq(deadline,1600)
+        first:stop()
+        local second=Covers.new{store=MemoryStore.new(),bus=bus,clock=function() return now end,
+            schedule=function(d,fn) timers[#timers+1]={at=now+d,fn=fn} end}
+        second:schedule(books(1),nil,function() end,"b")
+        t.eq(#bus.jobs,0,"a new screen respects the deadline"); t.eq(timers[#timers].at,1300)
+        -- The device slept past the deadline: resuming continues at once, without waiting for timers.
+        now=1700; second:resume(); t.eq(bus:ids(),"1")
+        -- A timer firing after stop() does not re-arm.
+        local before=#timers
+        timers[1].fn(); t.eq(#timers,before)
+    end)
+    t.test("Books sharing one cover URL are all repainted when it is stored",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
+        local shown={}
+        local url="https://covers.invalid/shared.png"
+        covers:schedule({{book_id="1",cover_url=url},{book_id="5",cover_url=url}},nil,
+            function(ready) for id in pairs(ready) do shown[id]=true end end,"a")
+        bus:complete("1",true)
+        t.ok(shown["1"] and shown["5"]); t.eq(bus.submitted,1)
+    end)
 end

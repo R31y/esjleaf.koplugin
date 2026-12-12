@@ -623,4 +623,18 @@ return function(t)
         for k, v in pairs(saved) do PosixIpc[k] = v end
         if not ok_test then error(test_err) end
     end)
+    t.test("The bus keeps a cover rate limit from a discarded result and hands it to a new worker", function()
+        local Bus = require("esjzone.worker.bus")
+        local bus = Bus.new{staging_dir = ".work", schedule = function() end, unschedule = function() end}
+        t.eq(bus:coverRetryUntil(), 0)
+        local deadline = os.time() + 600
+        bus._cancelled_acks["j-1-7"] = true -- e.g. cancelled by suspend before its 429 was read
+        bus:_settleFrame({kind = "res", gen = 0, job_id = "j-1-7",
+            payload = {ok = false, error = {code = "RATE_LIMITED", retry_after = 600, cover_retry_until = deadline}}}, nil, {})
+        t.eq(bus:coverRetryUntil(), deadline)
+        t.eq(bus:_buildConfigPayload().cover_retry_until, deadline)
+        bus:noteCoverRetryUntil(deadline - 100); t.eq(bus:coverRetryUntil(), deadline, "the latest deadline wins")
+        bus._cover_retry_until = os.time() - 1
+        t.eq(bus:_buildConfigPayload().cover_retry_until, nil, "an expired limit is not passed on")
+    end)
 end

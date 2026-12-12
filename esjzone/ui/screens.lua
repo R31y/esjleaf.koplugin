@@ -212,12 +212,20 @@ end
 function Screens:loadCovers(books,view,on_done,priorities)
     if self:preferences().covers==false or view.closed then return end
     local covers=self:coverService()
-    local target=tostring(view)..":"..tostring(view.page)
+    local page=view.page
+    local target=tostring(view)..":"..tostring(page)
     covers:schedule(books,priorities,function(ready)
         if on_done then on_done()
         elseif view.refreshCovers then view:refreshCovers(ready)
         else view:refresh() end
-    end,target,function() return not view.closed end,tostring(view))
+    end,target,
+    -- A snapshot lives while its view is open on that page; the topmost open view is served first.
+    function() return not view.closed and view.page==page end,
+    tostring(view),
+    function()
+        for i,entry in ipairs(UIManager._window_stack or {}) do if entry.widget==view then return i end end
+        return 0
+    end)
 end
 function Screens:nav(active)
     return {active=active,items={

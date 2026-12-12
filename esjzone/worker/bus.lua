@@ -70,6 +70,8 @@ function Bus.new(opts)
         _session_gen = tonumber(opts.session_gen) or 0,
         _retry_until = nil,
         _retry_until_gen = nil,
+        -- Anonymous cover rate limit (site-wide, not tied to the session): absolute wall-clock time.
+        _cover_retry_until = 0,
         _job_seq = 0,
         _jobs = {},
         _in_flight = 0,
@@ -86,6 +88,14 @@ function Bus.new(opts)
 end
 
 -- True while suspended or disconnected (lifecycle cancellations, not ordinary request failures).
+-- Absolute time (os.time) until which anonymous cover lookups are rate limited (0 = none).
+function Bus:coverRetryUntil() return self._cover_retry_until end
+
+function Bus:noteCoverRetryUntil(t)
+    t = tonumber(t)
+    if t and t > self._cover_retry_until then self._cover_retry_until = t end
+end
+
 function Bus:isPaused()
     return self._suspended == true or self._network_down == true
 end
@@ -336,6 +346,7 @@ function Bus:_buildConfigPayload()
     else
         cfg.retry_until = nil
     end
+    if self._cover_retry_until > os.time() then cfg.cover_retry_until = self._cover_retry_until end
     return cfg
 end
 
@@ -713,6 +724,12 @@ function Bus:_settleFrame(msg, poll_epoch, out_cbs)
     if msg.epoch ~= nil and msg.epoch ~= poll_epoch then
         if msg.kind == "res" then self:_unlinkOwnedStagedPayload(msg.payload) end
         return false
+    end
+
+    -- Retain the anonymous cover rate limit from any result, including cancelled acks.
+    if msg.kind == "res" and type(msg.payload) == "table" and not msg.payload.ok
+        and type(msg.payload.error) == "table" and tonumber(msg.payload.error.cover_retry_until) then
+        self._cover_retry_until = math.max(self._cover_retry_until, tonumber(msg.payload.error.cover_retry_until))
     end
 
     -- Retain matching-generation server Retry-After BEFORE discarding cancelled acks.

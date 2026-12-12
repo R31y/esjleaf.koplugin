@@ -475,6 +475,10 @@ local function handle_message(msg)
                 local ru = tonumber(p.retry_until)
                 if ru and ru > (auth_retry_until or 0) then auth_retry_until = ru end
             end
+            if p.cover_retry_until ~= nil then
+                local cu = tonumber(p.cover_retry_until)
+                if cu and cu > (cover_pacing.retry_until or 0) then cover_pacing.retry_until = cu end
+            end
             if p.cookies then auth_jar:load(p.cookies) end
             if msg.gen ~= nil then current_gen = msg.gen end
         elseif op == "reset_session" then

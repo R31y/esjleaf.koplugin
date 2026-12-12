@@ -15,7 +15,7 @@ function CoverJob.run(http, payload, stage, pacing, now)
     if url == nil then
         if (pacing.retry_until or 0) > now() then
             return nil, {code = "RATE_LIMITED", message = "RATE_LIMITED", retryable = true,
-                retry_after = pacing.retry_until - now()}
+                retry_after = pacing.retry_until - now(), cover_retry_until = pacing.retry_until}
         end
         local Routes = require("esjzone.adapters.esj.routes")
         local Pages = require("esjzone.adapters.esj.parsers.pages")
@@ -25,6 +25,8 @@ function CoverJob.run(http, payload, stage, pacing, now)
         if not res then
             if type(err) == "table" and err.code == "RATE_LIMITED" then
                 pacing.retry_until = math.max(pacing.retry_until or 0, now() + math.max(1, tonumber(err.retry_after) or 60))
+                -- Absolute deadline for the parent bus, which keeps it across worker replacement.
+                err.cover_retry_until = pacing.retry_until
             end
             return nil, err
         end
