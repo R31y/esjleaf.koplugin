@@ -77,6 +77,11 @@ UIManager:scheduleIn(0.1,function()
         local committed,edited={covers=true},{covers=true}
         edited.covers=false
         assert(screens:savePreferences(edited,nil,committed)==nil and edited.covers==true)
+        -- A settings page writes only the setting it changed, never its stale copy of the others.
+        local written
+        app.store={setPreferences=function(_,map) written=map; return true end}
+        assert(screens:savePreferences({covers=true,preload=0,remember_password=false},nil,nil,"preload"))
+        assert(written.preload==0 and written.covers==nil and written.remember_password==nil,"only the changed key is written")
         -- Unreadable preferences are not consent to remember the password.
         app.store=broken
         local credential_writes=0

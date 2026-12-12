@@ -21,6 +21,7 @@ local function neighbor(entries,from,step)
 end
 local ESJ=WidgetContainer:extend{name="esjzone",is_doc_only=false,version="0.2.0-dev"}
 local shared_covers
+local shared_flush_missed
 -- One cover scheduler for every screen and host (FileManager, ReaderUI): the window stack decides
 -- which view it serves, so a host switch cannot leave a second scheduler working behind ReaderUI.
 function ESJ:coverService()
@@ -36,7 +37,11 @@ function ESJ:coverService()
         Shell.after_paint=function(view) shared_covers:painted(tostring(view)) end
         Shell.on_showing_reader=function() shared_covers:hold() end
         Shell.on_network_connected=function()
-            if shared_bus:isNetworkDown() then shared_bus:onNetworkConnected(); shared_covers:resume() end
+            if shared_bus:isNetworkDown() then
+                shared_bus:onNetworkConnected(); shared_covers:resume()
+                -- No host saw this reconnect: the next host flushes pending sync.
+                shared_flush_missed=true
+            end
         end
     end
     return shared_covers
@@ -634,6 +639,11 @@ function ESJ:resumeCovers()
 end
 function ESJ:reconcileNetwork()
     local bus=self.worker_bus
+    if shared_flush_missed and bus and not bus:isNetworkDown() then
+        shared_flush_missed=false
+        self:flushPending(false)
+        return
+    end
     if not (bus and bus.isNetworkDown and bus:isNetworkDown()) then return end
     local NetworkMgr=require("ui/network/manager")
     if bus:reconcileNetwork(function() return NetworkMgr:isConnected() end) then
@@ -642,16 +652,19 @@ function ESJ:reconcileNetwork()
     end
 end
 function ESJ:onNetworkConnected()
+    shared_flush_missed=false
     if self.worker_bus then self.worker_bus:onNetworkConnected() end
     self:resumeCovers()
     self:flushPending(false)
 end
 function ESJ:onNetworkDisconnecting()
+    shared_flush_missed=false
     if self.preload_timer then UIManager:unschedule(self.preload_timer); self.preload_timer=nil end
     if self.worker_bus then self.worker_bus:onNetworkDisconnecting() end
     if Worker.cancel then Worker.cancel() end
 end
 function ESJ:onNetworkDisconnected()
+    shared_flush_missed=false
     if self.preload_timer then UIManager:unschedule(self.preload_timer); self.preload_timer=nil end
     if self.worker_bus then self.worker_bus:onNetworkDisconnected() end
     if Worker.cancel then Worker.cancel() end

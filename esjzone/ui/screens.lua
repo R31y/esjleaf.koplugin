@@ -173,9 +173,12 @@ local function replaceContents(target,source)
     for k in pairs(target) do target[k]=nil end
     for k,v in pairs(require("esjzone.domain.util").copy(source)) do target[k]=v end
 end
-function Screens:savePreferences(prefs,read_error,committed)
+-- With `key`, only that setting is written, so a settings page left open (e.g. under the reader)
+-- cannot write back values another page changed meanwhile.
+function Screens:savePreferences(prefs,read_error,committed,key)
     local ok,e
-    if read_error then e=read_error else ok,e=self.app.store:setPreferences(prefs) end
+    if read_error then e=read_error
+    else ok,e=self.app.store:setPreferences(key and {[key]=prefs[key]} or prefs) end
     if committed then
         if ok then replaceContents(committed,prefs) else replaceContents(prefs,committed) end
     end
@@ -368,7 +371,7 @@ function Screens:more()
         {section=true,text="设置"},
         {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
             prefs.covers=prefs.covers==false
-            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"covers")
             if ok then
                 local enabled=prefs.covers~=false
                 self:coverService():setEnabled(enabled)
@@ -380,14 +383,14 @@ function Screens:more()
         end},
         {text="预加载章节",value="前后各 "..(tonumber(prefs.preload) or 1).." 章",callback=function()
             prefs.preload=((tonumber(prefs.preload) or 1)+1)%4
-            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"preload")
             -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
             if not ok then self:more(); return self:error(e) end
             self:more()
         end},
         {text="记住密码",value=prefs.remember_password==false and "关" or "开",callback=function()
             prefs.remember_password=prefs.remember_password==false
-            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"remember_password")
             -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
             if not ok then self:more(); return self:error(e) end
             if not prefs.remember_password then self.app:clearCredentials() end
