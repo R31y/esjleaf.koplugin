@@ -114,13 +114,19 @@ end
 -- (comments) are measured once and the height is cached on the item for that width.
 -- Keys include the effective scale (K.px(1000)) as well as the width: KOReader's scale depends
 -- on both screen dimensions, so a resize can change row heights at an unchanged inner width.
+local Screen = require("device").screen
 local templates = {}
 local body_heights = setmetatable({}, {__mode="k"})
+-- Exact screen geometry plus the scale proxy: KOReader's DPI-adjusted rounding can change a
+-- row height between two adjacent window sizes that share every rounded scale value.
+local function geometry()
+    return Screen:getWidth() .. "x" .. Screen:getHeight() .. "@" .. tostring(Screen:getDPI()) .. "/" .. K.px(1000)
+end
 local function template_key(item, inner)
     if item.body then return nil end
     local kind = item.section and "s" or item.button and "b" or item.expand_callback and "e"
         or item.remove_callback and "r" or "n"
-    return table.concat({kind, inner, K.px(1000), item.indent and 1 or 0, item.size or 17,
+    return table.concat({kind, inner, geometry(), item.indent and 1 or 0, item.size or 17,
         (item.subtitle and item.subtitle ~= "") and 1 or 0}, ":")
 end
 function Rows:_height(item, inner)
@@ -139,7 +145,7 @@ function Rows:_height(item, inner)
         end
         return h
     end
-    local scale = K.px(1000)
+    local scale = geometry()
     local cache = body_heights[item]
     if cache and cache.inner == inner and cache.scale == scale and cache.body == item.body then return cache.h end
     local widget = self:_build(item, inner)
@@ -153,7 +159,7 @@ end
 -- current page's entries get a widget. Pagination is reused across page turns.
 function Rows:_paginate(inner, height)
     -- Identity of the rows table is compared by reference (kept alive here), never by address.
-    local key = #self.rows .. ":" .. inner .. ":" .. height .. ":" .. K.px(1000) .. ":" .. (self._rows_rev or 0)
+    local key = #self.rows .. ":" .. inner .. ":" .. height .. ":" .. geometry() .. ":" .. (self._rows_rev or 0)
     if self._page_key == key and self._paged_rows == self.rows and self._paged_card == self.card and self.pages then
         return
     end

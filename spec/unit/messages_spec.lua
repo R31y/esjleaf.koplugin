@@ -16,6 +16,8 @@ return function(t)
         t.eq(Messages.text({code = "STORAGE_WRITE", message = "目录已更新，但部分旧 EPUB 文件未能删除"}),
             "目录已更新，但部分旧 EPUB 文件未能删除")
         t.eq(Messages.text(nil), "操作失败，请重试")
+        t.eq(Messages.text({code = "WRITE_UNVERIFIED", message = "favorite write unverified"}),
+            "网站收藏写入尚未验证，暂不能在这里修改收藏")
         t.eq(Messages.text("stack traceback: x.lua:1"), "操作失败，请重试")
         t.ok(Messages.retryable({code = "TIMEOUT"}) and not Messages.retryable({code = "NOT_FOUND"}))
         t.ok(Messages.retryable({code = "NOT_FOUND", retryable = true}))

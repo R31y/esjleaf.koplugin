@@ -180,6 +180,21 @@ for _, entry in ipairs(hview.pages[hview.page]) do
 end
 assert(used <= hview._body_h, "rows overflow into the pager")
 screen.scaleBySize = orig_scale
+-- Adjacent window sizes can keep every rounded scale value (margins, K.px(1000)) while a row
+-- height still changes (Large DPI preset: 1200x821 -> 1200x822). Only the geometry key notices.
+hview:refresh(); paint()
+local orig_height = screen.getHeight
+screen.getHeight = function(s) return orig_height(s) + 1 end
+screen.scaleBySize = function(s, px)
+    if px == 18 or px == 1000 then return orig_scale(s, px) end
+    return orig_scale(s, px) + 1
+end
+hview:rebuild()
+for _, entry in ipairs(hview.pages[hview.page]) do
+    assert(entry.h == entry.widget:getSize().h, "stale cached row height after an adjacent-size resize")
+end
+screen.scaleBySize, screen.getHeight = orig_scale, orig_height
+hview:rebuild()
 hview:close(); paint()
 print("PASS row height caches follow the effective screen scale")
 

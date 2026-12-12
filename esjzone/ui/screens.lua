@@ -493,7 +493,8 @@ function Screens:books(title,page,on_next,options)
     self.extending,self.extending_quiet=nil,nil
     if target and not target.closed then
         target.on_next,target.fetched_at=options.on_next,options.fetched_at
-        target:setCaption(options.caption)
+        -- Shelves are deliberately captionless; only views that show a caption update it.
+        if target.caption then target:setCaption(options.caption) end
         target:updateBooks(books)
         return target
     end
