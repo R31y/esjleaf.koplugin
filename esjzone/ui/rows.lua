@@ -28,6 +28,7 @@ function Rows:invalidateRows()
 end
 function Rows:pageCount() return math.max(1, #(self.pages or {})) end
 function Rows:_row(item, inner, body_lines)
+    if item.section_toggle then return self:_sectionToggleRow(item, inner) end
     if item.section then
         return FrameContainer:new{padding=0, padding_top=K.px(12), padding_bottom=K.px(4), margin=0, bordersize=0,
             K.text(item.text, {size=13, bold=true, color=K.MUTED, width=inner})}
@@ -74,6 +75,23 @@ function Rows:_removableRow(item,inner)
     local row=VerticalGroup:new{align="left",HorizontalGroup:new{align="center",keyword,remove},K.rule(inner)}
     row.focus_widgets={keyword,remove}
     return row
+end
+-- Collapsible volume heading in catalogs: 44 px target showing expand/collapse glyph and count.
+function Rows:_sectionToggleRow(item, inner)
+    local h = K.px(44)
+    local value_w = item.value and math.min(K.px(140), math.floor(inner * 0.35)) or 0
+    local glyph = item.collapsed and "▶ " or "▼ "
+    local label = K.text(glyph .. (item.text or ""), {size=15, bold=true, width=inner - value_w - K.px(12)})
+    local row = OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
+        LeftContainer:new{dimen=Geom:new{w=inner, h=h}, label}}
+    if item.value and item.value ~= "" then
+        row[#row+1] = RightContainer:new{dimen=Geom:new{w=inner, h=h},
+            K.text(item.value, {size=13, color=K.MUTED, width=value_w})}
+    end
+    local cell = FrameContainer:new{padding=0, margin=0, bordersize=0, background=K.PAPER,
+        VerticalGroup:new{align="left", row, K.rule(inner)}}
+    if not item.callback then return cell end
+    return K.tap(cell, function() if not self.closed then item.callback() end end)
 end
 -- Separate hit targets: checkbox selects chapters, title/triangle expands them.
 function Rows:_expandableRow(item,inner)
@@ -125,8 +143,8 @@ local function geometry()
 end
 local function template_key(item, inner)
     if item.body then return nil end
-    local kind = item.section and "s" or item.button and "b" or item.expand_callback and "e"
-        or item.remove_callback and "r" or "n"
+    local kind = item.section_toggle and "st" or item.section and "s" or item.button and "b"
+        or item.expand_callback and "e" or item.remove_callback and "r" or "n"
     return table.concat({kind, inner, geometry(), item.indent and 1 or 0, item.size or 17,
         (item.subtitle and item.subtitle ~= "") and 1 or 0}, ":")
 end
@@ -274,5 +292,33 @@ function Rows:replaceRow(index, item)
     else
         UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h, w=self.width, h=self._body_h})
     end
+end
+-- Jump to the page containing `index` and optionally move keyboard focus to that row.
+function Rows:goToIndex(index, focus)
+    if self.closed or not index then return false end
+    if not self._page_of and self._inner and self._body_h then self:_paginate(self._inner, self._body_h) end
+    local target_page = self._page_of and self._page_of[index]
+    if not target_page then return false end
+    if target_page ~= self.page then
+        self.page = target_page
+        self:refreshBody()
+    end
+    if focus then
+        local entry = self._entry_of and self._entry_of[index]
+        local widget = entry and entry.widget
+        local first_focus = widget and (widget.focus_widgets and widget.focus_widgets[1] or widget)
+        if first_focus then
+            for y, row in ipairs(self.layout or {}) do
+                for x, w in ipairs(row) do
+                    if w == first_focus then
+                        self.selected = {x = x, y = y}
+                        self:refocusWidget()
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return true
 end
 return Rows

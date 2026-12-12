@@ -29,8 +29,46 @@ function Screens:showWindow(view)
         view.show_menu=function(ges,swipe) return self:showHostMenu(ges,swipe) end
         view:_menuZones()
     end
+    if view.setProgressStrip and not view.no_progress_strip then
+        local strip=self:progressStrip()
+        if (strip~=nil)~=(view.progress_strip~=nil)
+            or (strip and view.progress_strip and strip.text~=view.progress_strip.text) then
+            view:setProgressStrip(strip)
+        end
+    end
     UIManager:show(view)
     return view
+end
+-- Non-modal toast at the top of the screen: auto-dismisses and never swallows page turns.
+function Screens:notify(text,timeout)
+    if self.exiting or type(text)~="string" or text=="" then return nil end
+    local ok_n,Notification=pcall(require,"ui/widget/notification")
+    if not ok_n or not Notification then return self:info(text) end
+    local toast=Notification:new{text=text,timeout=timeout or 3,toast=true}
+    UIManager:show(toast)
+    return toast
+end
+-- Current background download strip for any open Shell (nil when idle).
+function Screens:progressStrip(summary)
+    local sum=summary
+    if sum==nil and self.plugin and self.plugin.downloadSummary then
+        sum=self.plugin:downloadSummary()
+    end
+    if not sum or not sum.text then return nil end
+    return {text=sum.text,action="查看",callback=function()
+        if not self.exiting and self.jobs then self:jobs() end
+    end}
+end
+-- Update the non-modal ProgressStrip on every open ESJ window (in-place text repaint).
+function Screens:syncProgressStrip(summary)
+    if not self.windows then return end
+    local strip=self:progressStrip(summary)
+    for _,entry in ipairs(UIManager._window_stack or {}) do
+        local view=entry.widget
+        if self.windows[view] and not view.closed and view.setProgressStrip and not view.no_progress_strip then
+            view:setProgressStrip(strip)
+        end
+    end
 end
 function Screens:hasOpenWindows()
     for _, entry in ipairs(UIManager._window_stack or {}) do
@@ -484,7 +522,9 @@ function Screens:account()
         end},
         {text="退出登录",callback=function()
             self:showWindow(ConfirmBox:new{text="确定退出登录？",ok_callback=function()
-                local ok,e=self.app:logout(); if ok then self:info("已退出") else self:error(e) end
+                local ok,e=self.app:logout()
+                if self.plugin and self.plugin.onAccountChanged then self.plugin:onAccountChanged() end
+                if ok then self:info("已退出") else self:error(e) end
             end})
         end},
     })
@@ -498,7 +538,10 @@ function Screens:login()
                 local login_prefs,login_prefs_err=self:preferences()
                 if value and not login_prefs_err and login_prefs.remember_password~=false then self.app:saveCredentials(email,password) end
                 password=nil; email=nil
-                if value then self:home() else self:error(e) end
+                if value then
+                    if self.plugin and self.plugin.onAccountChanged then self.plugin:onAccountChanged() end
+                    self:home()
+                else self:error(e) end
             end)
         end,true)
     end,false,nil,true)
@@ -517,7 +560,11 @@ function Screens:importSession(path)
             return c:importSession(snapshot)
         end)
         snapshot=nil
-        if value then self.app:clearCredentials(); self:info("导入成功") else self:error(e) end
+        if value then
+            self.app:clearCredentials()
+            if self.plugin and self.plugin.onAccountChanged then self.plugin:onAccountChanged() end
+            self:info("导入成功")
+        else self:error(e) end
     end)
 end
 function Screens:books(title,page,on_next,options)
@@ -661,7 +708,7 @@ function Screens:bookMenu(book,view,tab)
         if view and view.on_select then view.on_select(book) else self:detail(book) end end}
     if tab~="local" then
         choices[#choices+1]={text="打开目录",callback=function() self:withDetail(book,function(d) self:catalog(d) end) end}
-        choices[#choices+1]={text="下载章节",callback=function() self:withDetail(book,function(d) self:pickChapters(d) end) end}
+        choices[#choices+1]={text="下载章节",callback=function() self:withDetail(book,function(d) self:downloadMenu(d) end) end}
     end
     if book.has_update then
         choices[#choices+1]={text="标记更新为已读",callback=function()
@@ -941,25 +988,56 @@ function Screens:detail(book,fallback,refresh,replace_views)
         return self:showDetail(detail)
     end,{refresh=refresh,retain_view=true})
 end
+-- Honest favorite capability check (UX_SPEC §3.5): never pretend writes are verified.
+function Screens:canWriteFavorite()
+    if self.plugin and self.plugin.data_source and type(self.plugin.data_source.capabilities)=="function" then
+        local caps=self.plugin.data_source:capabilities()
+        return type(caps)=="table" and caps.favorite_write=="yes"
+    end
+    local caps=self.app and self.app.client and self.app.client.capabilities
+    return type(caps)=="table" and caps.favorite_write=="yes"
+end
 function Screens:localProgress(book)
     local store=self.app:accountStore()
     local progress=store and store:getProgress(book.book_id)
     if not progress then return nil end
+    local idx,total,matched=0,0,nil
     for _,entry in ipairs(book.entries or {}) do
-        if entry.chapter_key==progress.chapter_key then return entry,progress end
+        if entry.kind~="volume" then
+            total=total+1
+            if entry.chapter_key==progress.chapter_key then matched=entry; idx=total end
+        end
     end
-    return nil,progress
+    return matched,progress,idx,total
 end
 function Screens:showDetail(book)
     local Detail=require("esjzone.ui.book_detail")
     local covers=self:coverService()
-    local entry,progress=self:localProgress(book)
+    local entry,progress,idx,total=self:localProgress(book)
+    local downloaded=self:downloadedKeys(book.book_id)
+    local downloaded_count=0
+    for _,e in ipairs(book.entries or {}) do
+        if e.kind~="volume" and downloaded[e.chapter_key] then downloaded_count=downloaded_count+1 end
+    end
+    local progress_info
+    if entry and total>0 then
+        local pct=idx/total
+        progress_info={chapter_index=idx,chapter_total=total,percent=pct,
+            label=string.format("本机进度：第 %d / %d 章 (%d%%)",idx,total,math.floor(pct*100+0.5))}
+    elseif progress then
+        progress_info={label="已保存本机阅读断点"}
+    end
+    local writable=self:canWriteFavorite()
     local view
     view=Detail:new{book=book,cover_path=covers:isEnabled() and covers:token(book) or nil,
+        downloaded_count=downloaded_count,progress_info=progress_info,favorite_writable=writable,
+        progress_strip=self:progressStrip(),
+        actions={{key="refresh",text="刷新",callback=function() self:detail(book,nil,true,{view}) end}},
         read_label=entry and ("继续阅读 · "..entry.title) or progress and "继续阅读" or "开始阅读",
         on_catalog=function() self:catalog(book) end,
         on_read=function() self:continueLocal(book) end,
-        on_download=function() self:pickChapters(book) end,
+        on_download=function() self:downloadMenu(book,{current_entry=entry}) end,
+        on_favorite=function() self:toggleFavorite(book,view) end,
         on_comments=function() self:comments(book.title,require("esjzone.adapters.esj.routes").detail(book.book_id)) end,
         on_actions=function() self:detailActions(book,view) end,
         on_summary=function()
@@ -975,6 +1053,17 @@ function Screens:showDetail(book)
     if not self:showWindow(view) then return nil end
     view:queueCovers()
     return view
+end
+function Screens:toggleFavorite(book,view)
+    if not self:canWriteFavorite() then
+        return self:info("网站收藏写回尚未完成真站验证，当前仅显示只读状态。")
+    end
+    if not self.app:account() or book.is_favorite==nil then
+        return self:info("无法确认当前收藏状态，请先登录或刷新详情。")
+    end
+    if view and view._favorite_busy then return end
+    if view then view._favorite_busy=true end
+    return self:favorite(book,book.is_favorite~=true,view)
 end
 function Screens:continueLocal(book)
     local store=self.app:accountStore()
@@ -1059,8 +1148,8 @@ function Screens:pickVolume(book,vols,resolved)
             text=vol.volume_title,
             value=done.."/"..#vol.entries.." 章",
             callback=function()
-                self:download(book,vol.entries,{pub_kind="offline_volume",volume_key=vol.volume_key,
-                    volume_title=vol.volume_title,pinned=true})
+                self:confirmDownload(book,vol.entries,{pub_kind="offline_volume",volume_key=vol.volume_key,
+                    volume_title=vol.volume_title,pinned=true,label="按卷下载 · "..vol.volume_title})
             end,
         }
     end
@@ -1099,65 +1188,317 @@ function Screens:updateDownloaded(book)
     end
     self:download(book,book.entries,{pub_kind="offline_book",pinned=true,refresh=true})
 end
+function Screens:bookCacheInfo(book)
+    local store=self.app:accountStore()
+    local pubs=store and store:listPublications(book.book_id) or {}
+    local Epub=require("esjzone.infra.epub")
+    local total_bytes,chapters,active_count,archived_count=0,0,0,0
+    local seen={}
+    for _,pub in ipairs(pubs) do
+        if pub.archived then archived_count=archived_count+1 else active_count=active_count+1 end
+        if pub.epub_path and Epub.exists(pub.epub_path) then
+            local f=io.open(pub.epub_path,"rb")
+            if f then total_bytes=total_bytes+(f:seek("end") or 0); f:close() end
+        end
+        if not pub.archived then
+            for _,e in ipairs(pub.entries or {}) do
+                if not seen[e.chapter_key] then seen[e.chapter_key]=true; chapters=chapters+1 end
+            end
+        end
+    end
+    local mb=string.format("%.2f MiB",total_bytes/(1024*1024))
+    local rows={
+        {text="已下载章节",value=tostring(chapters).." 章"},
+        {text="活跃离线文件",value=tostring(active_count).." 个"},
+        {text="已归档旧版本",value=tostring(archived_count).." 个"},
+        {text="本地 EPUB 占用",value=mb},
+        {text="目录修订",value=book.catalog_revision and book.catalog_revision:sub(1,12) or "—"},
+    }
+    return self:menu("缓存与版本信息",rows,{caption=book.title})
+end
 function Screens:detailActions(book,detail_view)
-    local Packaging=require("esjzone.domain.packaging")
-    local vols=Packaging.volumes(book.entries)
     local menu_view
     local items={
-        {text="刷新目录与详情",callback=function() self:detail(book,nil,true,{menu_view,detail_view}) end},
         {section=true,text="同步"},
         {text="从网站进度继续",callback=function() self:continueRemote(book) end},
-        {text="阅读进度",callback=function() self:syncStatus(book) end},
-        {section=true,text="下载"},
+        {text="阅读进度与同步",callback=function() self:syncStatus(book) end},
+        {section=true,text="离线内容"},
+        {text="更新已下载内容",callback=function() self:updateDownloaded(book) end},
+        {text="书本缓存与版本信息",callback=function() self:bookCacheInfo(book) end},
+        {section=true,text="详情"},
+        {text="刷新目录与详情",callback=function() self:detail(book,nil,true,{menu_view,detail_view}) end},
     }
-    if #vols>1 then
-        items[#items+1]={text="按卷下载",callback=function() self:pickVolume(book,vols) end}
-    end
-    items[#items+1]={text="下载整本 EPUB",callback=function() self:download(book,book.entries,{pub_kind="offline_book",pinned=true}) end}
-    items[#items+1]={text="更新已下载内容",callback=function() self:updateDownloaded(book) end}
-    items[#items+1]={section=true,text="收藏"}
-    items[#items+1]={text=book.is_favorite==true and "取消收藏" or "加入收藏",callback=function() self:favorite(book,book.is_favorite~=true) end}
-    menu_view=self:menu(book.title,items)
+    menu_view=self:menu(book.title,items,{caption="更多操作"})
     return menu_view
 end
-function Screens:favorite(book,desired)
+function Screens:favorite(book,desired,detail_view)
     self:task(function()
         local value,e=self.app:run("处理中…",function(c) return c:setFavorite(book.book_id,desired) end)
+        if detail_view then detail_view._favorite_busy=nil end
         if value then
-            -- A deliberate favorite edit refreshes that shelf immediately instead
-            -- of leaving the user's own change hidden for the normal cache period.
+            book.is_favorite=desired
+            -- Update the detail button in place instead of jumping away from the book.
+            if detail_view and not detail_view.closed and detail_view.setFavorite then
+                detail_view:setFavorite(desired,true)
+            end
             local state=self:rootState("favorites")
             if state then state.fetched_at=0 end
-            self:bookList("favorites",nil,nil,nil,true)
+            self:notify(desired and "已加入收藏" or "已取消收藏")
         else self:error(e) end
+    end,function()
+        if detail_view then detail_view._favorite_busy=nil end
     end)
 end
 function Screens:downloadedKeys(book_id)
     local store=self.app:accountStore()
     local keys={}
     for _,pub in ipairs(store and store:listPublications(book_id) or {}) do
-        if tostring(pub.book_id)==tostring(book_id) then for _,entry in ipairs(pub.entries or {}) do keys[entry.chapter_key]=true end end
+        if tostring(pub.book_id)==tostring(book_id) and not pub.archived then
+            for _,entry in ipairs(pub.entries or {}) do keys[entry.chapter_key]=true end
+        end
     end
     return keys
 end
-function Screens:catalog(book,query)
+-- Catalog (UX_SPEC §3.6): one-row toolbar (正序/倒序, 定位当前, 分卷, 搜目录, 下载) + collapsible
+-- volumes; every toggle/sort/jump repaints only the list viewport.
+function Screens:catalog(book,opts)
+    if type(opts)=="string" then opts={query=opts} end
+    opts=opts or {}
     local current=self:localProgress(book)
     local downloaded=self:downloadedKeys(book.book_id)
-    local items={{text=query and ("筛选：“"..query.."” · 点此更换") or "在目录中搜索",bold=true,callback=function()
-        self:input("目录搜索","标题关键词",function(q) self:catalog(book,q~="" and q or nil) end) end}}
-    local volume
+    local reverse=opts.reverse==true
+    local query=opts.query
+    local collapsed={}
+    local chapters,vol_order,vol_stats={},{},{}
     for _,entry in ipairs(book.entries or {}) do
-        if entry.kind~="volume" and (not query or (entry.title or ""):find(query,1,true)) then
-            if entry.volume_title and entry.volume_title~="" and entry.volume_title~=volume then
-                volume=entry.volume_title; items[#items+1]={section=true,text=volume}
+        if entry.kind~="volume" then
+            chapters[#chapters+1]=entry
+            local vt=(entry.volume_title and entry.volume_title~="") and entry.volume_title or nil
+            if vt then
+                if not vol_stats[vt] then
+                    vol_stats[vt]={title=vt,total=0,done=0}
+                    vol_order[#vol_order+1]=vol_stats[vt]
+                end
+                vol_stats[vt].total=vol_stats[vt].total+1
+                if downloaded[entry.chapter_key] then vol_stats[vt].done=vol_stats[vt].done+1 end
             end
-            local chapter=entry
-            items[#items+1]={text=chapter.title or "未命名章节",bold=current==chapter,
-                value=current==chapter and "读到这里" or downloaded[chapter.chapter_key] and "已下载" or chapter.kind=="external" and "站外" or nil,
-                callback=chapter.kind=="chapter" and function() self:read(book,{chapter},true) end or nil}
         end
     end
-    self:menu(book.title,items,{caption="目录",empty_text="没有匹配的章节"})
+    local view,rebuild_rows
+    local current_row_index,vol_row_index
+    local function caption_text()
+        local base="目录 · "..#chapters.." 章 · "..(reverse and "倒序" or "正序")
+        if query and query~="" then return base.." · 筛选“"..query.."”" end
+        return base
+    end
+    local function build_rows()
+        local rows={}
+        current_row_index,vol_row_index=nil,{}
+        local list={}
+        for i=1,#chapters do list[i]=chapters[reverse and (#chapters-i+1) or i] end
+        local seen_vol
+        for _,chapter in ipairs(list) do
+            local match=not query or query=="" or (chapter.title or ""):find(query,1,true)
+            if match then
+                local vt=(chapter.volume_title and chapter.volume_title~="") and chapter.volume_title or nil
+                if vt and vt~=seen_vol then
+                    seen_vol=vt
+                    local stat=vol_stats[vt]
+                    local vname=vt
+                    rows[#rows+1]={section_toggle=true,text=vname,collapsed=collapsed[vname]==true,
+                        value=stat and (stat.done.."/"..stat.total.." 章") or nil,
+                        callback=function()
+                            collapsed[vname]=not collapsed[vname] or nil
+                            rebuild_rows()
+                        end}
+                    if not vol_row_index[vname] then vol_row_index[vname]=#rows end
+                end
+                if not (vt and collapsed[vt] and (not query or query=="")) then
+                    local ch=chapter
+                    local is_cur=current~=nil and ch.chapter_key==current.chapter_key
+                    rows[#rows+1]={text=ch.title or "未命名章节",bold=is_cur,
+                        value=is_cur and "读到这里" or downloaded[ch.chapter_key] and "已下载"
+                            or ch.kind=="external" and "站外" or nil,
+                        callback=ch.kind=="chapter" and function() self:read(book,{ch},true) end
+                            or function() self:info("此章节为站外来源，无法在插件内直接阅读或下载。") end}
+                    if is_cur then current_row_index=#rows end
+                end
+            end
+        end
+        return rows
+    end
+    rebuild_rows=function()
+        if not view or view.closed then return end
+        view.rows=build_rows()
+        view:invalidateRows()
+        view:refreshBody()
+        view:setCaption(caption_text())
+    end
+    local toolbar={
+        {key="sort",text=reverse and "倒序" or "正序",callback=function()
+            reverse=not reverse
+            view:setToolbarText("sort",reverse and "倒序" or "正序")
+            view.page=1
+            rebuild_rows()
+        end},
+        {key="locate",text="定位当前",callback=function()
+            if not current then return self:info("还没有这本书的本机阅读记录。") end
+            if current.volume_title and collapsed[current.volume_title] then collapsed[current.volume_title]=nil end
+            if query and query~="" then
+                query=nil
+                view:setToolbarText("search","搜目录")
+            end
+            rebuild_rows()
+            if current_row_index then
+                view:goToIndex(current_row_index,true)
+            else
+                self:info("当前阅读章节不在最新目录中。")
+            end
+        end},
+    }
+    if #vol_order>1 then
+        toolbar[#toolbar+1]={key="volumes",text="分卷 ▾",callback=function()
+            local choices={}
+            for _,stat in ipairs(vol_order) do
+                local vname=stat.title
+                choices[#choices+1]={text=vname.."（"..stat.done.."/"..stat.total.." 章）",callback=function()
+                    collapsed[vname]=nil
+                    if query and query~="" then query=nil; view:setToolbarText("search","搜目录") end
+                    rebuild_rows()
+                    if vol_row_index[vname] then view:goToIndex(vol_row_index[vname],true) end
+                end}
+            end
+            self:choose("跳到分卷",choices)
+        end}
+    end
+    toolbar[#toolbar+1]={key="search",text=(query and query~="") and "清筛选" or "搜目录",callback=function()
+        if query and query~="" then
+            query=nil
+            view:setToolbarText("search","搜目录")
+            view.page=1
+            rebuild_rows()
+            return
+        end
+        self:input("目录搜索","标题关键词",function(q)
+            q=(q or ""):match("^%s*(.-)%s*$")
+            query=q~="" and q or nil
+            view:setToolbarText("search",query and "清筛选" or "搜目录")
+            view.page=1
+            rebuild_rows()
+        end)
+    end}
+    toolbar[#toolbar+1]={key="download",text="下载 ▾",callback=function()
+        self:downloadMenu(book,{current_entry=current})
+    end}
+    view=require("esjzone.ui.rows"):new{title=book.title,caption=caption_text(),back=true,
+        toolbar=toolbar,rows=build_rows(),empty_text="没有匹配的章节",progress_strip=self:progressStrip()}
+    self:showWindow(view)
+    return view
+end
+-- Unified download confirmation: shows selected, already-downloaded, external (never silently
+-- dropped as "complete"), and packaging mode; enqueues immediately without blocking UI.
+function Screens:confirmDownload(book,raw_entries,options)
+    options=options or {}
+    local downloaded=self:downloadedKeys(book.book_id)
+    local supported,external,already,to_fetch={},{},0,0
+    for _,entry in ipairs(raw_entries or {}) do
+        if entry.kind~="volume" then
+            if entry.kind=="chapter" or entry.kind==nil then
+                supported[#supported+1]=entry
+                if downloaded[entry.chapter_key] and not options.refresh then already=already+1
+                else to_fetch=to_fetch+1 end
+            else
+                external[#external+1]=entry
+            end
+        end
+    end
+    if #supported==0 then
+        if #external>0 then return self:info("所选的 "..#external.." 个章节均为站外来源，无法自动下载。") end
+        return self:error{message="暂无可下载章节"}
+    end
+    local kind=options.pub_kind or "custom_selection"
+    local mode_label=kind=="offline_volume" and "按卷合包" or kind=="offline_book" and "整本合包" or "选章合包"
+    local lines={
+        (options.label or "确认后台下载").."（"..mode_label.."）",
+        string.format("站内可下载：%d 章（已下载复用 %d 章，需联网 %d 章）",#supported,already,to_fetch),
+    }
+    if #external>0 then
+        lines[#lines+1]=string.format("注意：包含 %d 个站外章节无法自动下载，本次将仅下载上述 %d 个站内章节。",
+            #external,#supported)
+    end
+    lines[#lines+1]="确认后立即加入后台队列，可继续看书。"
+    return self:showWindow(ConfirmBox:new{
+        text=table.concat(lines,"\n"),
+        ok_text="开始后台下载",
+        cancel_text="取消",
+        ok_callback=function()
+            self:download(book,supported,options)
+        end,
+    })
+end
+-- Efficient download presets (UX_SPEC §3.6): volume, next 20/50, all unread, whole book,
+-- start..end chapter range, or manual checkbox selection.
+function Screens:downloadMenu(book,opts)
+    opts=opts or {}
+    local Packaging=require("esjzone.domain.packaging")
+    local current=opts.current_entry or self:localProgress(book)
+    local all_entries={}
+    local start_idx=1
+    for _,entry in ipairs(book.entries or {}) do
+        if entry.kind~="volume" then
+            all_entries[#all_entries+1]=entry
+            if current and entry.chapter_key==current.chapter_key then start_idx=#all_entries end
+        end
+    end
+    if #all_entries==0 then return self:error{message="暂无可下载章节"} end
+    local function slice_from(from,count)
+        local out={}
+        local last=count and math.min(#all_entries,from+count-1) or #all_entries
+        for i=from,last do out[#out+1]=all_entries[i] end
+        return out
+    end
+    local vols=Packaging.volumes(book.entries)
+    local choices={}
+    if #vols>1 then
+        choices[#choices+1]={text="按卷下载（共 "..#vols.." 卷）",callback=function() self:pickVolume(book,vols) end}
+    end
+    local remaining=#all_entries-start_idx+1
+    if remaining>20 then
+        local next20=slice_from(start_idx,20)
+        choices[#choices+1]={text="从当前章起下载后 20 章",callback=function()
+            self:confirmDownload(book,next20,{pub_kind="custom_selection",pinned=true,label="后 20 章"})
+        end}
+    end
+    if remaining>50 then
+        local next50=slice_from(start_idx,50)
+        choices[#choices+1]={text="从当前章起下载后 50 章",callback=function()
+            self:confirmDownload(book,next50,{pub_kind="custom_selection",pinned=true,label="后 50 章"})
+        end}
+    end
+    local unread=slice_from(start_idx,nil)
+    if #unread>0 and start_idx>1 then
+        choices[#choices+1]={text="下载全部未读（共 "..#unread.." 章）",callback=function()
+            self:confirmDownload(book,unread,{pub_kind="custom_selection",pinned=true,label="全部未读"})
+        end}
+    end
+    choices[#choices+1]={text="下载整本（共 "..#all_entries.." 章）",callback=function()
+        self:confirmDownload(book,all_entries,{pub_kind="offline_book",pinned=true,label="整本下载"})
+    end}
+    choices[#choices+1]={text="选择起止章节（1–"..#all_entries.."）",callback=function()
+        self:input("起止章节","例如 1-50 或 20-80",function(text)
+            local a,b=(text or ""):match("^%s*(%d+)%s*[-~到至]%s*(%d+)%s*$")
+            a,b=tonumber(a),tonumber(b)
+            if not a or not b or a<1 or b<a or b>#all_entries then
+                return self:info("请输入有效的起止章号，例如 1-"..math.min(50,#all_entries))
+            end
+            local range={}
+            for i=a,b do range[#range+1]=all_entries[i] end
+            self:confirmDownload(book,range,{pub_kind="custom_selection",pinned=true,
+                label="第 "..a.."–"..b.." 章"})
+        end)
+    end}
+    choices[#choices+1]={text="手动勾选章节",callback=function() self:pickChapters(book) end}
+    return self:choose("下载章节",choices)
 end
 function Screens:comments(title,path)
     self:task(function()

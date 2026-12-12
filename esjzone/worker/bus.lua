@@ -131,19 +131,30 @@ end
 
 function Bus:_unlinkOwnedStagedPayload(payload)
     if type(payload) ~= "table" or type(payload.value) ~= "table" then return end
-    for _, key in ipairs({"body_path", "path"}) do
+    for _, key in ipairs({"body_path", "path", "xhtml_path"}) do
         local p = payload.value[key]
         if self:_ownedStagedBasename(p) then
             os.remove(p)
+        end
+    end
+    if type(payload.value.staged_paths) == "table" then
+        for _, p in ipairs(payload.value.staged_paths) do
+            if self:_ownedStagedBasename(p) then os.remove(p) end
         end
     end
 end
 
 function Bus:_markDeliveredStaged(payload)
     if type(payload) ~= "table" or type(payload.value) ~= "table" then return end
-    for _, key in ipairs({"body_path", "path"}) do
+    for _, key in ipairs({"body_path", "path", "xhtml_path"}) do
         local base = self:_ownedStagedBasename(payload.value[key])
         if base then self._delivered_staged[base] = true end
+    end
+    if type(payload.value.staged_paths) == "table" then
+        for _, p in ipairs(payload.value.staged_paths) do
+            local base = self:_ownedStagedBasename(p)
+            if base then self._delivered_staged[base] = true end
+        end
     end
 end
 

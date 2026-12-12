@@ -184,9 +184,90 @@ function Shell:setNotice(notice)
     self.notice_widget:setText(notice.text or "")
     UIManager:setDirty(self, "ui", Geom:new{x=0, y=0, w=self.width, h=self._top_h})
 end
+-- One-row action toolbar below the header (catalog sort, jump, volume, search, download).
+function Shell:_toolbar(width)
+    local margin, gap = K.px(T.MARGIN), K.px(T.SPACE.xs)
+    local inner = width - 2 * margin
+    local h = K.px(T.HIT_MIN)
+    local items = self.toolbar
+    local count = #items
+    local btn_w = math.floor((inner - (count - 1) * gap) / count)
+    local line, focus = HorizontalGroup:new{align="center"}, {}
+    self.toolbar_buttons = {}
+    for n, item in ipairs(items) do
+        if n > 1 then line[#line+1] = K.hspace(gap) end
+        local w = n == count and (inner - (count - 1) * (btn_w + gap)) or btn_w
+        local current_item = item
+        local button = self:_button(item.text, w, h, function()
+            local active = current_item
+            if current_item.key then
+                for _, it in ipairs(self.toolbar or {}) do if it.key == current_item.key then active = it; break end end
+            end
+            if active.callback then active.callback() end
+        end, {size=T.FONT.meta, border=K.px(1), radius=K.px(4)})
+        if item.key then self.toolbar_buttons[item.key] = button end
+        line[#line+1] = button; focus[#focus+1] = button
+    end
+    self.layout[#self.layout+1] = focus
+    return FrameContainer:new{padding=0, padding_left=margin, padding_bottom=K.px(T.SPACE.xs), margin=0, bordersize=0, line}
+end
+function Shell:setToolbarText(key, text)
+    for _, item in ipairs(self.toolbar or {}) do if item.key == key then item.text = text end end
+    local button = self.toolbar_buttons and self.toolbar_buttons[key]
+    if self.closed or not button then return end
+    button:setText(text, button.width)
+    local d = button.dimen
+    if d and d.x and d.y and d.w and d.h then
+        UIManager:setDirty(self, "ui", Geom:new{x=d.x, y=d.y, w=d.w, h=d.h})
+    else
+        UIManager:setDirty(self, "ui", Geom:new{x=0, y=0, w=self.width, h=self._top_h})
+    end
+end
+-- One-line non-modal background download strip above the pager/nav bar (UX_SPEC §3.7).
+function Shell:_progressStrip(width)
+    local strip = self.progress_strip
+    local margin = K.px(T.MARGIN)
+    local inner = width - 2 * margin
+    local h = K.px(T.HIT_MIN)
+    local action = K.text((strip.action or "查看") .. " ›", {size=T.FONT.meta, bold=true})
+    self.progress_strip_widget = K.text(strip.text or "", {size=T.FONT.meta,
+        width=inner - action:getSize().w - K.px(T.SPACE.m)})
+    local row = VerticalGroup:new{align="left", K.rule(width),
+        FrameContainer:new{padding=0, padding_left=margin, padding_right=margin, margin=0, bordersize=0,
+            background=K.PAPER, OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
+                LeftContainer:new{dimen=Geom:new{w=inner, h=h}, self.progress_strip_widget},
+                RightContainer:new{dimen=Geom:new{w=inner, h=h}, action}}}}
+    local tap = K.tap(row, function()
+        if not self.closed and self.progress_strip and self.progress_strip.callback then
+            self.progress_strip.callback()
+        end
+    end)
+    tap.progress_strip = true
+    self.progress_strip_tap = tap
+    return tap
+end
+-- Appearing/disappearing changes the viewport height (one rebuild); text updates repaint only
+-- the strip rectangle (UX_SPEC §2.2).
+function Shell:setProgressStrip(strip)
+    local had = self.progress_strip ~= nil
+    self.progress_strip = strip
+    if self.closed or not self._viewport then return end
+    if had ~= (strip ~= nil) or (strip and not self.progress_strip_widget) then return self:refresh() end
+    if not strip then return end
+    if self.progress_strip_widget.text == (strip.text or "") then return end
+    self.progress_strip_widget:setText(strip.text or "")
+    local d = self.progress_strip_tap and self.progress_strip_tap.dimen
+    if d and d.x and d.y and d.w and d.h then
+        UIManager:setDirty(self, "ui", Geom:new{x=d.x, y=d.y, w=d.w, h=d.h})
+    else
+        UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h + self._body_h, w=self.width,
+            h=self._strip_h or K.px(T.HIT_MIN)})
+    end
+end
 -- Chips flow into as many lines as needed.
 function Shell:_chips(width)
     local margin, gap = K.px(T.MARGIN), K.px(6)
+    if self.toolbar and #self.toolbar > 0 then return self:_toolbar(width) end
     if self.filters then return self:_filterBar(width) end
     if self.inline_chips then return nil end
     local group = VerticalGroup:new{align="left"}
@@ -283,7 +364,8 @@ function Shell:refreshPager()
     if had ~= self:_hasPager() then return self:refreshBody() end
     if not had then return end
     self:_updatePager(self.width)
-    UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h + self._body_h, w=self.width, h=self._pager_h})
+    UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h + self._body_h + (self._strip_h or 0),
+        w=self.width, h=self._pager_h})
 end
 -- Update the pager in place; returns false when its presence changed (the caller rebuilds it).
 function Shell:_updatePager(width)
@@ -368,23 +450,30 @@ function Shell:rebuild()
     self.nav_buttons = nil
     local nav = self:_nav(width) or self:_footer(width)
     self._chrome_bottom = self.nav_buttons
+    self.progress_strip_widget, self.progress_strip_tap = nil, nil
+    local strip = self.progress_strip and self:_progressStrip(width) or nil
+    self._chrome_strip = strip and {strip} or nil
+    local strip_h = strip and strip:getSize().h or 0
     local pager_height = self.no_pager and 0 or K.px(T.HIT)
     local top_h = top:getSize().h
     local nav_h = nav and nav:getSize().h or 0
-    local body_height = math.max(K.px(120), height - top_h - nav_h - pager_height)
-    self._top_h, self._body_h, self._pager_h = top_h, body_height, pager_height
+    local body_height = math.max(K.px(120), height - top_h - nav_h - pager_height - strip_h)
+    self._top_h, self._body_h, self._strip_h, self._pager_h = top_h, body_height, strip_h, pager_height
     local body = self:renderBody(width, body_height)
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     self._viewport = Viewport:new{dimen=Geom:new{w=width, h=body_height}, body}
     self._pager_blank = K.vspace(pager_height)
     self._pager_slot = TopContainer:new{dimen=Geom:new{w=width, h=pager_height}, self._pager_blank}
+    if self._chrome_strip then self.layout[#self.layout+1] = self._chrome_strip end
     if self:_hasPager() then
         self._pager_slot[1] = self:_pager(width)
         self.layout[#self.layout+1] = self:_pagerFocus()
     else
         self.prev_button, self.next_button, self.pager_label, self.pager_jump = nil, nil, nil, nil
     end
-    local page = VerticalGroup:new{align="left", top, self._viewport, self._pager_slot}
+    local page = VerticalGroup:new{align="left", top, self._viewport}
+    if strip then page[#page+1] = strip end
+    page[#page+1] = self._pager_slot
     if nav then
         page[#page+1] = K.vspace(height - page:getSize().h - nav:getSize().h)
         page[#page+1] = nav
@@ -420,6 +509,7 @@ function Shell:refreshBody()
     self._viewport._painted = nil
     if old and old ~= body then old:free() end
     self:_updatePager(self.width)
+    if self._chrome_strip then self.layout[#self.layout+1] = self._chrome_strip end
     if self.prev_button and self._pager_slot[1] ~= self._pager_blank then
         self.layout[#self.layout+1] = self:_pagerFocus()
     end
@@ -427,8 +517,8 @@ function Shell:refreshBody()
     self.dithered = self:_showsImages()
     self:_normalizeFocus()
     self:refocusWidget()
-    UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h, w=self.width, h=self._body_h + self._pager_h},
-        self.dithered)
+    UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h, w=self.width,
+        h=self._body_h + (self._strip_h or 0) + self._pager_h}, self.dithered)
 end
 
 -- Keep the focus cursor on an existing target after the layout changed (a shorter page, a

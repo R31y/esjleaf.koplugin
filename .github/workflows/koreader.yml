@@ -38,6 +38,8 @@ jobs:
         run: bash scripts/test-koreader.sh ui-foundation
       - name: Browsing screens (shelf, continue card, menus, refresh, filters, discovery, search)
         run: bash scripts/test-koreader.sh ui-browse
+      - name: Detail, catalog toolbar, download presets, non-blocking WorkerBus background download
+        run: bash scripts/test-koreader.sh ui-detail-download
       - name: Native library and book detail with synthetic covers at two screen sizes
         run: bash scripts/test-library.sh
       - name: Real plugin chain against the synthetic local site

@@ -297,13 +297,48 @@ local function execute_job(task)
         end, cover_pacing)
     end
 
+    if op == "fetch_chapter" then
+        -- Authenticated chapter fetch on the background lane (serialized on auth_lane_busy);
+        -- illustrations fetch anonymously without touching account cookies.
+        local auth_h = build_http({
+            origin = payload.origin or auth_origin,
+            test_mode = bool_opt(payload.test_mode, auth_test_mode),
+            cafile = payload.cafile or auth_cafile,
+            keep_alive = bool_opt(payload.keep_alive, auth_keep_alive),
+            allow_gzip = bool_opt(payload.allow_gzip, auth_allow_gzip),
+            anonymous = false,
+            max_bytes = 4 * 1024 * 1024,
+        }, task)
+        local anon_h = build_http({
+            origin = payload.origin or auth_origin,
+            test_mode = bool_opt(payload.test_mode, auth_test_mode),
+            cafile = payload.cafile or auth_cafile,
+            keep_alive = bool_opt(payload.keep_alive, auth_keep_alive),
+            allow_gzip = false,
+            anonymous = true,
+            max_bytes = 8 * 1024 * 1024,
+        }, task)
+        local out, err = require("esjzone.worker.chapter_job").run(auth_h, anon_h, payload, function(bytes)
+            return write_staged(task.job_id, bytes)
+        end)
+        sync_back_auth_state(auth_h, false)
+        if not out then
+            if auth_retry_until and type(err) == "table" and err.code == "RATE_LIMITED" then
+                err.retry_until = auth_retry_until
+            end
+            return nil, err
+        end
+        return out
+    end
+
     return nil, {code = "UNKNOWN_OP", message = "不支援的 worker 操作：" .. tostring(op), retryable = false}
 end
 
 -- Serialize authentication by CREDENTIAL USE (not just priority label) so no two
 -- authenticated requests can ever race auth_jar or pacing state.
 local function needs_auth_slot(spec)
-    return spec.op == "http_request" and (spec.payload == nil or spec.payload.anonymous ~= true)
+    return (spec.op == "http_request" or spec.op == "fetch_chapter")
+        and (spec.payload == nil or spec.payload.anonymous ~= true)
 end
 
 local function can_start_spec(spec)
@@ -338,6 +373,12 @@ local function deliver_terminal(job_id, gen, ok_flag, value_or_err)
     if ok_flag and type(value_or_err) == "table" then
         if type(value_or_err.body_path) == "string" then os.remove(value_or_err.body_path) end
         if type(value_or_err.path) == "string" then os.remove(value_or_err.path) end
+        if type(value_or_err.xhtml_path) == "string" then os.remove(value_or_err.xhtml_path) end
+        if type(value_or_err.staged_paths) == "table" then
+            for _, sp in ipairs(value_or_err.staged_paths) do
+                if type(sp) == "string" then os.remove(sp) end
+            end
+        end
     end
     local compact_err = {
         kind = "res",

@@ -45,6 +45,14 @@ function Library:setNotice(notice)
     self:_restoreAnchor(first)
     if self.page ~= page or self.page_size ~= size then self:queueCovers() end
 end
+-- The background download strip also changes the grid height when it appears or disappears.
+function Library:setProgressStrip(strip)
+    local first = (self:visibleBooks()[1] or {}).book_id
+    local page, size = self.page, self.page_size
+    Shell.setProgressStrip(self, strip)
+    self:_restoreAnchor(first)
+    if self.page ~= page or self.page_size ~= size then self:queueCovers() end
+end
 -- While more website pages exist, only full screens are shown; the remainder waits
 -- for the next page so no screen is ever half empty.
 function Library:pageCount()
