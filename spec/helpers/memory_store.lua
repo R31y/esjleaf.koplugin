@@ -401,17 +401,54 @@ function M:commitJobStep(job, dirty, publication, opts)
     if ok and publication then
         local list = publication.epub_path and {publication} or publication
         local deleted_paths, archived_paths = {}, {}
+        local incoming_rend_ids = {}
+        local family_spec = type(opts) == "table" and opts.reconcile_family or nil
         for i, pub in ipairs(list) do
             local popts
             if type(opts) == "function" then popts = opts(pub, i)
             elseif type(opts) == "table" and opts[i] ~= nil then popts = opts[i]
+            elseif type(opts) == "table" and type(opts.opts_for) == "function" then popts = opts.opts_for(pub, i)
             else popts = opts end
             local cok, cinfo = self:commitPublication(pub, popts)
             if not cok then ok, e = nil, cinfo; break end
+            incoming_rend_ids["rend:" .. short_id(pub.epub_path)] = true
             if type(cinfo) == "table" then
                 for _, p in ipairs(cinfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
                 for _, p in ipairs(cinfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
             end
+        end
+        if ok and family_spec then
+            local incoming_ch = family_spec.incoming_chapters
+            for i = #self.publications, 1, -1 do
+                local old = self.publications[i]
+                local in_family = not old.archived and not incoming_rend_ids[old.rend_id]
+                    and old.book_id == tostring(family_spec.book_id) and old.kind == family_spec.kind
+                    and (family_spec.kind ~= "offline_volume" or old.volume_key == family_spec.volume_key)
+                if in_family then
+                    local related = true
+                    if family_spec.kind == "offline_volume" and type(incoming_ch) == "table" then
+                        related = false
+                        for _, entry in ipairs(old.entries or {}) do
+                            if incoming_ch[entry.chapter_key] then related = true; break end
+                        end
+                    end
+                    if related then
+                        local archive = true
+                        if type(family_spec.keep_archived) == "function" then
+                            archive = family_spec.keep_archived(old.epub_path, old.rend_id) ~= false
+                        end
+                        if archive then
+                            old.archived = true
+                            archived_paths[#archived_paths + 1] = old.epub_path
+                        else
+                            deleted_paths[#deleted_paths + 1] = old.epub_path
+                            table.remove(self.publications, i)
+                        end
+                    end
+                end
+            end
+            sync_active_flags(self)
+            bump_pub_gen(self)
         end
         info = {deleted_paths = deleted_paths, archived_paths = archived_paths}
     end

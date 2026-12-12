@@ -341,6 +341,89 @@ end
 check(get_prog_calls == reads_after and save_prog_calls == writes_after,
     "unchanged save() performs 0 DB reads and 0 DB writes")
 
+-- P0-7: suppressAutomaticNavigation resets last_intent_chapter baseline (A dwell -> accept B -> back to A syncs A).
+local r_intents = {}
+local r_xp, r_idx = "xp-a1", 1
+local r_ui = {
+    document = {file = vol_pub.epub_path},
+    rolling = {
+        getLastProgress = function() return r_xp end,
+        onGotoXPointer = function(_, target) r_xp = target end,
+    },
+    toc = {
+        toc = {{title="VolCh1", xpointer="xp-a0"}, {title="VolCh2", xpointer="xp-b0"}},
+        getTocIndexByPage = function() return r_idx end,
+    },
+}
+local r_port = Reader.new{store=perf_store, on_intent=function(p) r_intents[#r_intents+1]=p end,
+    on_notice=function(m) notices[#notices+1]=m end, schedule=schedule, unschedule=unschedule, clock=function() return now end}
+r_port:attach(r_ui, perf_store:findPublicationByPath(vol_pub.epub_path)); advance(0.2)
+r_xp = "xp-a2"; r_port:observe(r_ui, "PageUpdate"); advance(3)
+check(#r_intents == 1 and r_intents[1].chapter_key == "/forum/500/1.html", "dwell in A records intent for A")
+-- Accept website at B via suppressAutomaticNavigation: no intent for B, baseline moves to B.
+r_port:suppressAutomaticNavigation(function() r_idx = 2; r_xp = "xp-b0" end)
+advance(3)
+check(#r_intents == 1, "automatic jump to B records no intent")
+-- User returns to A and dwells: must deliver a fresh intent for A!
+r_idx = 1; r_xp = "xp-a3"; r_port:observe(r_ui, "PageUpdate"); advance(3)
+check(#r_intents == 2 and r_intents[2].chapter_key == "/forum/500/1.html", "returning to A after accepting B syncs A")
+r_port:observe(r_ui, "CloseDocument")
+
+-- P0-8: Rejected/custom TOC refuses initial chapter_index jump and queues no intent.
+local bad_intents, bad_notices, bad_jumps = 0, 0, 0
+local bad_xp = "xp-initial"
+local bad_ui = {
+    document = {file = vol_pub.epub_path},
+    rolling = {
+        getLastProgress = function() return bad_xp end,
+        onGotoXPointer = function(_, target) bad_jumps = bad_jumps + 1; bad_xp = target end,
+    },
+    toc = {
+        toc = {{title="Custom Handmade 1", xpointer="xp-h1"}, {title="Custom Handmade 2", xpointer="xp-h2"}},
+        getTocIndexByPage = function() return 1 end,
+    },
+}
+local bad_port = Reader.new{store=perf_store, on_intent=function() bad_intents = bad_intents + 1 end,
+    on_notice=function() bad_notices = bad_notices + 1 end, schedule=schedule, unschedule=unschedule, clock=function() return now end}
+-- Simulate pending open with chapter_index=2 by using real file path + open_id via ReaderPort.open-like setup:
+-- Instead, call open() with a stubbed ReaderUI so pending_open is populated cleanly.
+local saved_rui = package.loaded["apps/reader/readerui"]
+package.loaded["apps/reader/readerui"] = {showReader = function() end}
+assert(Epub.atomicWrite(vol_pub.epub_path, "dummy-epub"))
+assert(bad_port:open(vol_pub, {user_initiated = true, chapter_index = 2}))
+package.loaded["apps/reader/readerui"] = saved_rui
+bad_port:attach(bad_ui, perf_store:findPublicationByPath(vol_pub.epub_path))
+advance(3)
+check(bad_jumps == 0 and bad_xp == "xp-initial" and bad_intents == 0 and bad_notices == 1,
+    "invalid/handmade TOC refuses initial chapter_index jump and shows notice")
+bad_port:observe(bad_ui, "CloseDocument")
+
+-- P1: Backward start_at_end into non-final chapter jumps to last page before next chapter anchor.
+local goto_page_val = nil
+local back_ui = {
+    document = {
+        file = vol_pub.epub_path,
+        getPageFromXPointer = function(_, x) return x == "xp-a0" and 1 or (x == "xp-b0" and 7 or 1) end,
+    },
+    rolling = {
+        getLastProgress = function() return "xp-page-6" end,
+        onGotoPage = function(_, p) goto_page_val = p end,
+        onGotoXPointer = function() end,
+    },
+    toc = {
+        toc = {{title="VolCh1", xpointer="xp-a0"}, {title="VolCh2", xpointer="xp-b0"}},
+        getTocIndexByPage = function() return 1 end,
+    },
+}
+package.loaded["apps/reader/readerui"] = {showReader = function() end}
+assert(bad_port:open(vol_pub, {user_initiated = true, chapter_index = 1, start_at_end = true}))
+package.loaded["apps/reader/readerui"] = saved_rui
+bad_port:attach(back_ui, perf_store:findPublicationByPath(vol_pub.epub_path))
+advance(0.2)
+check(goto_page_val == 6, "backward start_at_end into chapter 1 lands on page before chapter 2: " .. tostring(goto_page_val))
+bad_port:observe(back_ui, "CloseDocument")
+os.remove(vol_pub.epub_path)
+
 print("PASS reading: EPUB, immutable updates, offline cache, resumable jobs, reader lifecycle, high-perf ReaderPort")
 print("EPUB_FIXTURE="..pub.epub_path)
 end)

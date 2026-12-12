@@ -142,29 +142,66 @@ local function wait_preloaded()
                             for _=1,5 do assert(vport:findPublication("/tmp/unrelated-non-esj.epub")==nil) end
                             assert(db_lookups==1,"non-ESJ book must hit negative cache with 0 DB reads")
                             vport.store.findPublicationByPath=real_find_db
-                            -- Intra-volume chapter switch: 0 document reloads.
+                            -- Intra-volume chapter switch via catalog overlay: overlay dismissed so ReaderUI
+                            -- is visibly topmost, 0 document reloads, XPointer advances to chapter 2.
                             local before_doc=vr.document
                             local xp_before=vr.rolling:getLastProgress()
-                            assert(vp:openNeighbor(1,false))
-                            later(0.2,function()
+                            local Rows=require("esjzone.ui.rows")
+                            local overlay=Rows:new{title="目录",rows={{text="Vol 1 Ch 2",callback=function() end}}}
+                            vp.screens:showWindow(overlay)
+                            assert(UIManager:getTopmostVisibleWidget()==overlay,"overlay should cover ReaderUI before selection")
+                            vp.screens:read(vol_book,{vol_book.entries[2]},true)
+                            later(0.25,function()
+                                assert(UIManager:getTopmostVisibleWidget()==vr,"in-place chapter jump must dismiss ESJ overlay before foreground dwell")
                                 assert(ReaderUI.instance==vr and vr.document==before_doc,"intra-volume chapter switch must not reload document")
                                 assert(vr.rolling:getLastProgress()~=xp_before,"intra-volume gotoChapter did not advance XPointer")
-                                -- End-of-volume boundary transitions directly to Volume 2 with 0 network/worker calls.
-                                local cross_runs=0
-                                local orig_run=host.app.run
-                                host.app.run=function(...) cross_runs=cross_runs+1; return orig_run(...) end
-                                assert(vp:openNeighbor(1,true))
-                                later(0.35,function()
-                                    host.app.run=orig_run
-                                    local vr2=assert(ReaderUI.instance)
-                                    assert(vr2.document.file==vol2.epub_path,"cross-volume boundary did not open Volume 2 directly")
-                                    assert(cross_runs==0,"cross-volume boundary to offline Volume 2 must not trigger worker/network")
-                                    assert(#store:listPublications("777")==2,"must not create duplicate single-chapter EPUB for Volume 2")
-                                    print("PASS tiered offline volumes: intra-volume 0 reloads, cross-volume 0 network, non-ESJ 0 DB reads")
-                                    print("VOLUME_EPUB="..vol1.epub_path)
-                                    complete=true
-                                    vr2:onClose()
-                                    UIManager:quit(0)
+                                -- Save exact mid-chapter progress in vol1, then verify continueLocal() resumes
+                                -- without forcing chapter_index (preserving exact breakpoint).
+                                vr.rolling:onGotoPage(vr.rolling.current_page + 1)
+                                later(0.2,function()
+                                    local mid_xp=vr.rolling:getLastProgress()
+                                    assert(vp:readerPort():save(vr))
+                                    -- New multi-slice book with no progress starts at slice 1 (chapter 1), not newest slice!
+                                    local sliced_book={book_id="778",title="SlicedBook",entries={
+                                        {kind="chapter",chapter_key="/forum/778/1.html",title="S Ch 1"},
+                                        {kind="chapter",chapter_key="/forum/778/2.html",title="S Ch 2"},
+                                    }}
+                                    local s1=assert(vol_services.reading:prepare(sliced_book,{sliced_book.entries[1]},
+                                        {pub_kind="offline_book",slice_key="book#part-1",slice_index=1,slice_count=2,pinned=true}))
+                                    local s2=assert(vol_services.reading:prepare(sliced_book,{sliced_book.entries[2]},
+                                        {pub_kind="offline_book",slice_key="book#part-2",slice_index=2,slice_count=2,pinned=true}))
+                                    assert(s1 and s2)
+                                    -- Spy on open() to verify continueLocal selects s1 (ch 1) for new book and vol1 without chapter_index for resume.
+                                    local orig_open=vp:readerPort().open
+                                    local seen_opens={}
+                                    vp:readerPort().open=function(_,pub_arg,opts_arg)
+                                        seen_opens[#seen_opens+1]={pub=pub_arg,opts=opts_arg}
+                                        return true
+                                    end
+                                    vp.screens:continueLocal(vol_book)
+                                    vp.screens:continueLocal(sliced_book)
+                                    vp:readerPort().open=orig_open
+                                    assert(seen_opens[1].pub.epub_path==vol1.epub_path and seen_opens[1].opts.chapter_index==nil,
+                                        "continueLocal with saved progress must not force chapter_index (preserves exact breakpoint "..tostring(mid_xp)..")")
+                                    assert(seen_opens[2].pub.epub_path==s1.epub_path,
+                                        "continueLocal on a new sliced book must open slice 1, not the newest slice")
+                                    -- End-of-volume boundary transitions directly to Volume 2 with 0 network/worker calls.
+                                    local cross_runs=0
+                                    local orig_run=host.app.run
+                                    host.app.run=function(...) cross_runs=cross_runs+1; return orig_run(...) end
+                                    assert(vp:openNeighbor(1,true))
+                                    later(0.35,function()
+                                        host.app.run=orig_run
+                                        local vr2=assert(ReaderUI.instance)
+                                        assert(vr2.document.file==vol2.epub_path,"cross-volume boundary did not open Volume 2 directly")
+                                        assert(cross_runs==0,"cross-volume boundary to offline Volume 2 must not trigger worker/network")
+                                        assert(#store:listPublications("777")==2,"must not create duplicate single-chapter EPUB for Volume 2")
+                                        print("PASS tiered offline volumes: overlay dismissed + intra-volume 0 reloads, continueLocal exact/slice1, cross-volume 0 network, non-ESJ 0 DB reads")
+                                        print("VOLUME_EPUB="..vol1.epub_path)
+                                        complete=true
+                                        vr2:onClose()
+                                        UIManager:quit(0)
+                                    end)
                                 end)
                             end)
                         end)

@@ -36,11 +36,9 @@ function Screens:hasOpenWindows()
     end
     return false
 end
-function Screens:exit()
-    if self.exiting then return end
-    self.exiting=true
-    -- The shared cover queue is not stopped: other hosts' views may stay open. Closing these
-    -- windows retires their snapshots.
+-- Close all open ESJReader windows owned by this Screens instance without locking `exiting`,
+-- e.g. when revealing the underlying ReaderUI for an in-place chapter jump.
+function Screens:dismissOverlays()
     self.extending,self.extending_quiet=nil,nil
     local open={}
     for i=#(UIManager._window_stack or {}),1,-1 do
@@ -52,6 +50,13 @@ function Screens:exit()
         self.windows[view]=nil
     end
     self.library=nil
+end
+function Screens:exit()
+    if self.exiting then return end
+    self.exiting=true
+    -- The shared cover queue is not stopped: other hosts' views may stay open. Closing these
+    -- windows retires their snapshots.
+    self:dismissOverlays()
 end
 function Screens:closeAction()
     return {text="×",key="close",size=24,callback=function() self:exit() end}
@@ -729,29 +734,48 @@ function Screens:continueLocal(book)
     if store then
         local Packaging=require("esjzone.domain.packaging")
         local Epub=require("esjzone.infra.epub")
-        local publications=store:listPublications(book.book_id) or {}
-        local progress=store:getProgress(book.book_id)
-        local chosen,spine_index
+        local publications,pe=store:listPublications(book.book_id)
+        if pe then return self:error(pe) end
+        publications=publications or {}
+        local progress,pge=store:getProgress(book.book_id)
+        if pge then return self:error(pge) end
+        local chosen
         if progress and progress.chapter_key then
-            chosen,spine_index=Packaging.choosePublication(publications,progress.chapter_key,{
+            chosen=Packaging.choosePublication(publications,progress.chapter_key,{
                 preferred_rend_id=progress.rend_id,
                 preferred_revision=progress.publication_revision,
                 exists=Epub.exists,
             })
-        end
-        if not chosen then
-            for _,pub in ipairs(publications) do
-                if pub.book_id==book.book_id and Epub.exists(pub.epub_path) then
-                    chosen=chosen or pub
-                    if progress and pub.revision==progress.publication_revision then chosen=pub; break end
-                end
+            if chosen then
+                -- Resume without forcing chapter_index so native saved XPointer (same revision) or
+                -- verified same-content migration (updated revision) preserves the exact breakpoint.
+                local ok,e=self.plugin:readerPort():open(chosen,{user_initiated=true})
+                if not ok then self:error(e) end
+                return
             end
         end
-        if chosen then
-            local ok,e=self.plugin:readerPort():open(chosen,{user_initiated=true,
-                chapter_index=#(chosen.entries or {})>1 and spine_index or nil})
-            if not ok then self:error(e) end
-            return
+        -- No saved progress (or saved chapter not in local files): resolve the first readable catalog
+        -- chapter so a newly downloaded multi-slice book starts at slice 1 rather than the newest slice.
+        for _,entry in ipairs(book.entries or {}) do
+            if entry.kind=="chapter" then
+                local pub,idx=Packaging.choosePublication(publications,entry.chapter_key,{exists=Epub.exists})
+                if pub then
+                    local ok,e=self.plugin:readerPort():open(pub,{user_initiated=true,
+                        chapter_index=#(pub.entries or {})>1 and idx or nil})
+                    if not ok then self:error(e) end
+                    return
+                end
+                return self:read(book,{entry},true)
+            end
+        end
+        -- Local-only book without cached catalog entries: prefer earliest slice / oldest active EPUB.
+        for i=#publications,1,-1 do
+            local pub=publications[i]
+            if pub.book_id==book.book_id and Epub.exists(pub.epub_path) then
+                local ok,e=self.plugin:readerPort():open(pub,{user_initiated=true})
+                if not ok then self:error(e) end
+                return
+            end
         end
     end
     for _,entry in ipairs(book.entries or {}) do if entry.kind=="chapter" then return self:read(book,{entry},true) end end
@@ -777,23 +801,29 @@ end
 function Screens:updateDownloaded(book)
     local Packaging=require("esjzone.domain.packaging")
     local store=self.app:accountStore()
-    local pubs=store and store:listPublications(book.book_id) or {}
-    local vol_set={}
-    for _,pub in ipairs(pubs) do
-        if pub.kind=="offline_volume" and pub.volume_key then vol_set[pub.volume_key]=true end
+    local pubs,pe
+    if store then
+        pubs,pe=store:listPublications(book.book_id)
+        if pe then return self:error(pe) end
     end
-    if next(vol_set) then
+    pubs=pubs or {}
+    local has_volumes=false
+    for _,pub in ipairs(pubs) do
+        if pub.kind=="offline_volume" and pub.volume_key then has_volumes=true; break end
+    end
+    if has_volumes then
         local vols=Packaging.volumes(book.entries)
-        local targets={}
-        for _,vol in ipairs(vols) do
-            if vol_set[vol.volume_key] then targets[#targets+1]=vol end
-        end
+        -- Match strictly by chapter_key overlap (never HTML positional ID alone).
+        local targets=Packaging.matchDownloadedVolumes(pubs,vols)
         if #targets==1 then
             local vol=targets[1]
             return self:download(book,vol.entries,{pub_kind="offline_volume",volume_key=vol.volume_key,
                 volume_title=vol.volume_title,pinned=true,refresh=false})
         elseif #targets>1 then
             return self:pickVolume(book,targets)
+        elseif #vols>1 then
+            -- Ambiguous or unrelated catalog reorganization: ask the user explicitly.
+            return self:pickVolume(book,vols)
         end
     end
     self:download(book,book.entries,{pub_kind="offline_book",pinned=true,refresh=true})

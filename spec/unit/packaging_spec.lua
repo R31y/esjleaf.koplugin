@@ -25,9 +25,29 @@ return function(t)
         }
         local vols = Packaging.volumes(entries)
         t.eq(#vols, 3)
-        t.eq(vols[1].volume_key, "volume-1"); t.eq(vols[1].volume_title, "第一卷"); t.eq(#vols[1].entries, 2)
-        t.eq(vols[2].volume_key, "volume-2"); t.eq(vols[2].volume_title, "第二卷"); t.eq(#vols[2].entries, 1)
+        t.eq(vols[1].volume_key, "vol:c1"); t.eq(vols[1].raw_volume_id, "volume-1"); t.eq(vols[1].volume_title, "第一卷"); t.eq(#vols[1].entries, 2)
+        t.eq(vols[2].volume_key, "vol:c3"); t.eq(vols[2].raw_volume_id, "volume-2"); t.eq(vols[2].volume_title, "第二卷"); t.eq(#vols[2].entries, 1)
         t.eq(vols[3].volume_key, "default"); t.eq(vols[3].volume_title, "正文"); t.eq(#vols[3].entries, 1)
+    end)
+
+    t.test("Packaging.matchDownloadedVolumes matches by chapter overlap even after earlier volume insertion", function()
+        -- User originally downloaded Volume 1 (c10, c11) when its HTML positional ID was volume-1.
+        local pubs = {
+            {kind = "offline_volume", volume_key = "volume-1", archived = false,
+                entries = {{chapter_key = "c10"}, {chapter_key = "c11"}}},
+        }
+        -- Later the author inserts a prologue volume BEFORE Volume 1, shifting HTML IDs!
+        local catalog_vols = Packaging.volumes({
+            {kind = "chapter", chapter_key = "c01", volume_id = "volume-1", volume_title = "序章卷"},
+            {kind = "chapter", chapter_key = "c10", volume_id = "volume-2", volume_title = "第一卷"},
+            {kind = "chapter", chapter_key = "c11", volume_id = "volume-2", volume_title = "第一卷"},
+            {kind = "chapter", chapter_key = "c12", volume_id = "volume-2", volume_title = "第一卷"},
+        })
+        local matched = Packaging.matchDownloadedVolumes(pubs, catalog_vols)
+        t.eq(#matched, 1, "only the overlapping volume matches, never the newly inserted volume-1")
+        t.eq(matched[1].volume_title, "第一卷")
+        t.eq(matched[1].volume_key, "volume-1", "preserves the downloaded volume's stored volume_key")
+        t.eq(#matched[1].entries, 3)
     end)
 
     t.test("Packaging.slice splits by chapter count, XHTML bytes, and deduplicated asset bytes", function()
@@ -69,10 +89,14 @@ return function(t)
             entries = {{chapter_key = "c1"}, {chapter_key = "c2"}, {chapter_key = "c3"}}}
         local missing = {rend_id = "r3", revision = "rev3", epub_path = "/a/missing.epub", kind = "offline_volume",
             pinned = true, is_active = true, archived = false, entries = {{chapter_key = "c2"}}}
-        local exists = function(p) return p ~= "/a/missing.epub" end
+        local exists_calls = 0
+        local exists = function(p) exists_calls = exists_calls + 1; return p ~= "/a/missing.epub" end
+        local unrelated = {rend_id = "r9", revision = "rev9", epub_path = "/a/unrelated.epub", kind = "offline_volume",
+            pinned = true, is_active = true, archived = false, entries = {{chapter_key = "c99"}}}
 
-        local p, idx = Packaging.choosePublication({archived, missing, online, vol}, "c2", {exists = exists})
+        local p, idx = Packaging.choosePublication({unrelated, archived, missing, online, vol}, "c2", {exists = exists})
         t.eq(p.rend_id, "r2"); t.eq(idx, 2)
+        t.eq(exists_calls, 3, "exists() is skipped for archived and non-containing publications")
 
         -- Preferred saved revision beats pinned volume when both contain chapter_key
         local pref, pidx = Packaging.choosePublication({archived, online, vol}, "c2",

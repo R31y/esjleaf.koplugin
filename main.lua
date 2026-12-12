@@ -341,17 +341,26 @@ function ESJ:bindScreens()
                     and #(ready.entries or {})>1 and spine_index and not options.start_at_end then
                     local port=(open_ui.esjzone and open_ui.esjzone.port) or self:readerPort()
                     if port and port.publication and port.publication.epub_path==ready.epub_path then
-                        local jumped
-                        if user_initiated==true then
-                            jumped=port:gotoChapter(open_ui,entries[1].chapter_key)
-                        else
+                        -- Reveal ReaderUI before jumping in-place so the target page is visibly
+                        -- on top before any foreground dwell/intent timer runs.
+                        local function jump_visible()
+                            if user_initiated==true then
+                                return port:gotoChapter(open_ui,entries[1].chapter_key)
+                            end
                             local res=port:suppressAutomaticNavigation(function()
                                 if not port:gotoChapter(open_ui,entries[1].chapter_key) then error("no anchor") end
                                 return true
                             end)
-                            jumped=res==true
+                            return res==true
                         end
-                        if jumped then return end
+                        -- Verify the target anchor exists before dismissing overlays.
+                        local toc,valid=port:_ensureToc(open_ui)
+                        local entry_ref=port.publication.entries and port.publication.entries[spine_index]
+                        local item_ref=valid and toc and toc[spine_index]
+                        if entry_ref and item_ref and item_ref.xpointer and item_ref.title==entry_ref.title then
+                            if screens.dismissOverlays then screens:dismissOverlays() end
+                            if jump_visible() then return end
+                        end
                     end
                 end
                 local ok,oe=self:readerPort():open(ready,{user_initiated=user_initiated==true,
@@ -417,15 +426,19 @@ function ESJ:bindScreens()
             on_select=function(book) screens:detail(book,function() screens:downloadedChapters(book) end) end}
     end
     screens.downloadedChapters=function(_,book)
+        local Packaging=require("esjzone.domain.packaging")
+        local Epub=require("esjzone.infra.epub")
         local items,seen={},{}
         for _,pub in ipairs(book.publications) do
-            for index,entry in ipairs(pub.entries or {}) do
+            for _,entry in ipairs(pub.entries or {}) do
                 if not seen[entry.chapter_key] then
                     seen[entry.chapter_key]=true
-                    local target,position=pub,index
+                    local chosen,position=Packaging.choosePublication(book.publications,entry.chapter_key,{exists=Epub.exists})
+                    local target=chosen or pub
+                    local spine=position or (target.chapter_to_spine and target.chapter_to_spine[entry.chapter_key])
                     items[#items+1]={key=tonumber(entry.chapter_key:match("(%d+)%.html$")) or 0,text=entry.title,callback=function()
                         local active,ae=self:guardContext(self:services().context); if not active then return screens:error(ae) end
-                        local ok,oe=self:readerPort():open(target,{user_initiated=true,chapter_index=#(target.entries or {})>1 and position or nil})
+                        local ok,oe=self:readerPort():open(target,{user_initiated=true,chapter_index=#(target.entries or {})>1 and spine or nil})
                         if not ok then screens:error(oe) end
                     end}
                 end
@@ -471,9 +484,15 @@ function ESJ:bindScreens()
             {text=STATE[job.state] or job.state,bold=true,value=done.." / "..total.." 章"},
         }
         if job.last_error and job.state~="READY" then rows[#rows+1]={text="原因",value=job.last_error} end
-        if job.publication and job.publication.epub_path then
-            rows[#rows+1]={section=true,text="保存位置"}
-            rows[#rows+1]={text=job.publication.epub_path:match("[^/]+$"),subtitle=job.publication.epub_path:match("^(.*)/[^/]+$")}
+        local job_pubs=(type(job.publications)=="table" and #job.publications>0) and job.publications
+            or (job.publication and {job.publication} or {})
+        if #job_pubs>0 then
+            rows[#rows+1]={section=true,text=#job_pubs>1 and ("保存位置（共 "..#job_pubs.." 卷）") or "保存位置"}
+            for _,p in ipairs(job_pubs) do
+                if p.epub_path then
+                    rows[#rows+1]={text=p.epub_path:match("[^/]+$"),subtitle=p.epub_path:match("^(.*)/[^/]+$")}
+                end
+            end
         end
         rows[#rows+1]={section=true,text="章节"}
         for _,entry in ipairs(job.selected_chapters or {}) do

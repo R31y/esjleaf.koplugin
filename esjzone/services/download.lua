@@ -4,12 +4,82 @@ local Download = {}
 Download.__index = Download
 local function failure(code, message) return nil, {code=code,message=message,retryable=false} end
 
-local function default_has_sidecar(path)
-    local ok_mod, DocSettings = pcall(require, "docsettings")
-    if not ok_mod or type(DocSettings) ~= "table" or type(DocSettings.hasSidecarFile) ~= "function" then
-        return false
+local function normalize_path(path)
+    if type(path) ~= "string" or path == "" then return path end
+    local p = path:gsub("\\", "/")
+    if not p:match("^/") and not p:match("^%a:/") then
+        local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+        if not ok_lfs then ok_lfs, lfs = pcall(require, "lfs") end
+        local cwd = ok_lfs and type(lfs.currentdir) == "function" and lfs.currentdir() or nil
+        if type(cwd) == "string" and cwd ~= "" then
+            p = cwd:gsub("\\", "/"):gsub("/+$", "") .. "/" .. p
+        end
     end
-    local ok, has = pcall(DocSettings.hasSidecarFile, DocSettings, path)
+    local parts = {}
+    local is_abs = p:sub(1, 1) == "/"
+    local drive = p:match("^(%a:)/")
+    local rest = drive and p:sub(4) or (is_abs and p:sub(2) or p)
+    for seg in rest:gmatch("[^/]+") do
+        if seg == ".." then
+            if #parts > 0 and parts[#parts] ~= ".." then parts[#parts] = nil
+            elseif not is_abs and not drive then parts[#parts + 1] = ".." end
+        elseif seg ~= "." then
+            parts[#parts + 1] = seg
+        end
+    end
+    local joined = (drive and (drive .. "/") or (is_abs and "/" or "")) .. table.concat(parts, "/")
+    local ok_util, ffi_util = pcall(require, "ffi/util")
+    if ok_util and type(ffi_util) == "table" and type(ffi_util.realpath) == "function" then
+        local ok_rp, real = pcall(ffi_util.realpath, joined)
+        if ok_rp and type(real) == "string" and real ~= "" then return real end
+    end
+    return joined
+end
+
+local function non_empty_file(path)
+    if type(path) ~= "string" or path == "" then return false end
+    local f = io.open(path, "rb")
+    if not f then return false end
+    local sz = f:seek("end") or 0
+    f:close()
+    return sz > 0
+end
+
+-- Check KOReader's full recoverable metadata set: primary metadata.<ext>.lua, .old backups,
+-- legacy metadata.lua, doc/dir/hash locations, history (+ .old), and .kpdfview.lua.
+-- Fails closed (returns true) when DocSettings is loaded but raises an error.
+local function default_has_sidecar(path)
+    local canonical = normalize_path(path)
+    if type(canonical) ~= "string" or canonical == "" then return false end
+    local ok_mod, DocSettings = pcall(require, "docsettings")
+    if not ok_mod or type(DocSettings) ~= "table" then return false end
+    local ok, has = pcall(function()
+        if type(DocSettings.hasSidecarFile) == "function" and DocSettings:hasSidecarFile(canonical) then
+            return true
+        end
+        local fname = type(DocSettings.getSidecarFilename) == "function"
+            and DocSettings.getSidecarFilename(canonical) or "metadata.epub.lua"
+        if type(DocSettings.getSidecarDir) == "function" then
+            for _, loc in ipairs({"doc", "dir", "hash"}) do
+                local ok_dir, dir = pcall(DocSettings.getSidecarDir, DocSettings, canonical, loc)
+                if ok_dir and type(dir) == "string" and dir ~= "" then
+                    if non_empty_file(dir .. "/" .. fname)
+                        or non_empty_file(dir .. "/" .. fname .. ".old")
+                        or (loc == "doc" and non_empty_file(dir .. "/metadata.lua")) then
+                        return true
+                    end
+                end
+            end
+        end
+        if type(DocSettings.getHistoryPath) == "function" then
+            local ok_h, hpath = pcall(DocSettings.getHistoryPath, DocSettings, canonical)
+            if ok_h and type(hpath) == "string" and hpath ~= "" then
+                if non_empty_file(hpath) or non_empty_file(hpath .. ".old") then return true end
+            end
+        end
+        if non_empty_file(canonical .. ".kpdfview.lua") then return true end
+        return false
+    end)
     if not ok then return true end -- fail closed: keep potential annotations intact
     return has == true
 end
@@ -21,8 +91,7 @@ local function default_active_doc_path()
 end
 
 local function revision_bytes(rev)
-    if type(rev) ~= "string" then return 0 end
-    return tonumber(rev:match("%-(%d+)$")) or 0
+    return Epub.digestSize(rev) or 0
 end
 
 function Download.new(options)
@@ -40,7 +109,10 @@ end
 
 function Download:_shouldPreserve(path)
     if type(path) ~= "string" or path == "" then return false end
-    if self.active_doc_path and self.active_doc_path() == path then return true end
+    local active = self.active_doc_path and self.active_doc_path() or nil
+    if type(active) == "string" and active ~= "" and normalize_path(active) == normalize_path(path) then
+        return true
+    end
     if self.has_sidecar and self.has_sidecar(path) then return true end
     return false
 end
@@ -95,7 +167,7 @@ function Download:prepareRemoval(selection)
                 retained,e=self.reading:prepare({book_id=pub.book_id,title=pub.book_title or pub.title,
                     author=pub.author,canonical_url=pub.source_url},entries,
                     {offline=true,defer_commit=true,skip_cover_fetch=true,pinned_revisions=pinned_revisions,
-                        pub_kind=pub.kind,volume_key=pub.volume_key,pinned=pub.pinned})
+                        pub_id=pub.pub_id,pub_kind=pub.kind,volume_key=pub.volume_key,pinned=pub.pinned})
                 if not retained then return nil,e end
             end
         end
@@ -195,20 +267,50 @@ function Download:enqueue(selection, options)
     local job_id, refresh_generation = dedup_id, 0
     local jobs, je = self:list()
     if not jobs then return nil, je end
+    local function ready_job_intact(existing_job)
+        local list = (type(existing_job.publications) == "table" and #existing_job.publications > 0)
+            and existing_job.publications or (existing_job.publication and {existing_job.publication} or nil)
+        if not list or #list == 0 then return false end
+        local active_pubs, pe = self.store:listPublications(existing_job.book_id)
+        if not active_pubs then return false, pe end
+        local active_paths = {}
+        for _, ap in ipairs(active_pubs) do active_paths[ap.epub_path] = true end
+        for _, rp in ipairs(list) do
+            if type(rp.epub_path) ~= "string" or not active_paths[rp.epub_path] or not Epub.exists(rp.epub_path) then
+                return false
+            end
+        end
+        return true
+    end
+    local stale_matches = 0
     for _, job in ipairs(jobs) do
         if job.job_id == dedup_id or job.dedup_id == dedup_id then
-            if not options.refresh or job.state ~= "READY" and job.state ~= "FAILED" and job.state ~= "CANCELLED_RESUMABLE" then
+            if not options.refresh and job.state == "READY" then
+                local intact, ie = ready_job_intact(job)
+                if ie then return nil, ie end
+                if intact then
+                    local owned, oe=self:_owned(job); if not owned then return nil,oe end
+                    return job
+                end
+                -- Result files were deleted or superseded: create a fresh job rather than returning stale READY.
+                stale_matches = stale_matches + 1
+                refresh_generation = math.max(refresh_generation, job.refresh_generation or 0)
+            elseif not options.refresh or (job.state ~= "READY" and job.state ~= "FAILED" and job.state ~= "CANCELLED_RESUMABLE") then
                 local owned, oe=self:_owned(job); if not owned then return nil,oe end
                 return job
+            else
+                refresh_generation=math.max(refresh_generation,job.refresh_generation or 0)
             end
-            refresh_generation=math.max(refresh_generation,job.refresh_generation or 0)
         end
         if job.book_id == tostring(selection.book.book_id) and job.state ~= "READY"
             and job.state ~= "CANCELLED_RESUMABLE" and job.state ~= "FAILED" then
             return failure("BOOK_BUSY", "A task for this book is already active")
         end
     end
-    if options.refresh then refresh_generation=refresh_generation+1; job_id=dedup_id .. "-" .. refresh_generation end
+    if options.refresh or stale_matches > 0 then
+        refresh_generation=refresh_generation+1
+        job_id=dedup_id .. "-" .. refresh_generation
+    end
     local job = {job_id=job_id, book_id=tostring(selection.book.book_id), book=selection.book,account_key=self.account_key,
         dedup_id=dedup_id,refresh_generation=refresh_generation,refresh=options.refresh==true,
         pub_kind=pub_kind,volume_key=volume_key,volume_title=volume_title,pinned=options.pinned ~= false,
@@ -290,10 +392,13 @@ function Download:step(value, options)
             return job
         end
     end
-    -- One verification pass over every chapter; the build reuses these records.
+    -- One verification pass over every chapter against the exact revision this job fetched;
+    -- the build reuses these records.
     local missing, verified = false, {}
     for _, entry in ipairs(job.selected_chapters) do
-        local cached, ce = self.reading:cached(job.book_id, entry.chapter_key)
+        local pinned_rev = job.completed[entry.chapter_key]
+        local cached, ce = self.reading:cached(job.book_id, entry.chapter_key,
+            type(pinned_rev) == "string" and pinned_rev ~= "" and pinned_rev or nil)
         if ce then return nil, ce end
         verified[entry.chapter_key] = cached
         if not cached then
@@ -318,7 +423,7 @@ function Download:step(value, options)
         }
     end
     local slices = Packaging.slice(slice_items, self.limits)
-    local pubs = {}
+    local pubs, created_files = {}, {}
     local pub_kind = job.pub_kind or "custom_selection"
     local pinned = job.pinned ~= false
     for idx, chunk in ipairs(slices) do
@@ -330,7 +435,15 @@ function Download:step(value, options)
             pub_kind = pub_kind, volume_key = job.volume_key, volume_title = job.volume_title,
             pinned = pinned, slice_key = slice_key, slice_index = idx, slice_count = #slices,
         })
-        if not publication then job.state = "FAILED"; job.last_error = e and e.code; return job end
+        if not publication then
+            -- Clean up newly written unregistered earlier slices so retries do not leave duplicates.
+            for _, p in ipairs(created_files) do os.remove(p) end
+            job.state = "FAILED"; job.last_error = e and e.code; return job
+        end
+        if publication._newly_built then
+            created_files[#created_files + 1] = publication.epub_path
+            publication._newly_built = nil
+        end
         pubs[#pubs + 1] = publication
     end
     job.publications = pubs
@@ -347,16 +460,35 @@ function Download:commitStep(job)
     local dirty = job._dirty or {}
     job._dirty = nil
     local pubs = (type(job.publications) == "table" and #job.publications > 0) and job.publications or job.publication
-    local replace_active = job.pub_kind == "offline_volume" or job.pub_kind == "offline_book"
-    local function opts_for(pub)
-        local o = self.reading.commitOptions and self.reading:commitOptions(pub) or {}
-        if replace_active then
-            o.replace_active = true
-            o.keep_archived = function(old_path) return self:_shouldPreserve(old_path) end
+    local replace_family = job.pub_kind == "offline_volume" or job.pub_kind == "offline_book"
+    local commit_opts
+    if pubs then
+        local function opts_for(pub)
+            return self.reading.commitOptions and self.reading:commitOptions(pub) or {}
         end
-        return o
+        if replace_family then
+            local incoming_chapters = {}
+            local list = pubs.epub_path and {pubs} or pubs
+            for _, pub in ipairs(list) do
+                for _, entry in ipairs(pub.entries or {}) do
+                    incoming_chapters[entry.chapter_key] = true
+                end
+            end
+            commit_opts = {
+                opts_for = opts_for,
+                reconcile_family = {
+                    book_id = job.book_id,
+                    kind = job.pub_kind,
+                    volume_key = job.volume_key,
+                    incoming_chapters = incoming_chapters,
+                    keep_archived = function(old_path) return self:_shouldPreserve(old_path) end,
+                },
+            }
+        else
+            commit_opts = opts_for
+        end
     end
-    local ok, info = self.store:commitJobStep(job, dirty, pubs, pubs and opts_for or nil)
+    local ok, info = self.store:commitJobStep(job, dirty, pubs, commit_opts)
     if not ok then job._dirty = dirty; return nil, info end
     -- Unlink unannotated, closed superseded EPUBs only after the SQLite transaction succeeded.
     if type(info) == "table" and type(info.deleted_paths) == "table" then

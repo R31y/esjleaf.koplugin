@@ -715,6 +715,55 @@ end)()
     assert(#assert(store:listPublications("90")) == 0)
     assert(#assert(store:listArchivedPublications("90")) == 1 and store:listArchivedPublications("90")[1].epub_path == "/x/v1-new.epub")
     assert(store:findPublicationByPath("/x/keep.epub") == nil)
+
+    -- 11. SQLite family reconciliation (1->2->1 slices), zero-overlap volume guard, .old backup sidecar,
+    -- and intermediate commitJobStep not bumping publicationGen().
+    local Epub = require("esjzone.infra.epub")
+    local fam_root = evidence .. "/family-sqlite"
+    assert(Epub.mkdir(fam_root .. "/publications"))
+    local p_s1 = fam_root .. "/publications/s1.epub"
+    local p_s2 = fam_root .. "/publications/s2.epub"
+    local p_one = fam_root .. "/publications/one.epub"
+    for _, f in ipairs({p_s1, p_s2, p_one}) do assert(Epub.atomicWrite(f, "epub")) end
+    -- Create ONLY a .old sidecar backup for p_s1 (interrupted KOReader write); no primary metadata.epub.lua!
+    local sdr_dir = fam_root .. "/publications/s1.sdr"
+    assert(Epub.mkdir(sdr_dir))
+    assert(Epub.atomicWrite(sdr_dir .. "/metadata.epub.lua.old", "return {bookmarks = {}}"))
+    local dl_check = Download.new{store = store, reading = {root = fam_root}, account_key = "acct-j"}
+    assert(dl_check:_shouldPreserve(p_s1) == true, "backup-only .old sidecar must protect EPUB from deletion")
+    assert(dl_check:_shouldPreserve(p_s2) == false, "EPUB without any sidecar or backup is not protected")
+
+    -- Intermediate job step (publication == nil) must NOT bump SqlStore:publicationGen().
+    local fjob = {job_id = "fj-1", book_id = "91", book = {book_id = "91", title = "Fam"}, account_key = "acct-j",
+        pub_kind = "offline_book", selected_chapters = {{chapter_key = "/f/1.html", title = "1"}, {chapter_key = "/f/2.html", title = "2"}},
+        completed = {}, failed = {}, state = "QUEUED"}
+    assert(store:saveDownloadJob(fjob))
+    local gen_mid = store:publicationGen()
+    fjob.completed["/f/1.html"] = "r1"
+    assert(store:commitJobStep(fjob, {["/f/1.html"] = true}, nil))
+    assert(store:publicationGen() == gen_mid, "intermediate job step must not invalidate ReaderPort path cache")
+
+    -- Commit 2 slices, then reconcile to 1 unsliced EPUB: p_s1 (.old sidecar) archived, p_s2 deleted!
+    local sp1 = {book_id = "91", revision = "s1", epub_path = p_s1, title = "Fam (1/2)", kind = "offline_book",
+        slice_key = "book#part-1", pinned = true, entries = {{chapter_key = "/f/1.html", title = "1", href = "c1.xhtml", spine_index = 1}}}
+    local sp2 = {book_id = "91", revision = "s2", epub_path = p_s2, title = "Fam (2/2)", kind = "offline_book",
+        slice_key = "book#part-2", pinned = true, entries = {{chapter_key = "/f/2.html", title = "2", href = "c1.xhtml", spine_index = 1}}}
+    assert(store:commitJobStep(fjob, {}, {sp1, sp2}))
+    assert(store:publicationGen() > gen_mid)
+    assert(#assert(store:listPublications("91")) == 2)
+    local sp_one = {book_id = "91", revision = "one", epub_path = p_one, title = "Fam", kind = "offline_book",
+        pinned = true, entries = {{chapter_key = "/f/1.html", title = "1", href = "c1.xhtml", spine_index = 1},
+            {chapter_key = "/f/2.html", title = "2", href = "c2.xhtml", spine_index = 2}}}
+    local ok_rec, rec_info = store:commitJobStep(fjob, {}, {sp_one}, {
+        reconcile_family = {
+            book_id = "91", kind = "offline_book",
+            keep_archived = function(path) return dl_check:_shouldPreserve(path) end,
+        },
+    })
+    assert(ok_rec and #rec_info.archived_paths == 1 and rec_info.archived_paths[1] == p_s1)
+    assert(#rec_info.deleted_paths == 1 and rec_info.deleted_paths[1] == p_s2)
+    assert(#assert(store:listPublications("91")) == 1 and store:listPublications("91")[1].epub_path == p_one)
+    assert(#assert(store:listArchivedPublications("91")) == 1 and store:listArchivedPublications("91")[1].epub_path == p_s1)
     store:close()
 end)()
 

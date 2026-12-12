@@ -5,6 +5,12 @@ local floor, char = math.floor, string.char
 function Epub.digest(bytes)
     return string.format("%08x-%x", Zlib.crc32(0, bytes), #bytes)
 end
+-- Decode exact byte size from an Epub.digest / Epub.fileDigest string (hexadecimal length suffix).
+function Epub.digestSize(revision)
+    if type(revision) ~= "string" then return nil end
+    local hex = revision:match("^%x%x%x%x%x%x%x%x%-(%x+)$")
+    return hex and tonumber(hex, 16) or nil
+end
 function Epub.fileDigest(path)
     local file = io.open(path, "rb")
     if not file then return nil end

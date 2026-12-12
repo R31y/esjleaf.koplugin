@@ -270,15 +270,17 @@ function Reading:_package(book, options, chapters, assets, revisions, fresh, cov
             title = title .. string.format(" (%d/%d)", options.slice_index, options.slice_count)
         end
     end
-    if volume_key or slice_key or options.title then
-        revisions[#revisions + 1] = "meta:" .. tostring(kind) .. ":" .. tostring(volume_key or "")
-            .. ":" .. tostring(slice_key or "") .. ":" .. tostring(title)
-    end
+    revisions[#revisions + 1] = "identity:" .. tostring(kind)
+        .. ":" .. tostring(volume_key or "") .. ":" .. tostring(slice_key or "")
+        .. ":" .. tostring(options.pub_id or "") .. ":" .. tostring(title)
     local revision = Epub.digest(table.concat(revisions, "\n"))
     local publications, pe = self.store:listPublications(book.book_id)
     if not publications then return nil, pe end
     for _, item in ipairs(publications) do
-        if item.book_id == tostring(book.book_id) and item.revision == revision and Epub.exists(item.epub_path) then
+        if item.book_id == tostring(book.book_id) and item.revision == revision
+            and item.kind == kind and item.volume_key == volume_key
+            and (not options.pub_id or item.pub_id == options.pub_id)
+            and Epub.exists(item.epub_path) then
             item.fresh = fresh
             return item
         end
@@ -298,7 +300,7 @@ function Reading:_package(book, options, chapters, assets, revisions, fresh, cov
         publication.book_title, publication.author = book.title, book.author
         publication.kind, publication.volume_key, publication.slice_key = kind, volume_key, slice_key
         publication.pinned, publication.pub_id = pinned, options.pub_id
-        publication.fresh, publication.supersedes = fresh, supersedes
+        publication.fresh, publication.supersedes, publication._newly_built = fresh, supersedes, true
     end
     if not publication then
         -- Interrupted after ZIP rename but before publication index commit:
@@ -313,7 +315,7 @@ function Reading:_package(book, options, chapters, assets, revisions, fresh, cov
                 publication.book_title, publication.author = book.title, book.author
                 publication.kind, publication.volume_key, publication.slice_key = kind, volume_key, slice_key
                 publication.pinned, publication.pub_id = pinned, options.pub_id
-                publication.fresh, publication.supersedes = fresh, supersedes
+                publication.fresh, publication.supersedes, publication._newly_built = fresh, supersedes, true
             end
         end
         if not publication then return nil, e end

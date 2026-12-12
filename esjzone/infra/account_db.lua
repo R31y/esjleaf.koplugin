@@ -503,6 +503,7 @@ local function records_from(self, where, args, include_archived)
     if #rows == 0 then return {} end
     local chapters, ce = self.db:queryAll([[SELECT c.rend_id, c.spine_index, c.chapter_key, c.title, c.source_url, c.href,
             c.content_revision FROM rendition_chapters c JOIN publication_renditions r ON r.rend_id = c.rend_id
+            JOIN publications p ON p.pub_id = r.pub_id
             WHERE ]] .. base_where .. where .. " ORDER BY c.rend_id, c.spine_index;", args)
     if not chapters then return nil, ce end
     local by_rend = {}
@@ -894,6 +895,59 @@ function AccountDB:saveDownloadJob(job, dirty_keys)
     end)
 end
 
+-- Reconcile all non-archived renditions in a logical publication family (offline_book or
+-- offline_volume) against the incoming set of committed rend_ids. Handles slice-count changes
+-- (e.g. 1->2, 2->1, 3->2) atomically inside the same transaction. For offline_volume, refuses
+-- destructive replacement of any old rendition that shares zero chapter_keys with incoming_chapters
+-- so positional volume_key collisions can never delete an unrelated volume.
+local function reconcile_family(self, family, incoming_rend_ids)
+    local where, args
+    if family.kind == "offline_volume" and type(family.volume_key) == "string" and family.volume_key ~= "" then
+        where = " AND r.book_id = ? AND p.kind = 'offline_volume' AND p.volume_key = ?"
+        args = {tostring(family.book_id), family.volume_key}
+    elseif family.kind == "offline_book" then
+        where = " AND r.book_id = ? AND p.kind = 'offline_book'"
+        args = {tostring(family.book_id)}
+    else
+        return {deleted_paths = {}, archived_paths = {}}
+    end
+    local existing, ee = records_from(self, where, args, false)
+    if not existing then return nil, ee end
+    local incoming_ch = family.incoming_chapters
+    local deleted_paths, archived_paths = {}, {}
+    for _, old in ipairs(existing) do
+        if not incoming_rend_ids[old.rend_id] then
+            local related = true
+            if family.kind == "offline_volume" and type(incoming_ch) == "table" then
+                related = false
+                for _, entry in ipairs(old.entries or {}) do
+                    if incoming_ch[entry.chapter_key] then related = true; break end
+                end
+            end
+            if related then
+                local archive = true
+                if type(family.keep_archived) == "function" then
+                    archive = family.keep_archived(old.epub_path, old.rend_id) ~= false
+                end
+                if archive then
+                    local aok, ae = self.db:run(
+                        "UPDATE publication_renditions SET archived = 1 WHERE rend_id = ?;", old.rend_id)
+                    if not aok then return nil, ae end
+                    archived_paths[#archived_paths + 1] = old.epub_path
+                else
+                    local dok, de = self.db:run(
+                        "DELETE FROM publication_renditions WHERE rend_id = ?;", old.rend_id)
+                    if not dok then return nil, de end
+                    deleted_paths[#deleted_paths + 1] = old.epub_path
+                end
+            end
+        end
+    end
+    local rok, re = repair_active_renditions(self)
+    if not rok then return nil, re end
+    return {deleted_paths = deleted_paths, archived_paths = archived_paths}
+end
+
 -- Commit one download step: the touched items (job must still exist) and, for a finished job,
 -- its publication(s) (one record or a list of capacity-sliced records), in one transaction.
 function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
@@ -903,21 +957,32 @@ function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
         if publication then
             local list = publication.epub_path and {publication} or publication
             local deleted_paths, archived_paths = {}, {}
+            local incoming_rend_ids = {}
+            local family_spec = type(publication_opts) == "table" and publication_opts.reconcile_family or nil
             for i, pub in ipairs(list) do
                 local opts
                 if type(publication_opts) == "function" then
                     opts = publication_opts(pub, i)
                 elseif type(publication_opts) == "table" and publication_opts[i] ~= nil then
                     opts = publication_opts[i]
+                elseif type(publication_opts) == "table" and type(publication_opts.opts_for) == "function" then
+                    opts = publication_opts.opts_for(pub, i)
                 else
                     opts = publication_opts
                 end
                 local cok, cinfo = self:commitPublication(pub, opts)
                 if not cok then return nil, cinfo end
+                incoming_rend_ids["rend:" .. short_id(pub.epub_path)] = true
                 if type(cinfo) == "table" then
                     for _, p in ipairs(cinfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
                     for _, p in ipairs(cinfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
                 end
+            end
+            if family_spec then
+                local finfo, fe = reconcile_family(self, family_spec, incoming_rend_ids)
+                if not finfo then return nil, fe end
+                for _, p in ipairs(finfo.deleted_paths or {}) do deleted_paths[#deleted_paths + 1] = p end
+                for _, p in ipairs(finfo.archived_paths or {}) do archived_paths[#archived_paths + 1] = p end
             end
             return true, {deleted_paths = deleted_paths, archived_paths = archived_paths}
         end

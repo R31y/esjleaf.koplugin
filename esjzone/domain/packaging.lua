@@ -27,25 +27,76 @@ function Packaging.limits(mem_mib)
 end
 
 -- Group catalog entries (ignoring kind == "volume" headings) in catalog order by volume_id.
--- Entries without volume_id share a single fallback group so books with no <details> volumes work uniformly.
+-- Durable volume_key is anchored to the volume's first chapter_key (not HTML element position),
+-- so inserting a new volume earlier in the catalog never collides with an existing volume's key.
 function Packaging.volumes(entries)
-    local groups, by_key = {}, {}
+    local groups, by_raw = {}, {}
     for _, entry in ipairs(entries or {}) do
         if entry.kind ~= "volume" then
             local raw_id = type(entry.volume_id) == "string" and entry.volume_id ~= "" and entry.volume_id or nil
-            local vkey = raw_id or "default"
-            local group = by_key[vkey]
+            local bucket = raw_id or "__default__"
+            local group = by_raw[bucket]
             if not group then
                 local title = type(entry.volume_title) == "string" and entry.volume_title ~= "" and entry.volume_title
                     or (raw_id or "正文")
-                group = {volume_key = vkey, volume_title = title, entries = {}}
-                by_key[vkey] = group
+                local durable_key
+                if raw_id and type(entry.chapter_key) == "string" and entry.chapter_key ~= "" then
+                    durable_key = "vol:" .. entry.chapter_key
+                else
+                    durable_key = raw_id or "default"
+                end
+                group = {volume_key = durable_key, raw_volume_id = raw_id, volume_title = title, entries = {}}
+                by_raw[bucket] = group
                 groups[#groups + 1] = group
             end
             group.entries[#group.entries + 1] = entry
         end
     end
     return groups
+end
+
+-- Match catalog volumes to existing downloaded offline_volume publications strictly by chapter_key
+-- overlap (never by HTML positional ID alone). Returns list of catalog volume copies whose
+-- volume_key is bound to the matched downloaded volume's stored volume_key when unambiguous.
+function Packaging.matchDownloadedVolumes(publications, volumes)
+    local pub_chapters = {}
+    for _, pub in ipairs(publications or {}) do
+        if not pub.archived and pub.kind == "offline_volume" and type(pub.volume_key) == "string"
+            and pub.volume_key ~= "" then
+            local set = pub_chapters[pub.volume_key]
+            if not set then set = {}; pub_chapters[pub.volume_key] = set end
+            for _, entry in ipairs(pub.entries or {}) do
+                if type(entry.chapter_key) == "string" and entry.chapter_key ~= "" then
+                    set[entry.chapter_key] = true
+                end
+            end
+        end
+    end
+    if not next(pub_chapters) then return {} end
+    local matched = {}
+    for _, vol in ipairs(volumes or {}) do
+        local best_vkey, best_overlap, tied = nil, 0, false
+        for vkey, set in pairs(pub_chapters) do
+            local overlap = 0
+            for _, entry in ipairs(vol.entries or {}) do
+                if set[entry.chapter_key] then overlap = overlap + 1 end
+            end
+            if overlap > best_overlap then
+                best_vkey, best_overlap, tied = vkey, overlap, false
+            elseif overlap > 0 and overlap == best_overlap then
+                tied = true
+            end
+        end
+        if best_vkey and best_overlap > 0 and not tied then
+            matched[#matched + 1] = {
+                volume_key = best_vkey,
+                raw_volume_id = vol.raw_volume_id,
+                volume_title = vol.volume_title,
+                entries = vol.entries,
+            }
+        end
+    end
+    return matched
 end
 
 -- Partition ordered items into consecutive slices respecting limits:
@@ -132,10 +183,10 @@ function Packaging.choosePublication(publications, chapter_key, opts)
     local best_any, best_any_idx
 
     for _, pub in ipairs(publications) do
-        if not pub.archived and type(pub.epub_path) == "string"
-            and (not exists_fn or exists_fn(pub.epub_path)) then
+        if not pub.archived and type(pub.epub_path) == "string" then
+            -- Check chapter membership in memory BEFORE touching the filesystem with exists_fn().
             local idx = spine_for(pub, chapter_key)
-            if idx then
+            if idx and (not exists_fn or exists_fn(pub.epub_path)) then
                 if not best_pref and ((pref_rend and pub.rend_id == pref_rend)
                     or (pref_rev and pub.revision == pref_rev)) then
                     best_pref, best_pref_idx = pub, idx

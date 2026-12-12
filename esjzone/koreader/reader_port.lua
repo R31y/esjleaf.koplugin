@@ -167,11 +167,32 @@ function ReaderPort:_scheduleInitialCapture(ui)
             pending_open[self.publication.epub_path] = nil
         end
         if jump_chapter and ui.toc and ui.rolling then
-            local toc = self:_ensureToc(ui)
-            local item = toc and toc[pending.chapter_index]
-            if item and item.xpointer then ui.rolling:onGotoXPointer(item.xpointer); self.last_xpointer = self:_xpointer(ui) end
+            local toc, valid = self:_ensureToc(ui)
+            local entry = self.publication and self.publication.entries and self.publication.entries[pending.chapter_index]
+            local item = valid and toc and toc[pending.chapter_index]
+            if entry and item and item.xpointer and item.title == entry.title then
+                if pending.start_at_end and toc[pending.chapter_index + 1] and toc[pending.chapter_index + 1].xpointer
+                    and ui.document and type(ui.document.getPageFromXPointer) == "function"
+                    and type(ui.rolling.onGotoPage) == "function" then
+                    local start_p = ui.document:getPageFromXPointer(item.xpointer)
+                    local next_p = ui.document:getPageFromXPointer(toc[pending.chapter_index + 1].xpointer)
+                    if start_p and next_p and next_p > start_p then
+                        ui.rolling:onGotoPage(next_p - 1)
+                    else
+                        ui.rolling:onGotoXPointer(item.xpointer)
+                    end
+                else
+                    ui.rolling:onGotoXPointer(item.xpointer)
+                end
+                self.last_xpointer = self:_xpointer(ui)
+                if pending.user_initiated then self:_queueCandidate(ui, self.last_xpointer) end
+            else
+                -- TOC failed verification (e.g. custom/handmade TOC): do not jump by ordinal or record intent.
+                self:_notice("目录结构已变更，无法自动定位到目标章节，请从目录选择。")
+            end
+        elseif pending and pending.user_initiated then
+            self:_queueCandidate(ui, self.last_xpointer)
         end
-        if pending and pending.user_initiated then self:_queueCandidate(ui, self.last_xpointer) end
     end
     self.capture_timer = capture
     -- ReaderRolling initializes its stable XPointer during ReaderReady.
@@ -441,6 +462,10 @@ function ReaderPort:suppressAutomaticNavigation(callback)
     self.generation = self.generation + 1
     local ok, result = pcall(callback)
     self.last_xpointer = self:_xpointer(self.ui)
+    -- Reset delivered-chapter baseline to the newly landed chapter without queueing an intent,
+    -- so returning to a previously read chapter (A -> accept B -> back to A) properly syncs A.
+    local pos = self.last_xpointer and self:_position(self.ui, self.last_xpointer) or nil
+    self.last_intent_chapter = pos and pos.chapter_key or nil
     self._last_saved = nil
     self.capture_pending = false
     self.suppressed = false

@@ -319,4 +319,118 @@ return function(t)
             t.ok(pub and idx and Epub.exists(pub.epub_path),"chapter "..i.." resolves to its slice")
         end
     end)
+
+    t.test("Real hex Epub.digest sizes drive XHTML byte slicing, multi-slice removal preserves slice pub_ids, and slice-count transitions reconcile obsolete slices",function()
+        serial=serial+1
+        local root=".work/test-slice-lifecycle/"..os.time().."-"..math.floor(os.clock()*1000000).."-"..serial
+        local store=require("spec.helpers.memory_store").new{root=root}
+        -- ~700 bytes per chapter -> hex length suffix has letters (e.g. 0x2c6), verifying base-16 decoding!
+        local payload=string.rep("A",680)
+        local client={chapter=function(_,entry)
+            return {xhtml="<p>"..entry.title.." "..payload.."</p>",asset_refs={},completeness="complete"}
+        end}
+        local reading=Reading.new{root=root,store=store,client=client}
+        local downloads=Download.new{store=store,reading=reading,account_key="synthetic",
+            limits={max_chapters=10,max_xhtml_bytes=1000,max_asset_bytes=1024*1024}}
+        local book={book_id="41",title="HexSlice"}
+        local entries={}
+        for i=1,4 do entries[i]={kind="chapter",chapter_key="/forum/41/"..i..".html",title="H"..i} end
+        local function run_job(j)
+            while j.state~="READY" do j=assert(downloads:step(j)); assert(downloads:commitStep(j)) end
+            return j
+        end
+        -- 1. Hex byte cap: 1 chapter fits (<1000 bytes), 2 chapters (~1400 bytes) exceed 1000 -> 2 slices!
+        local j_hex=run_job(assert(downloads:enqueue({book=book,entries={entries[1],entries[2]}},
+            {pub_kind="offline_book",pinned=true})))
+        t.eq(#j_hex.publications,2,"hex length suffix decoded in base 16 triggers byte slicing")
+
+        -- 2. Partial removal across 2 multi-chapter slices preserves distinct active slice pub_ids!
+        downloads.limits={max_chapters=2,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
+        local j_two=run_job(assert(downloads:enqueue({book=book,entries=entries},{pub_kind="offline_book",pinned=true})))
+        t.eq(#j_two.publications,2)
+        t.eq(#store:listPublications("41"),2,"obsolete hex slices reconciled atomically on offline_book update")
+        local plan=assert(downloads:prepareRemoval({["41"]={[entries[2].chapter_key]=true,[entries[4].chapter_key]=true}}))
+        t.ok(downloads:commitRemoval(plan))
+        local after_rm=store:listPublications("41")
+        t.eq(#after_rm,2)
+        t.ok(after_rm[1].is_active and after_rm[2].is_active,"both rebuilt slices stay active with distinct pub_ids")
+        t.ok(after_rm[1].pub_id~=after_rm[2].pub_id)
+        t.ok(reading:resolveChapter(book,entries[1].chapter_key))
+        t.ok(reading:resolveChapter(book,entries[3].chapter_key))
+
+        -- 3. Slice-count transition: 2 slices -> 1 unsliced EPUB -> 2 slices -> 0 leftover old slices!
+        local old_paths={after_rm[1].epub_path,after_rm[2].epub_path}
+        local j_one=run_job(assert(downloads:enqueue({book=book,entries={entries[1],entries[2]}},
+            {pub_kind="offline_book",pinned=true})))
+        t.eq(#j_one.publications,1)
+        t.eq(#store:listPublications("41"),1,"2->1 slice transition removes both old slices")
+        for _,op in ipairs(old_paths) do t.ok(not Epub.exists(op),"unannotated obsolete slice file unlinked") end
+        local unsliced_path=j_one.publication.epub_path
+        local j_back=run_job(assert(downloads:enqueue({book=book,entries=entries},
+            {pub_kind="offline_book",pinned=true})))
+        t.eq(#j_back.publications,2)
+        t.eq(#store:listPublications("41"),2,"1->2 slice transition replaces old unsliced EPUB")
+        t.ok(not Epub.exists(unsliced_path))
+
+        -- 4. Re-enqueueing a READY job whose EPUB file vanished creates a fresh job instead of stale READY.
+        os.remove(j_back.publications[1].epub_path)
+        local fresh_job=assert(downloads:enqueue({book=book,entries=entries},{pub_kind="offline_book",pinned=true}))
+        t.eq(fresh_job.state,"QUEUED","deleted result invalidates READY job deduplication")
+        t.ok(fresh_job.job_id~=j_back.job_id)
+    end)
+
+    t.test("Colliding volume_key with zero chapter overlap refuses destructive replacement; online chapter never satisfies offline book; failed slice cleans up earlier slices",function()
+        serial=serial+1
+        local root=".work/test-guards/"..os.time().."-"..math.floor(os.clock()*1000000).."-"..serial
+        local store=require("spec.helpers.memory_store").new{root=root}
+        local client={chapter=function(_,entry)
+            return {xhtml="<p>"..entry.title.."</p>",asset_refs={},completeness="complete"}
+        end}
+        local reading=Reading.new{root=root,store=store,client=client}
+        local downloads=Download.new{store=store,reading=reading,account_key="synthetic",
+            limits={max_chapters=1,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}}
+        local book={book_id="42",title="Guards"}
+        local c1={kind="chapter",chapter_key="/forum/42/1.html",title="C1"}
+        local c2={kind="chapter",chapter_key="/forum/42/2.html",title="C2"}
+        local c3={kind="chapter",chapter_key="/forum/42/3.html",title="C3"}
+        local function run_job(j)
+            while j.state~="READY" do j=assert(downloads:step(j)); assert(downloads:commitStep(j)) end
+            return j
+        end
+        -- 1. Online single-chapter EPUB must NOT be reused as an offline_book download.
+        local online=assert(reading:prepare(book,{c1},{pub_kind="online_chapter",pinned=false}))
+        local j_book=run_job(assert(downloads:enqueue({book=book,entries={c1}},{pub_kind="offline_book",pinned=true})))
+        t.ok(j_book.publication.epub_path~=online.epub_path and j_book.publication.kind=="offline_book"
+            and j_book.publication.pinned==true,"offline_book builds its own pinned EPUB distinct from online_chapter")
+
+        -- 2. Zero-overlap volume with colliding positional volume_key must NOT delete the unrelated volume.
+        downloads.limits={max_chapters=10,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
+        local jv1=run_job(assert(downloads:enqueue({book=book,entries={c2}},
+            {pub_kind="offline_volume",volume_key="volume-1",volume_title="原卷一",pinned=true})))
+        local v1_path=jv1.publication.epub_path
+        local jv_new=run_job(assert(downloads:enqueue({book=book,entries={c3}},
+            {pub_kind="offline_volume",volume_key="volume-1",volume_title="插入新卷",pinned=true})))
+        t.ok(Epub.exists(v1_path),"unrelated volume with colliding volume_key is preserved")
+        t.ok(Epub.exists(jv_new.publication.epub_path))
+
+        -- 3. Failed second slice cleans up the newly created first slice file.
+        downloads.limits={max_chapters=1,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
+        local j_fail=assert(downloads:enqueue({book={book_id="43",title="FailSlice"},entries={c1,c2}},
+            {pub_kind="offline_book",pinned=true}))
+        j_fail=assert(downloads:step(j_fail)); assert(downloads:commitStep(j_fail))
+        j_fail=assert(downloads:step(j_fail)); assert(downloads:commitStep(j_fail))
+        local slice1_path
+        local build_n,real_build=0,reading.epub.build
+        reading.epub={build=function(opts)
+            build_n=build_n+1
+            if build_n==2 then return nil,{code="DISK_FULL",message="full"} end
+            local p,e=real_build(opts)
+            if p then slice1_path=p.epub_path end
+            return p,e
+        end}
+        local stepped=assert(downloads:step(j_fail))
+        reading.epub=Epub
+        t.eq(stepped.state,"FAILED"); t.eq(stepped.last_error,"DISK_FULL")
+        t.ok(slice1_path and not Epub.exists(slice1_path),"newly built earlier slice cleaned up on failure")
+    end)
 end

@@ -109,7 +109,10 @@ function SqlStore:_call(name, ...)
     end
     if results[2] == nil and results[3] ~= nil then return translate(results[3]) end
     if PUB_MUTATORS[name] and results[2] then
-        self._pub_gen = (self._pub_gen or 0) + 1
+        -- Intermediate download steps pass nil publication; bump only when publications actually changed.
+        if name ~= "commitJobStep" or select(3, ...) ~= nil then
+            self._pub_gen = (self._pub_gen or 0) + 1
+        end
     end
     return unpack(results, 2, table.maxn(results))
 end
