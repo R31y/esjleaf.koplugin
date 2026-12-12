@@ -27,7 +27,7 @@ function Rows:invalidateRows()
     self._page_key = nil
 end
 function Rows:pageCount() return math.max(1, #(self.pages or {})) end
-function Rows:_row(item, inner)
+function Rows:_row(item, inner, body_lines)
     if item.section then
         return FrameContainer:new{padding=0, padding_top=K.px(12), padding_bottom=K.px(4), margin=0, bordersize=0,
             K.text(item.text, {size=13, bold=true, color=K.MUTED, width=inner})}
@@ -40,7 +40,7 @@ function Rows:_row(item, inner)
     end
     if item.expand_callback then return self:_expandableRow(item,inner) end
     if item.remove_callback then return self:_removableRow(item,inner) end
-    if item.body then return self:_bodyRow(item, inner) end
+    if item.body then return self:_bodyRow(item, inner, body_lines) end
     local value_w = item.value and math.min(K.px(170), math.floor(inner * 0.4)) or 0
     local box = item.check ~= nil and K.checkbox(item.check) or nil
     local box_w = box and box:getSize().w + K.px(14) or 0
@@ -92,19 +92,20 @@ function Rows:_expandableRow(item,inner)
     return cell
 end
 -- Long-text row (comments): title and trailing value share the first line.
-function Rows:_bodyRow(item, inner)
+function Rows:_bodyRow(item, inner, lines)
     local head_h = K.px(30)
     local head = OverlapGroup:new{dimen=Geom:new{w=inner, h=head_h}, allow_mirroring=false,
         LeftContainer:new{dimen=Geom:new{w=inner, h=head_h}, K.text(item.text, {size=16, bold=true, width=math.floor(inner * 0.5)})},
         RightContainer:new{dimen=Geom:new{w=inner, h=head_h}, K.text(item.value or "", {size=12, color=K.MUTED, width=math.floor(inner * 0.5)})}}
     local cell = VerticalGroup:new{align="left", K.vspace(K.px(6)), head,
-        K.box(item.body, {width=inner, size=15, lines=item.body_lines or 8}), K.vspace(K.px(8)), K.rule(inner)}
+        K.box(item.body, {width=inner, size=15, lines=lines or item.body_lines or 8}), K.vspace(K.px(8)), K.rule(inner)}
     if not item.callback then return cell end
     return K.tap(cell, function() if not self.closed then item.callback() end end)
 end
-function Rows:_build(item, inner)
+-- `lines` caps a comment body so that the row fits the viewport (see _paginate).
+function Rows:_build(item, inner, lines)
     local indent = item.indent and K.px(32) or 0
-    local widget = self:_row(item, inner - indent)
+    local widget = self:_row(item, inner - indent, lines)
     if indent > 0 then widget = FrameContainer:new{padding=0, padding_left=indent, margin=0, bordersize=0, widget} end
     return widget
 end
@@ -115,7 +116,7 @@ end
 -- Keys include the effective scale (K.px(1000)) as well as the width: KOReader's scale depends
 -- on both screen dimensions, so a resize can change row heights at an unchanged inner width.
 local Screen = require("device").screen
-local templates = {}
+local templates, templates_geometry = {}, nil
 local body_heights = setmetatable({}, {__mode="k"})
 -- Exact screen geometry plus the scale proxy: KOReader's DPI-adjusted rounding can change a
 -- row height between two adjacent window sizes that share every rounded scale value.
@@ -129,9 +130,13 @@ local function template_key(item, inner)
     return table.concat({kind, inner, geometry(), item.indent and 1 or 0, item.size or 17,
         (item.subtitle and item.subtitle ~= "") and 1 or 0}, ":")
 end
-function Rows:_height(item, inner)
+function Rows:_height(item, inner, lines)
     local key = template_key(item, inner)
     if key then
+        -- Keep templates for the current geometry only (window resizes would otherwise
+        -- accumulate entries for every size).
+        local g = geometry()
+        if templates_geometry ~= g then templates, templates_geometry = {}, g end
         local h = templates[key]
         if not h then
             local sample = {}
@@ -147,12 +152,28 @@ function Rows:_height(item, inner)
     end
     local scale = geometry()
     local cache = body_heights[item]
-    if cache and cache.inner == inner and cache.scale == scale and cache.body == item.body then return cache.h end
-    local widget = self:_build(item, inner)
+    if cache and cache.inner == inner and cache.scale == scale and cache.body == item.body
+        and cache.lines == lines then return cache.h end
+    local widget = self:_build(item, inner, lines)
     local h = widget:getSize().h
     widget:free()
-    body_heights[item] = {inner=inner, scale=scale, body=item.body, h=h}
+    body_heights[item] = {inner=inner, scale=scale, body=item.body, lines=lines, h=h}
     return h
+end
+
+-- A row taller than the whole viewport would overlap the pager and steal its taps (KOReader
+-- does not clip child gesture regions). Comment bodies are shortened until the row fits;
+-- other kinds are a single line and always fit.
+function Rows:_fit(item, inner, height)
+    local h = self:_height(item, inner)
+    if h <= height or not item.body then return h, nil end
+    local lines = (item.body_lines or 8) - 1
+    while lines > 1 do
+        h = self:_height(item, inner, lines)
+        if h <= height then return h, lines end
+        lines = lines - 1
+    end
+    return self:_height(item, inner, 1), 1
 end
 
 -- Split rows into pages by height. Pages hold lightweight entries {item, index, h}; only the
@@ -164,6 +185,7 @@ function Rows:_paginate(inner, height)
         return
     end
     self._page_key, self._paged_rows, self._paged_card = key, self.rows, self.card
+    self._paged_geometry = geometry()
     self.pages = {}
     self._entry_of, self._page_of = {}, {}
     self._rendered_page = nil
@@ -175,9 +197,9 @@ function Rows:_paginate(inner, height)
         head:free()
     end
     for index, item in ipairs(self.rows) do
-        local h = self:_height(item, inner)
+        local h, lines = self:_fit(item, inner, height)
         if #current > 0 and used + h > height then self.pages[#self.pages+1] = current; current, used = {}, 0 end
-        local entry = {item=item, index=index, h=h, tappable=item.callback ~= nil and not item.section}
+        local entry = {item=item, index=index, h=h, lines=lines, tappable=item.callback ~= nil and not item.section}
         current[#current+1] = entry
         self._entry_of[index], self._page_of[index] = entry, #self.pages + 1
         used = used + h
@@ -202,7 +224,7 @@ function Rows:renderBody(width, height)
     self._rendered_page = self.page
     local group = VerticalGroup:new{align="left"}
     for _, entry in ipairs(self.pages[self.page]) do
-        entry.widget = entry.head and self.card(inner) or self:_build(entry.item, inner)
+        entry.widget = entry.head and self.card(inner) or self:_build(entry.item, inner, entry.lines)
         group[#group+1] = entry.widget
         if entry.tappable then self.layout[#self.layout+1] = entry.widget.focus_widgets or {entry.widget} end
     end
@@ -214,11 +236,13 @@ end
 -- that row is rebuilt and repainted (e.g. a checkbox); otherwise the viewport is rebuilt.
 function Rows:replaceRow(index, item)
     if self.closed then return end
-    local old_item = self.rows[index]
     self.rows[index] = item
     local inner = self._inner
-    local same = inner and old_item and self:_height(item, inner) == self:_height(old_item, inner)
     local entry = self._entry_of and self._entry_of[index]
+    -- Compare with the height the row was paginated with, under the geometry it was paginated
+    -- for: a live DPI change must repaginate rather than repaint the old rectangle.
+    local same = inner and entry and self._paged_geometry == geometry()
+        and self:_height(item, inner, entry.lines) == entry.h
     if not same or not entry then
         self._rows_rev = (self._rows_rev or 0) + 1
         return self:refreshBody()
@@ -231,7 +255,7 @@ function Rows:replaceRow(index, item)
     if not position then return end
     local old = entry.widget
     local d = old.dimen
-    local widget = self:_build(item, inner)
+    local widget = self:_build(item, inner, entry.lines)
     entry.widget = widget
     self._group[position] = widget
     self._group:resetLayout()

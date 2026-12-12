@@ -198,6 +198,29 @@ hview:rebuild()
 hview:close(); paint()
 print("PASS row height caches follow the effective screen scale")
 
+-- 7. A comment taller than the viewport is shortened so it never overlaps the pager: a real tap
+-- on 下一页 turns the page instead of opening the reply dialog.
+local Event = require("ui/event")
+local long = string.rep("这是一条非常长的评论正文，用来撑满整块内容区域并越过翻页按钮。", 80)
+local replies = 0
+local cview = Rows:new{title = "评论", back = true, rows = {
+    {text = "甲", value = "1 小时前", body = long, body_lines = 60, callback = function() replies = replies + 1 end},
+    {text = "乙", value = "2 小时前", body = "短评论", callback = function() replies = replies + 1 end}}}
+UIManager:show(cview); paint()
+assert(#cview.pages == 2, "the long comment must fill page 1 alone")
+local first = cview.pages[1][1]
+assert(first.lines and first.lines < 60, "the long comment was not shortened")
+assert(first.widget:getSize().h == first.h and first.h <= cview._body_h, "comment row overflows the viewport")
+local nb = cview.next_button.dimen
+local tap_y = nb.y + math.floor(nb.h / 3)
+UIManager:sendEvent(Event:new("Gesture", {ges = "tap", pos = require("ui/geometry"):new{x = nb.x + math.floor(nb.w / 2), y = tap_y, w = 0, h = 0},
+    time = require("ui/time").now()}))
+paint()
+assert(replies == 0, "a tap on 下一页 opened the comment reply")
+assert(cview.page == 2, "a tap on 下一页 did not turn the page")
+cview:close(); paint()
+print("PASS long comments are shortened to the viewport; the pager keeps its taps")
+
 TextWidget.new = orig_text
 UIManager.setDirty = orig_dirty
 print("PASS ui-foundation")

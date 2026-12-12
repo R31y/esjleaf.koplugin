@@ -18,6 +18,12 @@ return function(t)
         t.eq(Messages.text(nil), "操作失败，请重试")
         t.eq(Messages.text({code = "WRITE_UNVERIFIED", message = "favorite write unverified"}),
             "网站收藏写入尚未验证，暂不能在这里修改收藏")
+        -- Every user-reachable code has its own Simplified Chinese text (never the generic one).
+        for _, code in ipairs({"UNSUPPORTED_FONT", "ASSET_FAILED", "INVALID_ASSET", "STORAGE_CORRUPT", "CACHE_CORRUPT",
+            "UNSAFE_ASSET_URL", "SESSION_INVALID", "STORAGE_DURABILITY", "AUTH_REJECTED", "COMMENT_REJECTED"}) do
+            local text = Messages.text({code = code, message = "raw server text"})
+            t.ok(text ~= "操作失败，请重试" and not text:find("raw"), code .. " has no dedicated message")
+        end
         t.eq(Messages.text("stack traceback: x.lua:1"), "操作失败，请重试")
         t.ok(Messages.retryable({code = "TIMEOUT"}) and not Messages.retryable({code = "NOT_FOUND"}))
         t.ok(Messages.retryable({code = "NOT_FOUND", retryable = true}))
