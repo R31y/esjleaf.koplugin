@@ -1,0 +1,135 @@
+-- Stage 5.1 UI foundation: persistent chrome, O(visible) list pages, in-place selection,
+-- dithering only for pages with real cover images, and the solid primary button.
+-- Synthetic fixtures, real native KOReader widgets, no network.
+-- luacheck: globals G_defaults G_reader_settings
+require("setupkoenv")
+local root = assert(os.getenv("ESJ_SOURCE_DIR"))
+local evidence = assert(os.getenv("ESJ_EVIDENCE_DIR"))
+package.path = root .. "/?.lua;" .. package.path
+G_defaults = require("luadefaults"):open()
+G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
+G_reader_settings:saveSetting("language", "zh_CN")
+require("gettext").changeLang("zh_CN")
+local Device = require("device")
+require("document/canvascontext"):init(Device)
+require("ui/bidi").setup("zh_CN")
+local UIManager = require("ui/uimanager")
+local TextWidget = require("ui/widget/textwidget")
+local BB = require("ffi/blitbuffer")
+local K = require("esjzone.ui.kit")
+local Rows = require("esjzone.ui.rows")
+local Library = require("esjzone.ui.library")
+local Screens = require("esjzone.ui.screens")
+
+local W, H = Device.screen:getWidth(), Device.screen:getHeight()
+local counts = {text = 0}
+local dirty = {}
+local orig_text = TextWidget.new
+TextWidget.new = function(...) counts.text = counts.text + 1; return orig_text(...) end
+local orig_dirty = UIManager.setDirty
+UIManager.setDirty = function(mgr, widget, refresh, region, dither)
+    local dithered = dither == true or (dither == nil and type(widget) == "table" and widget.dithered == true)
+    dirty[#dirty + 1] = {widget = widget, region = region, dither = dithered}
+    return orig_dirty(mgr, widget, refresh, region, dither)
+end
+local function reset() counts.text = 0; dirty = {} end
+local function paint() UIManager:forceRePaint() end
+local function is_full(region)
+    if type(region) == "function" then return false end
+    return not region or region.w * region.h >= W * H * 0.9
+end
+-- Every repaint is a region below the header (the chrome is not repainted), never dithered.
+local function no_full_or_dither(what, top_h)
+    assert(#dirty > 0, what .. ": nothing repainted")
+    for _, d in ipairs(dirty) do
+        assert(not d.dither, what .. ": text-only change requested dithering")
+        assert(type(d.region) == "table" and d.region.y, what .. ": whole-window repaint")
+        if top_h then assert(d.region.y >= top_h, what .. ": repaint includes the header") end
+        assert(not (d.region.y == 0 and is_full(d.region)), what .. ": full-screen repaint")
+    end
+end
+
+-- 1. A 500-row list builds only the current page; a page turn keeps the chrome.
+local rows = {}
+for i = 1, 500 do
+    rows[i] = {text = "第 " .. i .. " 话 原生控件目录性能", value = i <= 50 and "已下载" or nil, callback = function() end}
+end
+reset()
+local view = Rows:new{title = "目录", caption = "500 章", back = true, rows = rows}
+UIManager:show(view); paint()
+local per_page = #view.pages[1]
+assert(per_page > 3 and #view.pages >= 500 / per_page, "pagination")
+assert(counts.text <= per_page * 2 + 40, "mount built more than one page of rows: " .. counts.text)
+assert(view.dithered == false, "a text page must not dither")
+local generation, title = view.render_generation, view.title_widget
+reset()
+view:onNextPage(); paint()
+assert(view.page == 2)
+assert(view.render_generation == generation and view.title_widget == title, "a page turn rebuilt the chrome")
+assert(counts.text <= per_page * 2 + 2, "a page turn built more than one page: " .. counts.text .. " for " .. per_page)
+no_full_or_dither("page turn", view._top_h)
+for p, page in ipairs(view.pages) do
+    for _, entry in ipairs(page) do
+        assert((p == view.page) == (entry.widget ~= nil), "row widgets exist outside the current page")
+    end
+end
+assert(view.pager_label.text == "2 / " .. #view.pages, "pager label updated in place")
+print(string.format("METRIC %dx%d rows_per_page=%d page_turn_text_widgets=%d", W, H, per_page, counts.text))
+view:close(); paint()
+print("PASS 500-row list: mount and page turns build one page, chrome kept, body-only repaint without dither")
+
+-- 2. A checkbox tap rebuilds only its row and updates the chrome in place.
+local items = {}
+for i = 1, 500 do items[i] = {text = "第 " .. i .. " 话", entry = {chapter_key = "/forum/1/" .. i .. ".html"}} end
+local screens = Screens.new{app = {}}
+local chosen
+local pick = screens:pick("选择章节", items, function(n) return "下载 " .. n .. " 章" end, function(list) chosen = list end)
+paint()
+assert(pick.footer_button.enabled == false and pick.footer_button.label_widget.fgcolor == K.MUTED,
+    "an empty selection disables the primary button")
+generation = pick.render_generation
+local body_generation = pick.body_generation
+local caption_widget, footer = pick.caption_widget, pick.footer_button
+reset()
+pick.rows[1].callback(); paint()
+assert(pick.render_generation == generation and pick.body_generation == body_generation, "toggle rebuilt the page")
+assert(pick.rows[1].check == true and pick.pages[1][1].widget ~= nil, "row 1 checked in place")
+assert(counts.text <= 4, "toggle created " .. counts.text .. " text widgets")
+print(string.format("METRIC %dx%d checkbox_toggle_text_widgets=%d repaints=%d", W, H, counts.text, #dirty))
+no_full_or_dither("checkbox toggle")
+assert(pick.caption_widget == caption_widget and pick.caption_widget.text == "已选 1 / 500", "caption in place")
+assert(pick.footer_button == footer and footer.text == "下载 1 章" and footer.enabled, "footer in place")
+assert(footer.label_widget.fgcolor == K.WHITE and footer.frame.background == K.BLACK, "primary button is white on black")
+pick.rows[1].callback(); paint()
+assert(footer.enabled == false and footer.text == "请选择", "deselecting disables the footer")
+-- Select all repaints only the viewport and chrome.
+generation = pick.render_generation
+reset()
+pick.action_buttons.select_all.callback(); paint()
+assert(pick.render_generation == generation, "select all rebuilt the chrome")
+assert(pick.action_buttons.select_all.text == "取消全选" and footer.text == "下载 500 章")
+for _, entry in ipairs(pick.pages[pick.page]) do assert(entry.item.check == true) end
+no_full_or_dither("select all", nil)
+footer.callback(); paint()
+assert(#chosen == 500, "confirm returns the selection")
+print("PASS picker: checkbox and select-all update in place; primary button white on black, dimmed when empty")
+
+-- 3. Only pages that show real cover images dither.
+K.setCoverLoader(function(token) if token == "img" then local bb = BB.new(30, 45, BB.TYPE_BB8); bb:fill(BB.COLOR_BLACK); return bb end end)
+local books = {}
+for i = 1, 24 do books[i] = {book_id = tostring(i), title = "书 " .. i, img = i <= 12} end
+local lib = Library:new{title = "书架", books = books, cover_path = function(b) return b.img and "img" or nil end}
+UIManager:show(lib); paint()
+assert(lib.dithered == true, "a page with cover images dithers")
+reset()
+lib:onNextPage(); paint()
+assert(lib.page == 2 and lib.dithered == false, "a page with only jackets does not dither")
+for _, d in ipairs(dirty) do assert(not d.dither, "jacket page requested dithering") end
+lib:onPrevPage(); paint()
+assert(lib.dithered == true)
+lib:close(); paint()
+print("PASS dithering follows the visible page: images dither, jackets and text never do")
+
+TextWidget.new = orig_text
+UIManager.setDirty = orig_dirty
+print("PASS ui-foundation")

@@ -71,8 +71,7 @@ function Screens:info(text)
     self:showWindow(InfoMessage:new{text=text})
 end
 function Screens:error(err)
-    err=err or {code="UNKNOWN",message="操作失败"}
-    self:info(err.message or err.user_message or "操作失败")
+    self:info(require("esjzone.ui.messages").text(err or {code="UNKNOWN"}))
 end
 function Screens:task(fn,on_done)
     Trapper:wrap(function()
@@ -968,6 +967,12 @@ function Screens:pickDownloads(books,on_confirm)
         groups[#groups+1]={book=book,chapters=chapters}; selected[tostring(book.book_id)]={}
     end
     local view,update
+    -- Selection changes repaint the list viewport and the chrome in place (no shell rebuild).
+    local function apply()
+        update()
+        view:invalidateRows(); view:refreshBody()
+        view:setCaption(view.caption); view:setActionText("select_all",view.actions[1].text); view:setFooter(view.footer)
+    end
     update=function()
         local rows,total,count={ },0,0
         for _,group in ipairs(groups) do
@@ -979,23 +984,23 @@ function Screens:pickDownloads(books,on_confirm)
                 check=n==#group.chapters and n>0 or n>0 and "partial" or false,expanded=expanded[id],
                 callback=function()
                     for _,chapter in ipairs(group.chapters) do choices[chapter.chapter_key]=n~=#group.chapters or nil end
-                    update(); view:refresh()
+                    apply()
                 end,
-                expand_callback=function() expanded[id]=not expanded[id]; update(); view:refresh() end}
+                expand_callback=function() expanded[id]=not expanded[id]; apply() end}
             if expanded[id] then
                 for _,chapter in ipairs(group.chapters) do
                     local key=chapter.chapter_key
                     rows[#rows+1]={text=chapter.title or key,check=choices[key]==true,indent=true,
-                        callback=function() choices[key]=not choices[key] or nil; update(); view:refresh() end}
+                        callback=function() choices[key]=not choices[key] or nil; apply() end}
                 end
             end
         end
         view.rows=rows; view.caption="已选 "..count.." / "..total.." 章"
-        view.actions={{text=count==total and "取消全选" or "全选",callback=function()
+        view.actions={{key="select_all",text=count==total and "取消全选" or "全选",alt_text="取消全选",callback=function()
             for _,group in ipairs(groups) do
                 for _,chapter in ipairs(group.chapters) do selected[tostring(group.book.book_id)][chapter.chapter_key]=count~=total or nil end
             end
-            update(); view:refresh()
+            apply()
         end}}
         view.footer={text=count>0 and "删除 "..count.." 章" or "请选择要删除的章节",enabled=count>0,callback=function()
             if count>0 then on_confirm(require("esjzone.domain.util").copy(selected),count,view) end
@@ -1005,40 +1010,48 @@ function Screens:pickDownloads(books,on_confirm)
     update(); view:refresh(); self:showWindow(view)
     return view
 end
+-- Multi-select list: a checkbox tap rebuilds and repaints only its own row, the caption,
+-- the select-all action and the footer button.
 function Screens:pick(title,items,label,on_confirm)
     local selected,count,total={},0,0
     for _,item in ipairs(items) do if not item.section and not item.disabled then total=total+1 end end
-    local view
-    local function update()
-        local rows={}
-        for n,item in ipairs(items) do
-            if item.section then rows[#rows+1]={section=true,text=item.text}
-            elseif item.disabled then rows[#rows+1]={text=item.text,value=item.disabled}
-            else
-                rows[#rows+1]={text=item.text,subtitle=item.subtitle,check=selected[n]==true,callback=function()
-                    selected[n]=not selected[n] or nil
-                    count=count+(selected[n] and 1 or -1)
-                    update(); view:refresh()
-                end}
-            end
-        end
-        local all=count==total
-        view.rows=rows
-        view.caption="已选 "..count.." / "..total
-        view.actions={{text=all and "取消全选" or "全选",callback=function()
-            for n,item in ipairs(items) do if not item.section and not item.disabled then selected[n]=not all or nil end end
-            count=all and 0 or total
-            update(); view:refresh()
-        end}}
-        view.footer={text=count>0 and label(count) or "请选择",enabled=count>0,callback=function()
+    local view,row_for
+    local function footer()
+        return {text=count>0 and label(count) or "请选择",enabled=count>0,callback=function()
             local chosen={}
             for n,item in ipairs(items) do if selected[n] then chosen[#chosen+1]=item end end
             view:close()
             on_confirm(chosen)
         end}
     end
-    view=require("esjzone.ui.rows"):new{title=title,back=true,rows={},footer={text="",callback=function() end}}
-    update(); view:refresh()
+    local function caption() return "已选 "..count.." / "..total end
+    local function all_label() return count==total and total>0 and "取消全选" or "全选" end
+    local function update_chrome()
+        view:setCaption(caption()); view:setActionText("select_all",all_label()); view:setFooter(footer())
+    end
+    row_for=function(n,item)
+        if item.section then return {section=true,text=item.text} end
+        if item.disabled then return {text=item.text,value=item.disabled} end
+        return {text=item.text,subtitle=item.subtitle,check=selected[n]==true,callback=function()
+            selected[n]=not selected[n] or nil
+            count=count+(selected[n] and 1 or -1)
+            view:replaceRow(n,row_for(n,item))
+            update_chrome()
+        end}
+    end
+    local function all_rows()
+        local rows={}
+        for n,item in ipairs(items) do rows[n]=row_for(n,item) end
+        return rows
+    end
+    view=require("esjzone.ui.rows"):new{title=title,back=true,rows=all_rows(),caption=caption(),footer=footer(),
+        actions={{key="select_all",text=all_label(),alt_text="取消全选",callback=function()
+            local all=count==total
+            for n,item in ipairs(items) do if not item.section and not item.disabled then selected[n]=not all or nil end end
+            count=all and 0 or total
+            view.rows=all_rows(); view:invalidateRows(); view:refreshBody()
+            update_chrome()
+        end}}}
     self:showWindow(view)
     return view
 end

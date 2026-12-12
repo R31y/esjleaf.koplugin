@@ -122,7 +122,7 @@ function Detail:setCover(path)
     -- An unchanged token is redrawn only while the slot still shows the jacket.
     if self.closed or (path == self.cover_path and (not path or (self.cover_slot and self.cover_slot:isLoaded()))) then return end
     self.cover_path = path
-    self:refresh()
+    self:refreshBody()
 end
 -- Close a stale geometry instead of leaving an inaccessible overlay on rotate.
 function Detail:onScreenResize() self:close(); return true end

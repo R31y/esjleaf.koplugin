@@ -1,6 +1,10 @@
--- Full-screen page frame: header, filter chips, paginated body, pager, bottom
--- navigation. Subclasses implement renderBody(width, height) and pageCount().
--- Rendering never performs network work.
+-- Full-screen page frame: header, filter chips, paginated body, pager, bottom navigation.
+-- Subclasses implement renderBody(width, height) and pageCount(). Rendering never performs
+-- network work.
+--
+-- The chrome (header, chips, navigation/footer) is built once by rebuild(). A page turn or a
+-- data update calls refreshBody(), which replaces only the viewport and updates the pager in
+-- place, then repaints just that rectangle. Pages dither only while they show cover images.
 -- luacheck: globals G_defaults
 local Button = require("ui/widget/button")
 local CenterContainer = require("ui/widget/container/centercontainer")
@@ -17,9 +21,10 @@ local TopContainer = require("ui/widget/container/topcontainer")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local K = require("esjzone.ui.kit")
+local T = require("esjzone.ui.tokens")
 local Screen = Device.screen
 
-local Shell = FocusManager:extend{covers_fullscreen=true, dithered=true, name="esjzone_shell", page=1}
+local Shell = FocusManager:extend{covers_fullscreen=true, dithered=false, name="esjzone_shell", page=1}
 function Shell:init()
     self.page = self.page or 1
     self.closed = false
@@ -35,28 +40,36 @@ function Shell:_button(label, width, height, callback, o)
         show_parent=self, callback=function() if not self.closed and callback then callback() end end}
 end
 function Shell:_header(width)
-    local margin = K.px(18)
+    local margin = K.px(T.MARGIN)
     local inner = width - 2 * margin
+    local hit = K.px(T.HIT)
     local actions = HorizontalGroup:new{}
     local focus = {}
+    self.action_buttons = {}
     for _, action in ipairs(self.actions or {}) do
         local size = action.size or 16
         local label_w = K.text(action.text, {size=size}):getSize().w
-        local button = self:_button(action.text, math.max(K.px(56), label_w + K.px(20)), K.px(40), action.callback, {size=size})
+        local alt_w = action.alt_text and K.text(action.alt_text, {size=size}):getSize().w or 0
+        local button = self:_button(action.text, math.max(hit, math.max(label_w, alt_w) + K.px(20)), hit,
+            action.callback, {size=size})
         button.action_key = action.key
+        if action.key then self.action_buttons[action.key] = button end
         actions[#actions+1] = button; focus[#focus+1] = button
     end
     local back
     if self.back then
-        back = self:_button("‹", K.px(36), K.px(40), function() self:close() end, {size=26})
+        back = self:_button("‹", hit, hit, function() self:close() end, {size=26})
         table.insert(focus, 1, back)
     end
     local title_width = inner - actions:getSize().w - (back and back:getSize().w or 0)
-    local titles = VerticalGroup:new{align="left",
-        K.text(self.title or "ESJReader", {size=24, bold=true, title=true, width=title_width})}
+    self.title_widget = K.text(self.title or "ESJReader", {size=T.FONT.title, bold=true, title=true, width=title_width})
+    local titles = VerticalGroup:new{align="left", self.title_widget}
+    self.caption_widget = nil
     if self.caption and self.caption ~= "" then
-        titles[#titles+1] = K.text(self.caption, {size=13, color=K.MUTED, width=title_width})
+        self.caption_widget = K.text(self.caption, {size=T.FONT.meta, color=K.MUTED, width=title_width})
+        titles[#titles+1] = self.caption_widget
     end
+    self._caption_width = title_width
     local left = HorizontalGroup:new{align="center"}
     if back then left[#left+1] = back end
     left[#left+1] = titles
@@ -71,7 +84,7 @@ function Shell:_header(width)
         end
     end
     left:resetLayout()
-    local height = math.max(K.px(52), titles:getSize().h + K.px(10))
+    local height = math.max(K.px(56), titles:getSize().h + K.px(10))
     if #focus > 0 then self.layout[#self.layout+1] = focus end
     return FrameContainer:new{padding=0, padding_left=margin, padding_right=margin, margin=0, bordersize=0,
         OverlapGroup:new{dimen=Geom:new{w=inner, h=height}, allow_mirroring=false,
@@ -80,7 +93,7 @@ function Shell:_header(width)
 end
 -- Chips flow into as many lines as needed.
 function Shell:_chips(width)
-    local margin, gap = K.px(18), K.px(6)
+    local margin, gap = K.px(T.MARGIN), K.px(6)
     if self.inline_chips then return nil end
     local group = VerticalGroup:new{align="left"}
     for _, row in ipairs(self.chip_rows or {}) do
@@ -115,26 +128,52 @@ function Shell:_chips(width)
     if #group == 0 then return nil end
     return FrameContainer:new{padding=0, padding_left=margin, padding_top=K.px(2), margin=0, bordersize=0, group}
 end
+function Shell:_hasPager()
+    return not self.no_pager and (self:pageCount() > 1 or self.on_next ~= nil)
+end
+function Shell:_pagerLabel()
+    local pages = self:pageCount()
+    local total = self.total_books and math.max(pages, math.ceil(self.total_books / (self.page_size or 1)))
+    return self.page .. " / " .. (total or (pages .. (self.on_next and "+" or "")))
+end
 function Shell:_pager(width)
     local pages = self:pageCount()
-    if pages <= 1 and not self.on_next then return nil end
-    local h, side = K.px(34), K.px(90)
+    local h, side = K.px(T.HIT), K.px(96)
     self.prev_button = self:_button("‹ 上一页", side, h, function() self:onPrevPage() end,
-        {size=14, enabled=self.page > 1})
+        {size=T.FONT.small, enabled=self.page > 1})
     self.next_button = self:_button("下一页 ›", side, h, function() self:onNextPage() end,
-        {size=14, enabled=self.page < pages or self.on_next ~= nil})
-    local total = self.total_books and math.max(pages, math.ceil(self.total_books / (self.page_size or 1)))
-    local label = self.page .. " / " .. (total or (pages .. (self.on_next and "+" or "")))
-    self.layout[#self.layout+1] = {self.prev_button, self.next_button}
+        {size=T.FONT.small, enabled=self.page < pages or self.on_next ~= nil})
+    self.pager_label = K.text(self:_pagerLabel(), {size=T.FONT.small, color=K.MUTED})
     return HorizontalGroup:new{align="center", self.prev_button,
-        CenterContainer:new{dimen=Geom:new{w=width - 2 * side, h=h}, K.text(label, {size=13, color=K.MUTED})},
+        CenterContainer:new{dimen=Geom:new{w=width - 2 * side, h=h}, self.pager_label},
         self.next_button}
+end
+-- Update the pager in place; returns false when its presence changed (the caller rebuilds it).
+function Shell:_updatePager(width)
+    local slot = self._pager_slot
+    if not slot then return false end
+    local wanted = self:_hasPager()
+    if wanted and self.pager_label and slot[1] and slot[1] ~= self._pager_blank then
+        self.pager_label:setText(self:_pagerLabel())
+        self.prev_button:enableDisable(self.page > 1)
+        self.next_button:enableDisable(self.page < self:pageCount() or self.on_next ~= nil)
+        return true
+    end
+    local previous = slot[1]
+    if wanted then
+        slot[1] = self:_pager(width)
+    else
+        self.prev_button, self.next_button, self.pager_label = nil, nil, nil
+        slot[1] = self._pager_blank
+    end
+    if previous and previous ~= slot[1] and previous ~= self._pager_blank then previous:free() end
+    return true
 end
 function Shell:_nav(width)
     local items = self.nav and self.nav.items
     if not items or #items == 0 then return nil end
     local row, focus = HorizontalGroup:new{}, {}
-    local h = K.px(52)
+    local h = K.px(T.HIT_PRIMARY)
     for n, item in ipairs(items) do
         local w = n == #items and width - math.floor(width / #items) * (#items - 1) or math.floor(width / #items)
         local active = item.key == self.nav.active
@@ -151,15 +190,30 @@ end
 function Shell:_footer(width)
     local footer = self.footer
     if not footer then return nil end
-    local margin = K.px(18)
-    local button = Button:new{text=footer.text, width=width - 2 * margin - 2 * K.px(2), height=K.px(42), radius=K.px(21),
-        bordersize=K.px(2), text_font_size=18, text_font_bold=true, enabled=footer.enabled ~= false,
-        show_parent=self, callback=function() if not self.closed then footer.callback() end end}
+    local margin = K.px(T.MARGIN)
+    local button = K.primaryButton{text=footer.text, width=width - 2 * margin, height=K.px(T.HIT_PRIMARY),
+        enabled=footer.enabled ~= false, show_parent=self,
+        callback=function() if not self.closed and self.footer and self.footer.callback then self.footer.callback() end end}
     self.footer_button = button
     self.nav_buttons = {button}
     return VerticalGroup:new{align="center", K.rule(width),
         CenterContainer:new{dimen=Geom:new{w=width, h=button:getSize().h + K.px(16)}, button}}
 end
+
+-- Whether the current page shows at least one real cover image (only those pages dither).
+function Shell:_showsImages()
+    for _, entry in ipairs(self.cover_widgets or {}) do
+        if entry.widget and entry.widget.isLoaded and entry.widget:isLoaded() then return true end
+    end
+    return self.cover_slot ~= nil and self.cover_slot.isLoaded ~= nil and self.cover_slot:isLoaded() == true
+end
+
+local function copy_list(list)
+    local out = {}
+    for i, v in ipairs(list or {}) do out[i] = v end
+    return out
+end
+
 function Shell:rebuild()
     self.render_generation = (self.render_generation or 0) + 1
     local previous = self[1]
@@ -171,14 +225,27 @@ function Shell:rebuild()
     local chips = self:_chips(width)
     if chips then top[#top+1] = chips end
     top[#top+1] = K.rule(width)
+    self._chrome_top = copy_list(self.layout)
+    self.nav_buttons = nil
     local nav = self:_nav(width) or self:_footer(width)
-    local pager_height = self.no_pager and 0 or K.px(34)
-    local body_height = math.max(K.px(120), height - top:getSize().h - (nav and nav:getSize().h or 0) - pager_height)
+    self._chrome_bottom = self.nav_buttons
+    local pager_height = self.no_pager and 0 or K.px(T.HIT)
+    local top_h = top:getSize().h
+    local nav_h = nav and nav:getSize().h or 0
+    local body_height = math.max(K.px(120), height - top_h - nav_h - pager_height)
+    self._top_h, self._body_h, self._pager_h = top_h, body_height, pager_height
     local body = self:renderBody(width, body_height)
     self.page = math.max(1, math.min(self.page, self:pageCount()))
-    local page = VerticalGroup:new{align="left", top,
-        TopContainer:new{dimen=Geom:new{w=width, h=body_height}, body},
-        not self.no_pager and self:_pager(width) or K.vspace(pager_height)}
+    self._viewport = TopContainer:new{dimen=Geom:new{w=width, h=body_height}, body}
+    self._pager_blank = K.vspace(pager_height)
+    self._pager_slot = TopContainer:new{dimen=Geom:new{w=width, h=pager_height}, self._pager_blank}
+    if self:_hasPager() then
+        self._pager_slot[1] = self:_pager(width)
+        self.layout[#self.layout+1] = {self.prev_button, self.next_button}
+    else
+        self.prev_button, self.next_button, self.pager_label = nil, nil, nil
+    end
+    local page = VerticalGroup:new{align="left", top, self._viewport, self._pager_slot}
     if nav then
         page[#page+1] = K.vspace(height - page:getSize().h - nav:getSize().h)
         page[#page+1] = nav
@@ -187,6 +254,7 @@ function Shell:rebuild()
     end
     self[1] = FrameContainer:new{width=width, height=height, padding=0, margin=0, bordersize=0,
         background=K.WHITE, page}
+    self.dithered = self:_showsImages()
     self.ges_events = {ShellSwipe={GestureRange:new{ges="swipe", range=self.dimen}}}
     if self.show_menu then self:_menuZones() end
     self.key_events.Close = {{Device.input.group.Back}}
@@ -195,6 +263,65 @@ function Shell:rebuild()
     if previous then previous:free() end
     self:refocusWidget()
 end
+
+-- Rebuild only the viewport (and the pager in place). Falls back to a full rebuild when the
+-- chrome was never built or the screen size changed.
+function Shell:refreshBody()
+    if self.closed then return end
+    if not self._viewport or self.width ~= Screen:getWidth() or self.height ~= Screen:getHeight() then
+        return self:refresh()
+    end
+    self.body_generation = (self.body_generation or 0) + 1
+    local old = self._viewport[1]
+    self.layout = copy_list(self._chrome_top)
+    local body = self:renderBody(self.width, self._body_h)
+    self.page = math.max(1, math.min(self.page, self:pageCount()))
+    self._viewport[1] = body
+    if old and old ~= body then old:free() end
+    self:_updatePager(self.width)
+    if self.prev_button and self._pager_slot[1] ~= self._pager_blank then
+        self.layout[#self.layout+1] = {self.prev_button, self.next_button}
+    end
+    if self._chrome_bottom then self.layout[#self.layout+1] = self._chrome_bottom end
+    self.dithered = self:_showsImages()
+    self:refocusWidget()
+    UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h, w=self.width, h=self._body_h + self._pager_h},
+        self.dithered)
+end
+
+-- In-place chrome updates: repaint only the changed widget once it has been painted.
+local function dirty_widget(self, widget)
+    local d = widget and widget.dimen
+    if d and d.x and d.y and d.w and d.h then
+        UIManager:setDirty(self, "ui", Geom:new{x=d.x, y=d.y, w=d.w, h=d.h})
+    else
+        UIManager:setDirty(self, "ui")
+    end
+end
+function Shell:setCaption(text)
+    self.caption = text
+    if self.closed then return end
+    if not self.caption_widget then return self:refresh() end
+    self.caption_widget:setText(text or "")
+    -- A TextWidget keeps no painted position: repaint the header strip (its height is unchanged).
+    UIManager:setDirty(self, "ui", Geom:new{x=0, y=0, w=self.width, h=self._top_h})
+end
+function Shell:setActionText(key, text)
+    for _, action in ipairs(self.actions or {}) do if action.key == key then action.text = text end end
+    local button = self.action_buttons and self.action_buttons[key]
+    if self.closed or not button then return end
+    button:setText(text, button.width)
+    dirty_widget(self, button)
+end
+function Shell:setFooter(footer)
+    self.footer = footer
+    local button = self.footer_button
+    if self.closed or not button then return self:refresh() end
+    button:setText(footer.text, button.width)
+    button:enableDisable(footer.enabled ~= false)
+    dirty_widget(self, button)
+end
+
 -- KOReader sends input only to the top window. Mirror its configurable menu zones
 -- so an unhandled top tap or downward swipe can reach the host menu.
 function Shell:_menuZones()
@@ -210,31 +337,36 @@ function Shell:_menuZones()
     end
     self:registerTouchZones(zones)
 end
+-- Full rebuild: for chrome changes (title, actions, chips, navigation).
 function Shell:refresh()
     if self.closed then return end
-    self:rebuild(); UIManager:setDirty(self, "ui")
+    self:rebuild(); UIManager:setDirty(self, "ui", nil, self.dithered)
 end
 function Shell:refreshCovers(changed)
     if self.closed or not self.cover_path then return end
+    local any = false
     for _,entry in ipairs(self.cover_widgets or {}) do
         if changed[entry.book.book_id] then
             local widget=entry.widget
             if widget:setCoverPath(self.cover_path(entry.book)) then
-                UIManager:setDirty(self,"ui",widget.dimen)
+                any = true
+                -- Only the cover rectangle repaints; it dithers when it holds an image.
+                UIManager:setDirty(self,"ui",widget.dimen,widget:isLoaded())
             end
         end
     end
+    if any then self.dithered = self:_showsImages() end
 end
 function Shell:onPageChanged() end
 function Shell:onNextPage()
     if self.closed then return true end
     if self.page < self:pageCount() then
-        self.page = self.page + 1; self:refresh(); self:onPageChanged()
+        self.page = self.page + 1; self:refreshBody(); self:onPageChanged()
     elseif self.on_next then self.on_next(self) end
     return true
 end
 function Shell:onPrevPage()
-    if not self.closed and self.page > 1 then self.page = self.page - 1; self:refresh(); self:onPageChanged() end
+    if not self.closed and self.page > 1 then self.page = self.page - 1; self:refreshBody(); self:onPageChanged() end
     return true
 end
 function Shell:onShellSwipe(_, ges)
@@ -243,7 +375,7 @@ function Shell:onShellSwipe(_, ges)
     return false
 end
 function Shell:onShow()
-    UIManager:setDirty(self, "ui"); self:onPageChanged()
+    UIManager:setDirty(self, "ui", nil, self.dithered); self:onPageChanged()
     -- A fullscreen view appeared: a covered cover queue stops (its timers too).
     if Shell.after_show then Shell.after_show(self) end
 end

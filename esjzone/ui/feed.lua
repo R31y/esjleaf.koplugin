@@ -144,7 +144,7 @@ end
 function Feed:updateSections(sections)
     if self.closed then return false end
     self.sections = sections or {}
-    self:refresh(); self:queueCovers()
+    self:refreshBody(); self:queueCovers()
     return true
 end
 function Feed:queueCovers()

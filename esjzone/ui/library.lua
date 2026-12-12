@@ -113,7 +113,7 @@ function Library:updateBooks(books)
         if self.page < self:pageCount() then self.page = self.page + 1 end
     end
     self.page = math.min(self.page, self:pageCount())
-    self:refresh(); self:queueCovers()
+    self:refreshBody(); self:queueCovers()
     return true
 end
 function Library:queueCovers()

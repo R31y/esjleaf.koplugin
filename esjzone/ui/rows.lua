@@ -8,6 +8,7 @@ local HorizontalGroup = require("ui/widget/horizontalgroup")
 local LeftContainer = require("ui/widget/container/leftcontainer")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local RightContainer = require("ui/widget/container/rightcontainer")
+local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local K = require("esjzone.ui.kit")
 local Shell = require("esjzone.ui.shell")
@@ -16,6 +17,14 @@ local Rows = Shell:extend{name="esjzone_rows"}
 function Rows:init()
     self.rows = self.rows or {}
     Shell.init(self)
+end
+-- A full refresh re-measures (callers may have changed rows in place); page turns reuse the pages.
+function Rows:refresh()
+    self._page_key = nil
+    return Shell.refresh(self)
+end
+function Rows:invalidateRows()
+    self._page_key = nil
 end
 function Rows:pageCount() return math.max(1, #(self.pages or {})) end
 function Rows:_row(item, inner)
@@ -93,36 +102,142 @@ function Rows:_bodyRow(item, inner)
     if not item.callback then return cell end
     return K.tap(cell, function() if not self.closed then item.callback() end end)
 end
-function Rows:renderBody(width, height)
-    local margin = K.px(18)
-    local inner = width - 2 * margin
+function Rows:_build(item, inner)
+    local indent = item.indent and K.px(32) or 0
+    local widget = self:_row(item, inner - indent)
+    if indent > 0 then widget = FrameContainer:new{padding=0, padding_left=indent, margin=0, bordersize=0, widget} end
+    return widget
+end
+
+-- Row heights without building every row: single-line kinds have a height that does not depend
+-- on their text, so one template per kind/width is measured once per process. Long-text rows
+-- (comments) are measured once and the height is cached on the item for that width.
+local templates = {}
+local body_heights = setmetatable({}, {__mode="k"})
+local function template_key(item, inner)
+    if item.body then return nil end
+    local kind = item.section and "s" or item.button and "b" or item.expand_callback and "e"
+        or item.remove_callback and "r" or "n"
+    return table.concat({kind, inner, item.indent and 1 or 0, item.size or 17,
+        (item.subtitle and item.subtitle ~= "") and 1 or 0}, ":")
+end
+function Rows:_height(item, inner)
+    local key = template_key(item, inner)
+    if key then
+        local h = templates[key]
+        if not h then
+            local sample = {}
+            for k, v in pairs(item) do sample[k] = v end
+            sample.text = "测"
+            if sample.subtitle and sample.subtitle ~= "" then sample.subtitle = "测" end
+            local widget = self:_build(sample, inner)
+            h = widget:getSize().h
+            widget:free()
+            templates[key] = h
+        end
+        return h
+    end
+    local cache = body_heights[item]
+    if cache and cache.inner == inner and cache.body == item.body then return cache.h end
+    local widget = self:_build(item, inner)
+    local h = widget:getSize().h
+    widget:free()
+    body_heights[item] = {inner=inner, body=item.body, h=h}
+    return h
+end
+
+-- Split rows into pages by height. Pages hold lightweight entries {item, index, h}; only the
+-- current page's entries get a widget. Pagination is reused across page turns.
+function Rows:_paginate(inner, height)
+    -- Identity of the rows table is compared by reference (kept alive here), never by address.
+    local key = #self.rows .. ":" .. inner .. ":" .. height .. ":" .. (self._rows_rev or 0)
+    if self._page_key == key and self._paged_rows == self.rows and self._paged_card == self.card and self.pages then
+        return
+    end
+    self._page_key, self._paged_rows, self._paged_card = key, self.rows, self.card
     self.pages = {}
     local current, used = {}, 0
-    local head = self.card and self.card(inner)
-    if head then current[1] = {widget=head}; used = head:getSize().h end
-    for _, item in ipairs(self.rows) do
-        local indent=item.indent and K.px(32) or 0
-        local widget = self:_row(item, inner-indent)
-        if indent>0 then widget=FrameContainer:new{padding=0,padding_left=indent,margin=0,bordersize=0,widget} end
-        local h = widget:getSize().h
+    if self.card then
+        local head = self.card(inner)
+        current[1] = {head=true, h=head:getSize().h}
+        used = current[1].h
+        head:free()
+    end
+    for index, item in ipairs(self.rows) do
+        local h = self:_height(item, inner)
         if #current > 0 and used + h > height then self.pages[#self.pages+1] = current; current, used = {}, 0 end
-        current[#current+1] = {widget=widget, tappable=item.callback ~= nil and not item.section}
+        current[#current+1] = {item=item, index=index, h=h, tappable=item.callback ~= nil and not item.section}
         used = used + h
     end
     if #current > 0 then self.pages[#self.pages+1] = current end
+end
+
+function Rows:renderBody(width, height)
+    local margin = K.px(18)
+    local inner = width - 2 * margin
+    self._inner = inner
+    self:_paginate(inner, height)
     if #self.pages == 0 then
+        self._group = nil
         return CenterContainer:new{dimen=Geom:new{w=width, h=height},
             K.text(self.empty_text or "暂无内容", {size=17, color=K.MUTED})}
     end
     self.page = math.max(1, math.min(self.page, #self.pages))
+    -- Widgets of the previous page belong to the old body, which the Shell frees.
+    for _, page in ipairs(self.pages) do
+        for _, entry in ipairs(page) do entry.widget = nil end
+    end
     local group = VerticalGroup:new{align="left"}
     for _, entry in ipairs(self.pages[self.page]) do
+        entry.widget = entry.head and self.card(inner) or self:_build(entry.item, inner)
         group[#group+1] = entry.widget
         if entry.tappable then self.layout[#self.layout+1] = entry.widget.focus_widgets or {entry.widget} end
     end
-    for n, page in ipairs(self.pages) do
-        if n ~= self.page then for _, entry in ipairs(page) do entry.widget:free() end end
-    end
+    self._group = group
     return FrameContainer:new{width=width, height=height, padding=0, padding_left=margin, margin=0, bordersize=0, group}
+end
+
+-- Replace one row in place. When its height is unchanged and it is on the current page, only
+-- that row is rebuilt and repainted (e.g. a checkbox); otherwise the viewport is rebuilt.
+function Rows:replaceRow(index, item)
+    if self.closed then return end
+    local old_item = self.rows[index]
+    self.rows[index] = item
+    local inner = self._inner
+    local entry, position
+    for n, e in ipairs(self.pages and self.pages[self.page] or {}) do
+        if e.index == index then entry, position = e, n; break end
+    end
+    local same = inner and old_item and self:_height(item, inner) == self:_height(old_item, inner)
+    if not same then
+        self._rows_rev = (self._rows_rev or 0) + 1
+        return self:refreshBody()
+    end
+    -- Heights match: pagination stays valid; off-page rows need no repaint.
+    for _, page in ipairs(self.pages or {}) do
+        for _, e in ipairs(page) do if e.index == index then e.item = item; e.tappable = item.callback ~= nil and not item.section end end
+    end
+    if not entry or not entry.widget or not self._group then return end
+    local old = entry.widget
+    local d = old.dimen
+    local widget = self:_build(item, inner)
+    entry.widget = widget
+    self._group[position] = widget
+    self._group:resetLayout()
+    -- Swap the row's focus targets in the layout.
+    local old_focus = old.focus_widgets or {old}
+    local new_focus = widget.focus_widgets or {widget}
+    for _, row in ipairs(self.layout) do
+        for i, w in ipairs(row) do
+            for j, o in ipairs(old_focus) do if w == o then row[i] = new_focus[j] or new_focus[1] end end
+        end
+    end
+    old:free()
+    self:refocusWidget()
+    if d and d.x and d.y then
+        UIManager:setDirty(self, "ui", Geom:new{x=d.x, y=d.y, w=d.w, h=d.h})
+    else
+        UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h, w=self.width, h=self._body_h})
+    end
 end
 return Rows

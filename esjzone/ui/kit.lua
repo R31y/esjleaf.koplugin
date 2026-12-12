@@ -77,6 +77,27 @@ function K.checkbox(checked, size)
         CenterContainer:new{dimen=Geom:new{w=side - 2 * K.px(2), h=side - 2 * K.px(2)},
             K.text(checked=="partial" and "−" or checked and "\u{2713}" or "", {size=size and size - 6 or 16, bold=true, color=K.WHITE})}}
 end
+-- The one solid action per screen: black background, white bold label (KOReader's Button keeps
+-- a black label on any background, so the colours are re-applied after every init/enable/disable).
+local Button
+local function style_primary(button)
+    local frame = button.frame or button[1]
+    if frame then frame.background = button.enabled and K.BLACK or K.PAPER; frame.color = button.enabled and K.BLACK or K.RULE end
+    if button.label_widget then button.label_widget.fgcolor = button.enabled and K.WHITE or K.MUTED end
+end
+function K.primaryButton(o)
+    Button = Button or require("ui/widget/button")
+    local button = Button:new{text=o.text, width=o.width, height=o.height or K.px(52), radius=o.radius or K.px(6),
+        bordersize=K.px(2), margin=0, padding=0, background=K.BLACK, text_font_size=o.size or 18,
+        text_font_bold=true, enabled=o.enabled ~= false, show_parent=o.show_parent, callback=o.callback}
+    button.init = function(self) Button.init(self); style_primary(self) end
+    button.enable = function(self) Button.enable(self); style_primary(self) end
+    button.disable = function(self) Button.disable(self); style_primary(self) end
+    style_primary(button)
+    return button
+end
+K.stylePrimary = style_primary
+
 function K.badge(label)
     return FrameContainer:new{padding_left=K.px(5), padding_right=K.px(5), padding_top=0, padding_bottom=0,
         margin=0, bordersize=0, background=K.BLACK, K.text(label, {size=11, bold=true, color=K.WHITE})}
