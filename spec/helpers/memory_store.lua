@@ -396,54 +396,80 @@ end
 function M:commitJobStep(job, dirty, publication, opts)
     local jobs_before, pubs_before = Util.copy(self.jobs or {}), Util.copy(self.publications or {})
     local gen_before = self._pub_gen or 0
-    local ok, e = self:saveDownloadJob(job, dirty or {})
-    local info
-    if ok and publication then
-        local list = publication.epub_path and {publication} or publication
-        local deleted_paths, archived_paths = {}, {}
-        local incoming_rend_ids = {}
-        local family_spec = type(opts) == "table" and opts.reconcile_family or nil
-        local preexisting_ids = {}
-        local preexisting_count = 0
-        local family_related = true
-        local isolated_vkey
-        if family_spec then
-            local incoming_ch = family_spec.incoming_chapters
-            if family_spec.kind == "offline_volume" and type(incoming_ch) == "table" then
-                family_related = false
-            end
-            for _, old in ipairs(self.publications or {}) do
-                local in_family = not old.archived and old.is_active ~= false
-                    and old.book_id == tostring(family_spec.book_id) and old.kind == family_spec.kind
-                    and (family_spec.kind ~= "offline_volume" or old.volume_key == family_spec.volume_key)
-                if in_family then
-                    preexisting_ids[old.rend_id] = true
-                    preexisting_count = preexisting_count + 1
-                    if not family_related then
-                        for _, entry in ipairs(old.entries or {}) do
-                            if incoming_ch[entry.chapter_key] then family_related = true; break end
-                        end
+    local list = publication and (publication.epub_path and {publication} or publication) or nil
+    local family_spec = type(opts) == "table" and opts.reconcile_family or nil
+    local preexisting_ids = {}
+    local preexisting_count = 0
+    local family_related = true
+    local isolated_vkey
+    if list and family_spec then
+        local incoming_ch = family_spec.incoming_chapters
+        if family_spec.kind == "offline_volume" and type(incoming_ch) == "table" then
+            family_related = false
+        end
+        for _, old in ipairs(self.publications or {}) do
+            local in_family = not old.archived and old.is_active ~= false
+                and old.book_id == tostring(family_spec.book_id) and old.kind == family_spec.kind
+                and (family_spec.kind ~= "offline_volume" or old.volume_key == family_spec.volume_key)
+            if in_family then
+                preexisting_ids[old.rend_id] = true
+                preexisting_count = preexisting_count + 1
+                if not family_related then
+                    for _, entry in ipairs(old.entries or {}) do
+                        if incoming_ch[entry.chapter_key] then family_related = true; break end
                     end
                 end
-            end
-            if family_spec.kind == "offline_volume" and preexisting_count > 0 and not family_related then
-                local ch_keys = {}
-                for _, pub in ipairs(list) do
-                    for _, entry in ipairs(pub.entries or {}) do
-                        ch_keys[#ch_keys + 1] = tostring(entry.chapter_key)
-                    end
-                end
-                isolated_vkey = tostring(family_spec.volume_key) .. ":sep:" .. short_id(table.concat(ch_keys, "\n"))
-                preexisting_ids = {}
             end
         end
-        for i, pub in ipairs(list) do
-            local commit_pub = pub
-            if isolated_vkey then
-                commit_pub = Util.copy(pub)
-                commit_pub.volume_key = isolated_vkey
-                commit_pub.pub_id = nil
+        if type(family_spec.expected_rend_ids) == "table" then
+            local exp_n, seen = 0, {}
+            for _, id in ipairs(family_spec.expected_rend_ids) do
+                if not seen[id] then
+                    if not preexisting_ids[id] then
+                        return nil, {code = "LIBRARY_CHANGED", retryable = false,
+                            message = "离线书库已变化，请重新发起下载"}
+                    end
+                    seen[id] = true
+                    exp_n = exp_n + 1
+                end
             end
+            if exp_n ~= preexisting_count then
+                return nil, {code = "LIBRARY_CHANGED", retryable = false,
+                    message = "离线书库已变化，请重新发起下载"}
+            end
+        end
+        if family_spec.kind == "offline_volume" and preexisting_count > 0 and not family_related then
+            local ch_keys = {}
+            for _, pub in ipairs(list) do
+                for _, entry in ipairs(pub.entries or {}) do
+                    ch_keys[#ch_keys + 1] = tostring(entry.chapter_key)
+                end
+            end
+            isolated_vkey = tostring(family_spec.volume_key) .. ":sep:" .. short_id(table.concat(ch_keys, "\n"))
+            preexisting_ids = {}
+        end
+    end
+    local job_to_save = job
+    local pubs_to_commit = list
+    if isolated_vkey and list then
+        pubs_to_commit = {}
+        for i, pub in ipairs(list) do
+            local cp = Util.copy(pub)
+            cp.volume_key = isolated_vkey
+            cp.pub_id = nil
+            pubs_to_commit[i] = cp
+        end
+        job_to_save = Util.copy(job)
+        job_to_save.volume_key = isolated_vkey
+        if job.publications then job_to_save.publications = pubs_to_commit end
+        if job.publication then job_to_save.publication = pubs_to_commit[1] end
+    end
+    local ok, e = self:saveDownloadJob(job_to_save, dirty or {})
+    local info
+    if ok and pubs_to_commit then
+        local deleted_paths, archived_paths = {}, {}
+        local incoming_rend_ids = {}
+        for i, commit_pub in ipairs(pubs_to_commit) do
             local popts
             if type(opts) == "function" then popts = opts(commit_pub, i)
             elseif type(opts) == "table" and opts[i] ~= nil then popts = opts[i]

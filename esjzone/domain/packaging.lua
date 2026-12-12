@@ -120,29 +120,96 @@ end
 
 -- Resolve safe volume_keys for ALL catalog volumes against existing downloaded offline_volume
 -- publications (used by both the volume picker and updateDownloaded).
--- - Unambiguously matched volumes inherit their downloaded family's stored volume_key (matched=true).
--- - Unmatched volumes whose proposed key is already occupied (e.g. a 50/50 split starting at the
---   same first chapter, or a reorganized ungrouped "default" bucket) receive a distinct deterministic
---   key derived from their chapter set so selecting them can never collide with or delete an
---   existing downloaded volume family.
+-- 1. Exact chapter-set match: if an existing active family has the exact same chapter set as a
+--    catalog volume, reuse that family's stored volume_key directly (prevents duplicate families
+--    on repeated downloads after a split).
+-- 2. Safe bijective overlap match: an existing family may be inherited ONLY if no chapter of that
+--    family missing from this catalog volume still exists in another current catalog volume
+--    (so unequal splits like [1..255] -> [1..127] + [128..255] never delete the unselected half,
+--    while genuine contractions where chapters left the catalog still update in place).
+-- 3. Unmatched volumes whose proposed key is already occupied get a distinct deterministic key.
 function Packaging.resolveVolumeTargets(publications, volumes)
     local occupied = {}
+    local active_chapters = {} -- vkey -> {ck=true}
     for _, pub in ipairs(publications or {}) do
-        if not pub.archived and pub.kind == "offline_volume"
-            and type(pub.volume_key) == "string" and pub.volume_key ~= "" then
+        if not pub.archived and type(pub.volume_key) == "string" and pub.volume_key ~= ""
+            and pub.kind == "offline_volume" then
             occupied[pub.volume_key] = true
+            if pub.is_active ~= false then
+                local set = active_chapters[pub.volume_key]
+                if not set then set = {}; active_chapters[pub.volume_key] = set end
+                for _, entry in ipairs(pub.entries or {}) do
+                    if type(entry.chapter_key) == "string" and entry.chapter_key ~= "" then
+                        set[entry.chapter_key] = true
+                    end
+                end
+            end
         end
     end
+    local function sets_equal(a, b)
+        local na, nb = 0, 0
+        for k in pairs(a) do if not b[k] then return false end; na = na + 1 end
+        for _ in pairs(b) do nb = nb + 1 end
+        return na > 0 and na == nb
+    end
+    -- Build per-volume chapter sets and count how many catalog volumes reference each chapter.
+    local vol_sets = {}
+    local catalog_count = {}
+    for idx, vol in ipairs(volumes or {}) do
+        local s = {}
+        for _, entry in ipairs(vol.entries or {}) do
+            if type(entry.chapter_key) == "string" and entry.chapter_key ~= "" and not s[entry.chapter_key] then
+                s[entry.chapter_key] = true
+                catalog_count[entry.chapter_key] = (catalog_count[entry.chapter_key] or 0) + 1
+            end
+        end
+        vol_sets[idx] = s
+    end
+    -- Step 1: exact chapter-set matches win immediately.
+    local exact_by_idx = {}
+    local claimed_vkeys = {}
+    for idx, vol in ipairs(volumes or {}) do
+        local vs = vol_sets[idx]
+        for vkey, fs in pairs(active_chapters) do
+            if not claimed_vkeys[vkey] and sets_equal(vs, fs) then
+                exact_by_idx[idx] = {
+                    volume_key = vkey, raw_volume_id = vol.raw_volume_id,
+                    volume_title = vol.volume_title, entries = vol.entries, matched = true,
+                }
+                claimed_vkeys[vkey] = true
+                break
+            end
+        end
+    end
+    -- Step 2: bijective overlap matches, filtered to refuse destructive replacement if any missing
+    -- chapter of the matched old family still lives in another catalog volume.
     local matched = Packaging.matchDownloadedVolumes(publications, volumes)
     local matched_by_entries = {}
     for _, m in ipairs(matched) do matched_by_entries[m.entries] = m end
     local used_keys = {}
     for k in pairs(occupied) do used_keys[k] = true end
     local resolved = {}
-    for _, vol in ipairs(volumes or {}) do
-        local m = matched_by_entries[vol.entries]
-        if m then
-            resolved[#resolved + 1] = m
+    for idx, vol in ipairs(volumes or {}) do
+        local chosen = exact_by_idx[idx]
+        if not chosen then
+            local m = matched_by_entries[vol.entries]
+            if m and not claimed_vkeys[m.volume_key] then
+                local fs = active_chapters[m.volume_key] or {}
+                local vs = vol_sets[idx]
+                local safe = true
+                for ck in pairs(fs) do
+                    if not vs[ck] and (catalog_count[ck] or 0) > 0 then
+                        safe = false; break
+                    end
+                end
+                if safe then
+                    chosen = m
+                    claimed_vkeys[m.volume_key] = true
+                end
+            end
+        end
+        if chosen then
+            resolved[#resolved + 1] = chosen
         else
             local key = vol.volume_key
             if not key or key == "" or used_keys[key] then

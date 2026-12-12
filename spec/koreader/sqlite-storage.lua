@@ -849,6 +849,8 @@ end)()
     local xy_row = assert(store:findPublicationByPath(g_xy.epub_path))
     assert(ab_row.is_active == true and xy_row.is_active == true and ab_row.volume_key ~= xy_row.volume_key,
         "zero-overlap collision isolates [X,Y] onto its own volume_key while keeping [A,B] active")
+    assert(assert(store:getDownloadJob(g_job.job_id)).volume_key == xy_row.volume_key,
+        "serialized job volume_key stays synchronized with isolated SQLite family")
     -- Gen 3: update [X,Y] -> [X,Y,Z] using xy_row.volume_key; [A,B] must stay untouched!
     local g_xyz = {book_id = "94", revision = "xyz", epub_path = fam_root .. "/publications/g-xyz.epub", title = "XYZ",
         kind = "offline_volume", volume_key = xy_row.volume_key, pinned = true,
@@ -863,6 +865,38 @@ end)()
     assert(ok_g3 and #g3_info.deleted_paths == 1 and g3_info.deleted_paths[1] == g_xy.epub_path,
         "Gen 3 update deletes only [X,Y], never [A,B]")
     assert(assert(store:findPublicationByPath(g_ab.epub_path)).is_active == true, "[A,B] survives Gen 3 update")
+
+    -- 14. Resuming a failed older job cannot overwrite a newer larger volume committed meanwhile (real SQLite).
+    local Reading = require("esjzone.services.reading")
+    local b95 = {book_id = "95", title = "StaleResume"}
+    local e95_1 = {kind = "chapter", chapter_key = "/f/95/1.html", title = "C1"}
+    local e95_2 = {kind = "chapter", chapter_key = "/f/95/2.html", title = "C2"}
+    local fail_first = true
+    local r95 = Reading.new{root = fam_root, store = store, client = {chapter = function(_, entry)
+        if fail_first then fail_first = false; return nil, {code = "EMPTY_CHAPTER", message = "fail", retryable = false} end
+        return {xhtml = "<p>" .. entry.title .. "</p>", asset_refs = {}, completeness = "complete"}
+    end}}
+    local d95 = Download.new{store = store, reading = r95, account_key = "acct-j",
+        limits = {max_chapters = 1, max_xhtml_bytes = 1024 * 1024, max_asset_bytes = 1024 * 1024}}
+    local old_j = assert(d95:enqueue({book = b95, entries = {e95_1}},
+        {pub_kind = "offline_volume", volume_key = "vol:95", volume_title = "V1", pinned = true}))
+    old_j = assert(d95:step(old_j)); assert(d95:commitStep(old_j))
+    assert(old_j.state == "FAILED")
+    local new_j = assert(d95:enqueue({book = b95, entries = {e95_1, e95_2}},
+        {pub_kind = "offline_volume", volume_key = "vol:95", volume_title = "V1", pinned = true}))
+    while new_j.state ~= "READY" do new_j = assert(d95:step(new_j)); assert(d95:commitStep(new_j)) end
+    assert(#assert(store:listPublications("95")) == 2)
+    local p95_2 = new_j.publications[2].epub_path
+    -- Now resume the stale old FAILED job: its final commit must be rejected with LIBRARY_CHANGED!
+    assert(d95:resume(old_j))
+    old_j = assert(d95:step(old_j)); assert(d95:commitStep(old_j)) -- fetches/caches chapter 1
+    old_j = assert(d95:step(old_j)) -- builds slice 1
+    assert(old_j.state == "READY")
+    local stale_ok, stale_err = d95:commitStep(old_j)
+    assert(stale_ok == nil and stale_err and stale_err.code == "LIBRARY_CHANGED",
+        "stale resumed job must be rejected with LIBRARY_CHANGED: " .. tostring(stale_err and stale_err.code))
+    assert(#assert(store:listPublications("95")) == 2 and Epub.exists(p95_2),
+        "newer 2-slice volume remains intact after stale job rejection")
     store:close()
 end)()
 

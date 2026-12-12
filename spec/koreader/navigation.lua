@@ -160,7 +160,8 @@ local function wait_preloaded()
                                 vr.rolling:onGotoPage(vr.rolling.current_page + 1)
                                 later(0.2,function()
                                     local mid_xp=vr.rolling:getLastProgress()
-                                    assert(vp:readerPort():save(vr))
+                                    local mid_pos=assert(vp:readerPort():save(vr))
+                                    local saved_mid_digest=mid_pos.paragraph_digest
                                     -- New multi-slice book with no progress starts at slice 1 (chapter 1), not newest slice!
                                     local sliced_book={book_id="778",title="SlicedBook",entries={
                                         {kind="chapter",chapter_key="/forum/778/1.html",title="S Ch 1"},
@@ -222,9 +223,36 @@ local function wait_preloaded()
                                         assert(#store:listPublications("777")==2,"must not create duplicate single-chapter EPUB for Volume 2")
                                         print("PASS tiered offline volumes: overlay dismissed + intra-volume 0 reloads, continueLocal exact/slice1, cross-volume 0 network, non-ESJ 0 DB reads")
                                         print("VOLUME_EPUB="..vol1.epub_path)
-                                        complete=true
+                                        -- P0-3 real ReaderUI regression: same revision + same rend_id with
+                                        -- missing native sidecar restores exact chapter-2 breakpoint (not ch 1).
+                                        local saved_mid=assert(store:getProgress("777"))
                                         vr2:onClose()
-                                        UIManager:quit(0)
+                                        local DocSettings=require("docsettings")
+                                        -- Restore vol1's exact chapter-2 progress (saved earlier) with matching
+                                        -- revision and rend_id, then purge vol1's native sidecar before reopening.
+                                        local vol1_row=assert(store:findPublicationByPath(vol1.epub_path))
+                                        assert(store:saveProgress({
+                                            book_id="777",chapter_key="/forum/777/2.html",
+                                            content_revision=vol1_row.entries[2].content_revision,
+                                            rend_id=vol1_row.rend_id,publication_revision=vol1_row.revision,
+                                            xpointer=mid_xp,paragraph_digest=saved_mid_digest,
+                                            local_seq=(saved_mid.local_seq or 1)+1,updated_at=os.time(),
+                                        }))
+                                        local sdr_file=DocSettings:findSidecarFile(vol1.epub_path)
+                                        if sdr_file then os.remove(sdr_file); os.remove(sdr_file..".old") end
+                                        assert(not DocSettings:hasSidecarFile(vol1.epub_path),"sidecar purged")
+                                        assert(host:readerPort():open(vol1,{user_initiated=true}))
+                                        later(0.4,function()
+                                            local vr_re=assert(ReaderUI.instance)
+                                            assert(vr_re.document.file==vol1.epub_path)
+                                            local re_xp=vr_re.rolling:getLastProgress()
+                                            assert(re_xp==mid_xp,
+                                                "missing native sidecar at same path must restore exact saved chapter-2 XPointer, got "..tostring(re_xp).." expected "..tostring(mid_xp))
+                                            print("PASS same-path missing-sidecar reopen restores exact saved chapter-2 XPointer")
+                                            complete=true
+                                            vr_re:onClose()
+                                            UIManager:quit(0)
+                                        end)
                                     end)
                                 end)
                             end)

@@ -202,7 +202,7 @@ function ReaderPort:_scheduleInitialCapture(ui)
                 -- TOC failed verification (e.g. custom/handmade TOC): do not jump by ordinal or record intent.
                 self:_notice("目录结构已变更，无法自动定位到目标章节，请从目录选择。")
             end
-        elseif pending and pending.user_initiated then
+        elseif pending and pending.user_initiated and self.resume_precision ~= "unavailable" then
             self:_queueCandidate(ui, self.last_xpointer)
         end
     end
@@ -314,14 +314,23 @@ function ReaderPort:_notice(message)
     ui_manager():show(InfoMessage:new{text=message,timeout=6})
 end
 function ReaderPort:_restoreProgress(ui)
+    self.resume_precision = nil
     if not self.publication or not ui.document or not ui.rolling then return end
     local old, oe = self.store:getProgress(self.publication.book_id)
     if oe then return nil, oe end
-    -- Delegate solely to native settings only when BOTH revision AND rendition identity match
-    -- (a recovery copy or re-download at a different path has its own empty native sidecar).
+    -- Trust native sidecar restoration ONLY when revision AND rendition identity match AND
+    -- KOReader's doc_settings actually holds a saved position (last_xpointer/last_percent).
+    -- If the EPUB + sidecar were deleted and rebuilt at the same deterministic path, doc_settings
+    -- has no saved position and we must run verified restoration instead of starting at chapter 1.
+    local has_native_pos = true
+    if ui.doc_settings and type(ui.doc_settings.readSetting) == "function" then
+        local native_xp = ui.doc_settings:readSetting("last_xpointer")
+        local native_per = ui.doc_settings:readSetting("last_percent")
+        has_native_pos = (type(native_xp) == "string" and native_xp ~= "") or (native_per ~= nil)
+    end
     local same_rendition = old and old.publication_revision == self.publication.revision
         and (not old.rend_id or not self.publication.rend_id or old.rend_id == self.publication.rend_id)
-    if not old or same_rendition then return end
+    if not old or (same_rendition and has_native_pos) then return end
     local index, entry
     for i, candidate in ipairs(self.publication.entries or {}) do
         if candidate.chapter_key == old.chapter_key then index,entry=i,candidate; break end

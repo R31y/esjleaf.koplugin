@@ -950,49 +950,82 @@ local function reconcile_family(self, family, preexisting, incoming_rend_ids)
     return {deleted_paths = deleted_paths, archived_paths = archived_paths}
 end
 
+local function rend_id_sets_equal(preexisting, expected)
+    local cur = {}
+    local n_cur = 0
+    for _, r in ipairs(preexisting or {}) do
+        if not cur[r.rend_id] then cur[r.rend_id] = true; n_cur = n_cur + 1 end
+    end
+    local n_exp = 0
+    local seen = {}
+    for _, id in ipairs(expected or {}) do
+        if not seen[id] then
+            if not cur[id] then return false end
+            seen[id] = true
+            n_exp = n_exp + 1
+        end
+    end
+    return n_cur == n_exp
+end
+
 -- Commit one download step: the touched items (job must still exist) and, for a finished job,
 -- its publication(s) (one record or a list of capacity-sliced records), in one transaction.
 function AccountDB:commitJobStep(job, dirty_keys, publication, publication_opts)
     local ok, info = self.db:transaction(function()
-        local sok, se = self:saveDownloadJob(job, dirty_keys or {})
-        if not sok then return nil, se end
-        if publication then
-            local list = publication.epub_path and {publication} or publication
-            local deleted_paths, archived_paths = {}, {}
-            local incoming_rend_ids = {}
-            local family_spec = type(publication_opts) == "table" and publication_opts.reconcile_family or nil
-            local preexisting
-            local isolated_vkey
-            if family_spec then
-                local fwhere, fargs = family_query(family_spec)
-                if fwhere then
-                    local pe
-                    preexisting, pe = records_from(self, fwhere, fargs, false)
-                    if not preexisting then return nil, pe end
-                    -- Prevent a zero-overlap offline_volume from taking ownership of an unrelated
-                    -- existing family's pub_id/volume_key (keeping the existing family active and
-                    -- isolating the new volume onto its own deterministic volume_key).
-                    if family_spec.kind == "offline_volume" and #preexisting > 0
-                        and not family_overlaps(preexisting, family_spec.incoming_chapters) then
-                        local ch_keys = {}
-                        for _, pub in ipairs(list) do
-                            for _, entry in ipairs(pub.entries or {}) do
-                                ch_keys[#ch_keys + 1] = tostring(entry.chapter_key)
-                            end
+        local family_spec = type(publication_opts) == "table" and publication_opts.reconcile_family or nil
+        local list = publication and (publication.epub_path and {publication} or publication) or nil
+        local preexisting
+        local isolated_vkey
+        if list and family_spec then
+            local fwhere, fargs = family_query(family_spec)
+            if fwhere then
+                local pe
+                preexisting, pe = records_from(self, fwhere, fargs, false)
+                if not preexisting then return nil, pe end
+                -- Guard against stale resumed jobs overwriting a family that changed since enqueue.
+                if type(family_spec.expected_rend_ids) == "table"
+                    and not rend_id_sets_equal(preexisting, family_spec.expected_rend_ids) then
+                    return nil, {code = "LIBRARY_CHANGED", retryable = false,
+                        message = "离线书库已变化，请重新发起下载"}
+                end
+                -- Prevent a zero-overlap offline_volume from taking ownership of an unrelated
+                -- existing family's pub_id/volume_key; normalize job & publications before saving.
+                if family_spec.kind == "offline_volume" and #preexisting > 0
+                    and not family_overlaps(preexisting, family_spec.incoming_chapters) then
+                    local ch_keys = {}
+                    for _, pub in ipairs(list) do
+                        for _, entry in ipairs(pub.entries or {}) do
+                            ch_keys[#ch_keys + 1] = tostring(entry.chapter_key)
                         end
-                        isolated_vkey = tostring(family_spec.volume_key) .. ":sep:" .. short_id(table.concat(ch_keys, "\n"))
-                        preexisting = nil
                     end
+                    isolated_vkey = tostring(family_spec.volume_key) .. ":sep:" .. short_id(table.concat(ch_keys, "\n"))
+                    preexisting = nil
                 end
             end
+        end
+        local job_to_save = job
+        local pubs_to_commit = list
+        if isolated_vkey and list then
+            pubs_to_commit = {}
             for i, pub in ipairs(list) do
-                local commit_pub = pub
-                if isolated_vkey then
-                    commit_pub = {}
-                    for k, v in pairs(pub) do commit_pub[k] = v end
-                    commit_pub.volume_key = isolated_vkey
-                    commit_pub.pub_id = nil
-                end
+                local cp = {}
+                for k, v in pairs(pub) do cp[k] = v end
+                cp.volume_key = isolated_vkey
+                cp.pub_id = nil
+                pubs_to_commit[i] = cp
+            end
+            job_to_save = {}
+            for k, v in pairs(job) do job_to_save[k] = v end
+            job_to_save.volume_key = isolated_vkey
+            if job.publications then job_to_save.publications = pubs_to_commit end
+            if job.publication then job_to_save.publication = pubs_to_commit[1] end
+        end
+        local sok, se = self:saveDownloadJob(job_to_save, dirty_keys or {})
+        if not sok then return nil, se end
+        if pubs_to_commit then
+            local deleted_paths, archived_paths = {}, {}
+            local incoming_rend_ids = {}
+            for i, commit_pub in ipairs(pubs_to_commit) do
                 local opts
                 if type(publication_opts) == "function" then
                     opts = publication_opts(commit_pub, i)

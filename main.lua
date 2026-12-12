@@ -22,6 +22,21 @@ end
 local ESJ=WidgetContainer:extend{name="esjzone",is_doc_only=false,version="0.2.0-dev"}
 local shared_covers
 local shared_flush_missed
+local function on_shell_after_close()
+    if shared_covers then shared_covers:wakeSoon() end
+    UIManager:nextTick(function()
+        local ReaderUI = package.loaded["apps/reader/readerui"]
+        local rui = type(ReaderUI) == "table" and ReaderUI.instance or nil
+        local port = rui and rui.esjzone and rui.esjzone.port or nil
+        if port and port.onUncovered then port:onUncovered() end
+    end)
+end
+local function install_shell_close_hook()
+    local ok_sh, Shell = pcall(require, "esjzone.ui.shell")
+    if ok_sh and type(Shell) == "table" and Shell.after_close ~= on_shell_after_close then
+        Shell.after_close = on_shell_after_close
+    end
+end
 -- One cover scheduler for every screen and host (FileManager, ReaderUI): the window stack decides
 -- which view it serves, so a host switch cannot leave a second scheduler working behind ReaderUI.
 function ESJ:coverService()
@@ -32,15 +47,7 @@ function ESJ:coverService()
             unschedule=function(fn) UIManager:unschedule(fn) end}
         require("esjzone.ui.kit").setCoverLoader(function(token) return shared_covers:image(token) end)
         local Shell=require("esjzone.ui.shell")
-        Shell.after_close=function()
-            shared_covers:wakeSoon()
-            UIManager:nextTick(function()
-                local ReaderUI=package.loaded["apps/reader/readerui"]
-                local rui=type(ReaderUI)=="table" and ReaderUI.instance or nil
-                local port=rui and rui.esjzone and rui.esjzone.port or nil
-                if port and port.onUncovered then port:onUncovered() end
-            end)
-        end
+        install_shell_close_hook()
         Shell.after_show=function() shared_covers:wakeSoon() end
         Shell.after_paint=function(view) shared_covers:painted(tostring(view)) end
         Shell.on_showing_reader=function() shared_covers:hold() end
@@ -55,6 +62,7 @@ function ESJ:coverService()
     return shared_covers
 end
 function ESJ:init()
+    install_shell_close_hook()
     if not shared_app then
         local test_mode=os.getenv("ESJ_TEST_MODE")=="1"
         local origin=test_mode and os.getenv("ESJ_TEST_ORIGIN") or "https://www.esjzone.cc"
@@ -534,18 +542,20 @@ function ESJ:bindScreens()
                 local Epub=require("esjzone.infra.epub")
                 local progress,pge=services.store:getProgress(job.book_id)
                 if pge then return screens:error(pge) end
-                -- Resolve against live registered records for the job's paths rather than a stale
-                -- serialized job snapshot.
+                -- Resolve strictly against live active registered records for the job's paths;
+                -- never fall back to an unregistered or archived serialized job snapshot.
                 local live_pubs={}
                 for _,p in ipairs(job_pubs) do
                     if p.epub_path then
                         local cur,fe=services.store:findPublicationByPath(p.epub_path)
                         if fe then return screens:error(fe) end
-                        local candidate=cur or p
-                        if not candidate.archived and Epub.exists(candidate.epub_path) then
-                            live_pubs[#live_pubs+1]=candidate
+                        if cur and not cur.archived and cur.is_active~=false and Epub.exists(cur.epub_path) then
+                            live_pubs[#live_pubs+1]=cur
                         end
                     end
+                end
+                if #live_pubs==0 then
+                    return screens:info("该任务的离线文件已不可用或已被替换。")
                 end
                 local target_pub
                 if progress and progress.chapter_key then
@@ -562,7 +572,7 @@ function ESJ:bindScreens()
                         end
                     end
                 end
-                target_pub=target_pub or live_pubs[1] or job_pubs[1] or job.publication
+                target_pub=target_pub or live_pubs[1]
                 view:close()
                 local ok,oe=self:readerPort():open(target_pub,{user_initiated=true}); if not ok then screens:error(oe) end
             end)}

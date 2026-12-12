@@ -495,6 +495,34 @@ return function(t)
         run_job(assert(downloads:enqueue({book=b46,entries=targets[1].entries},
             {pub_kind="offline_volume",volume_key=targets[1].volume_key,volume_title=targets[1].volume_title,pinned=true})))
         t.ok(Epub.exists(unselected_half_path),"unselected half [3..4] of original volume survives split download")
+        -- Repeated download of the same split half reuses its exact volset key instead of minting :2.
+        local repeat_targets=Packaging.resolveVolumeTargets(store:listPublications("46"),Packaging.volumes(split_catalog))
+        t.eq(repeat_targets[1].volume_key,targets[1].volume_key,"exact chapter-set match prevents duplicate :2 families")
+
+        -- 6b. Unequal split ([1..5] -> A=[1..2], B=[3..5]): selecting the LARGER half B must NOT
+        --     inherit [1..5]'s family key and delete the unselected smaller half A=[1..2]!
+        downloads.limits={max_chapters=3,max_xhtml_bytes=1024*1024,max_asset_bytes=1024*1024}
+        local b47={book_id="47",title="UnequalSplit"}
+        local u_entries={}
+        for i=1,5 do u_entries[i]={kind="chapter",chapter_key="/forum/47/"..i..".html",title="U"..i,volume_id="vu",volume_title="原大卷"} end
+        local u_init=Packaging.volumes(u_entries)
+        run_job(assert(downloads:enqueue({book=b47,entries=u_init[1].entries},
+            {pub_kind="offline_volume",volume_key=u_init[1].volume_key,volume_title="原大卷",pinned=true})))
+        local u_split={
+            {kind="chapter",chapter_key="/forum/47/1.html",title="U1",volume_id="va",volume_title="小卷A"},
+            {kind="chapter",chapter_key="/forum/47/2.html",title="U2",volume_id="va",volume_title="小卷A"},
+            {kind="chapter",chapter_key="/forum/47/3.html",title="U3",volume_id="vb",volume_title="大卷B"},
+            {kind="chapter",chapter_key="/forum/47/4.html",title="U4",volume_id="vb",volume_title="大卷B"},
+            {kind="chapter",chapter_key="/forum/47/5.html",title="U5",volume_id="vb",volume_title="大卷B"},
+        }
+        local u_targets=Packaging.resolveVolumeTargets(store:listPublications("47"),Packaging.volumes(u_split))
+        t.eq(#u_targets,2)
+        t.ok(u_targets[2].volume_key~=u_init[1].volume_key,"larger half of unequal split does not steal original family key")
+        run_job(assert(downloads:enqueue({book=b47,entries=u_targets[2].entries},
+            {pub_kind="offline_volume",volume_key=u_targets[2].volume_key,volume_title=u_targets[2].volume_title,pinned=true})))
+        t.ok(reading:resolveChapter(b47,"/forum/47/1.html"),"unselected smaller half chapter 1 still resolves offline")
+        t.ok(reading:resolveChapter(b47,"/forum/47/2.html"),"unselected smaller half chapter 2 still resolves offline")
+        t.ok(reading:resolveChapter(b47,"/forum/47/5.html"),"newly downloaded larger half chapter 5 resolves offline")
 
         -- 7. Renamed catalog chapter packages with its new title when reusing CAS bytes.
         local renamed_c1={kind="chapter",chapter_key=c1.chapter_key,title="Renamed Chapter One"}

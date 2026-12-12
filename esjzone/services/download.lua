@@ -367,9 +367,26 @@ function Download:enqueue(selection, options)
         refresh_generation=refresh_generation+1
         job_id=dedup_id .. "-" .. refresh_generation
     end
+    -- Snapshot the currently active family rend_ids at enqueue time for replacement-capable kinds
+    -- (offline_volume / offline_book) so resuming an older FAILED job later cannot overwrite or
+    -- delete a newer completed download committed in the meantime.
+    local expected_family_rend_ids
+    if pub_kind == "offline_volume" or pub_kind == "offline_book" then
+        local existing_pubs, epe = self.store:listPublications(selection.book.book_id)
+        if not existing_pubs then return nil, epe end
+        expected_family_rend_ids = {}
+        for _, ap in ipairs(existing_pubs) do
+            if not ap.archived and ap.is_active ~= false and ap.kind == pub_kind
+                and (pub_kind ~= "offline_volume" or ap.volume_key == volume_key) then
+                expected_family_rend_ids[#expected_family_rend_ids + 1] = ap.rend_id
+            end
+        end
+        table.sort(expected_family_rend_ids)
+    end
     local job = {job_id=job_id, book_id=tostring(selection.book.book_id), book=selection.book,account_key=self.account_key,
         dedup_id=dedup_id,refresh_generation=refresh_generation,refresh=options.refresh==true,
         pub_kind=pub_kind,volume_key=volume_key,volume_title=volume_title,pinned=options.pinned ~= false,
+        expected_family_rend_ids=expected_family_rend_ids,
         selected_chapters=entries, catalog_revision=catalog_revision or Epub.digest(table.concat(ids, "\n")),
         completed={}, failed={}, blocked={}, state="QUEUED", image_policy=options.image_policy or "all"}
     local saved, e = self:_save(job)
@@ -537,6 +554,7 @@ function Download:commitStep(job)
                     kind = job.pub_kind,
                     volume_key = job.volume_key,
                     incoming_chapters = incoming_chapters,
+                    expected_rend_ids = job.expected_family_rend_ids,
                     keep_archived = function(old_path) return self:_shouldPreserve(old_path) end,
                 },
             }
