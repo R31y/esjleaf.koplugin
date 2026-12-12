@@ -54,6 +54,27 @@ local aenc=assert(CoverCodec.encode(read(evidence.."/alpha.png"),"image/png"))
 local abb=assert(CoverCodec.decode(aenc,aenc.bytes))
 local white=abb:getPixel(10,10):getColor8().a; abb:free()
 assert(white>=245,"premultiplied alpha must be flattened as premultiplied, got "..white)
+-- A real WebP taller than 2048 px with straight-alpha transparency (libwebp's encoder).
+pcall(ffi.cdef, "size_t WebPEncodeRGBA(const uint8_t* rgba, int w, int h, int stride, float q, uint8_t** out); void WebPFree(void* p);")
+local libwebp = ffi.load("libs/libwebp.so.7")
+local WW,WH=1800,2600
+local wpx=ffi.new("uint8_t[?]",WW*WH*4)
+for i=0,WW*WH-1 do
+    local x=i%WW
+    local v=x<WW/2 and 20 or 255
+    wpx[i*4],wpx[i*4+1],wpx[i*4+2],wpx[i*4+3]=v,v,v,x<WW/2 and 255 or 128
+end
+local wout=ffi.new("uint8_t*[1]")
+local wlen=tonumber(libwebp.WebPEncodeRGBA(wpx,WW,WH,WW*4,90,wout))
+assert(wlen>0,"libwebp encode")
+local webp=ffi.string(wout[0],wlen); libwebp.WebPFree(wout[0])
+local wenc=assert(CoverCodec.encode(webp,"image/webp"),"a 1800x2600 WebP must encode")
+local wbb=assert(CoverCodec.decode(wenc,wenc.bytes))
+assert(wenc.w==300 and wenc.h==433,"fitted to 300x433: "..wenc.w.."x"..wenc.h)
+local wdark,wlight=wbb:getPixel(20,200):getColor8().a,wbb:getPixel(wenc.w-20,200):getColor8().a
+wbb:free()
+assert(wdark<60 and wlight>=245,"WebP straight alpha over white stays white: "..wdark.."/"..wlight)
+print(string.format("PASS native encode webp %dx%d (alpha): %d bytes -> %dx%d",WW,WH,#webp,wenc.w,wenc.h))
 local broken=sources.png[1]:sub(1,200)
 local bad,be=CoverCodec.encode(broken,"image/png")
 assert(bad==nil and (be.code=="COVER_DECODE" or be.code=="COVER_FORMAT"),"a truncated image fails cleanly")
@@ -136,7 +157,12 @@ assert(view2.cover_widgets[1].widget.cover_path and view2[1]==layout,"late cover
 view2:close(); view:close()
 
 -- 5. EPUB packaging gets a PNG exported from the stored cover; the stored blob is untouched.
+-- A temporary PNG left by a killed packaging task (dead PID) is removed by the next export.
+require("libs/libkoreader-lfs").mkdir(evidence.."/epub-covers")
+local orphan=evidence.."/epub-covers/"..string.rep("a",64).."-999999-1.png"
+local of=assert(io.open(orphan,"wb")); of:write("orphan"); of:close()
 local png_path,release=cold:exportPng(books[3],evidence.."/epub-covers")
+assert(io.open(orphan,"rb")==nil,"a dead task's temporary PNG is swept")
 assert(png_path and release,"a stored cover exports")
 local second=assert(cold:exportPng(books[3],evidence.."/epub-covers"))
 assert(second~=png_path,"each export is a new file, never a reused one")

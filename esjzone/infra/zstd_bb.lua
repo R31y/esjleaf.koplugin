@@ -49,11 +49,13 @@ end
 -- Flatten any BlitBuffer (including rotated/viewport sources) onto a white
 -- background into a canonical, unrotated, tight, owned 8-bit grayscale BB8.
 -- opts.premultiplied: the source alpha is premultiplied (MuPDF output); otherwise straight (libwebp).
+-- opts.max_side: a larger bound for decoded sources (stored thumbnails stay within MAX_SIDE).
 function ZstdBB.flattenToBB8(source, opts)
     if not ok_bb or not Blitbuffer then return fail("BLITBUFFER_UNAVAILABLE", "Blitbuffer unavailable") end
     if not source or type(source.getWidth) ~= "function" then return fail("INVALID_BB", "Invalid BlitBuffer") end
     local w, h = source:getWidth(), source:getHeight()
-    if not integer(w, 1, MAX_SIDE) or not integer(h, 1, MAX_SIDE) then
+    local max_side = opts and opts.max_side or MAX_SIDE
+    if not integer(w, 1, max_side) or not integer(h, 1, max_side) then
         return fail("INVALID_BB", "BlitBuffer dimensions out of bounds")
     end
     local dest = Blitbuffer.new(w, h, Blitbuffer.TYPE_BB8)

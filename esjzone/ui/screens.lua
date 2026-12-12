@@ -185,7 +185,8 @@ function Screens:coverService()
     if not self.cover_service then
         local Covers=require("esjzone.services.covers")
         self.cover_service=Covers.new{store=self.app.store,bus=self.plugin and self.plugin.worker_bus,
-            http=self.app.client and self.app.client.http}
+            http=self.app.client and self.app.client.http,
+            schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end}
         -- Cover slots render stored covers through this loader (a fresh BB8 per widget).
         require("esjzone.ui.kit").setCoverLoader(function(token) return self.cover_service:image(token) end)
     end
@@ -674,12 +675,15 @@ function Screens:showDetail(book)
         on_download=function() self:pickChapters(book) end,
         on_comments=function() self:comments(book.title,require("esjzone.adapters.esj.routes").detail(book.book_id)) end,
         on_actions=function() self:detailActions(book) end,
+        -- The view underneath resumes its cover queue.
+        on_close=function() covers:wake() end,
         on_summary=function()
             local TextViewer=require("ui/widget/textviewer")
             self:showWindow(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
         end}
     self:showWindow(view)
-    if show_covers and not view.cover_path then
+    -- Also when the stored cover could not be shown (the slot fell back to the jacket).
+    if show_covers and (not view.cover_path or not (view.cover_slot and view.cover_slot:isLoaded())) then
         self:loadCovers({book},view,function() view:setCover(covers:token(book)) end)
     end
     return view

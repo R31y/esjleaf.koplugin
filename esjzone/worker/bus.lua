@@ -85,6 +85,11 @@ function Bus.new(opts)
     return self
 end
 
+-- True while suspended or disconnected (lifecycle cancellations, not ordinary request failures).
+function Bus:isPaused()
+    return self._suspended == true or self._network_down == true
+end
+
 function Bus:inFlightCount()
     return self._in_flight
 end

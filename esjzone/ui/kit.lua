@@ -132,6 +132,7 @@ function K.cover(o)
     slot.cover_path=o.path
     -- An unchanged token is reloaded only while its slot still shows the typographic jacket
     -- (e.g. the stored cover was unreadable and has since been fetched again).
+    function slot:isLoaded() return o.loaded == true end
     function slot:setCoverPath(path)
         if self.cover_path==path and (o.loaded or not path) then return false end
         local previous=self[1]

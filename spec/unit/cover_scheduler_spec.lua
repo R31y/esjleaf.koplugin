@@ -8,7 +8,8 @@ return function(t)
     -- A worker bus whose jobs complete when the test says so.
     local function fake_bus(opts)
         opts=opts or {}
-        local bus={jobs={},submitted=0}
+        local bus={jobs={},submitted=0,paused=false}
+        function bus:isPaused() return self.paused end
         function bus:submit(op,payload,options,cb)
             t.eq(op,"fetch_cover"); t.eq(options.lane,"cover")
             if opts.refuse then cb(nil,{code=opts.refuse,retryable=true}); return nil end
@@ -136,10 +137,14 @@ return function(t)
         local bus=fake_bus()
         local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
         covers:schedule(books(2),nil,function() end,"a")
+        bus.paused=true
         bus:complete("1",false,nil,"SUSPENDED")
         t.eq(covers._failed["1"],nil); t.eq(bus.submitted,1,"a paused queue does not refill")
+        bus.paused=false
         covers:resume(); t.eq(bus.submitted,2); t.eq(bus:ids(),"1")
+        bus.paused=true
         bus:complete("1",false,nil,"NETWORK_OFFLINE"); t.eq(covers._failed["1"],nil); t.eq(#bus.jobs,0)
+        bus.paused=false
         covers:resume(); bus:complete("1",true); t.eq(bus:ids(),"2")
     end)
     t.test("A completion delivered during submission cannot duplicate jobs or charge the wrong page",function()
@@ -184,5 +189,72 @@ return function(t)
         t.eq(e.code,"RATE_LIMITED"); t.eq(requests,1,"no request inside the Retry-After window")
         clock=1031
         CoverJob.run(http,{book_id="3"},nil,pacing,function() return clock end); t.eq(requests,2)
+    end)
+    t.test("A cover downloading when the page turns reaches the new page that shows it",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=4}
+        local page2={}
+        covers:schedule(books(2),nil,function() error("page 1 is no longer current") end,"page-1")
+        covers:schedule(books(2,1),nil,function(ready) for id in pairs(ready) do page2[#page2+1]=id end end,"page-2")
+        t.eq(bus:ids(),"1,2,3","book 2 is not requested twice")
+        bus:complete("2",true)
+        t.eq(table.concat(page2,","),"2")
+    end)
+    t.test("One unreachable image host is an ordinary failure; the queue keeps going",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
+        covers:schedule(books(2),nil,function() end,"a")
+        bus:complete("1",false,nil,"NETWORK_OFFLINE") -- the bus itself is online
+        t.eq(covers._failed["1"],1); t.eq(covers._paused,false); t.eq(bus:ids(),"1","retried, not paused")
+        bus:complete("1",true); t.eq(bus:ids(),"2")
+        -- A lifecycle cancellation delivered after reconnect is dropped without pausing.
+        bus:complete("2",false,nil,"CANCELLED"); t.eq(covers._failed["2"],nil); t.eq(covers._paused,false); t.eq(bus:ids(),"2")
+    end)
+    t.test("A site rate limit pauses the queue until Retry-After, without using attempts",function()
+        local bus=fake_bus()
+        local timers={}
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1,
+            schedule=function(delay,fn) timers[#timers+1]={delay=delay,fn=fn} end}
+        covers:schedule(books(2),nil,function() end,"a")
+        local job=bus:find("1"); table.remove(bus.jobs,1)
+        job.cb(nil,{code="RATE_LIMITED",retryable=true,retry_after=30})
+        t.eq(covers._failed["1"],nil); t.eq(#bus.jobs,0); t.eq(#timers,1); t.eq(timers[1].delay,30)
+        covers:resume(); t.eq(#bus.jobs,0,"resume does not cut a rate limit short")
+        covers:schedule(books(2),nil,function() end,"a"); t.eq(#bus.jobs,0,"nor does navigation")
+        timers[1].fn(); t.eq(bus:ids(),"1")
+    end)
+    t.test("A full bus with nothing of ours running retries on a timer",function()
+        local bus=fake_bus()
+        local timers={}
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1,
+            schedule=function(_,fn) timers[#timers+1]=fn end}
+        covers:schedule(books(1),nil,function() end,"a")
+        local job=bus:find("1"); table.remove(bus.jobs,1)
+        job.cb(nil,{code="IPC_BACKPRESSURE",retryable=true})
+        t.eq(#bus.jobs,0); t.eq(#timers,1); t.eq(covers._failed["1"],nil)
+        timers[1](); t.eq(bus:ids(),"1")
+    end)
+    t.test("Closing a detail view resumes the shelf underneath and refreshes its slots",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
+        local refreshed={}
+        covers:schedule(books(3),nil,function(ready) for id in pairs(ready) do refreshed[id]=true end end,"shelf")
+        local detail_open=true
+        covers:schedule({{book_id="9",cover_url="https://covers.invalid/9.png"}},nil,function() end,"detail",
+            function() return detail_open end)
+        bus:complete("1",true) -- stored while the shelf was covered
+        detail_open=false
+        bus:complete("9",true)
+        covers:wake()
+        t.ok(refreshed["1"],"covers stored meanwhile are repainted"); t.eq(bus:ids(),"2")
+    end)
+    t.test("A late lookup result never overwrites a URL a listing reported meanwhile",function()
+        local bus=fake_bus()
+        local store=MemoryStore.new()
+        local covers=Covers.new{store=store,bus=bus}
+        covers:schedule({{book_id="5"}},nil,function() end,"a")
+        covers:rememberUrls({["5"]="https://covers.invalid/5-new.png"})
+        bus:complete("5",true,"")
+        t.eq(store.cover_urls["5"],"https://covers.invalid/5-new.png")
     end)
 end

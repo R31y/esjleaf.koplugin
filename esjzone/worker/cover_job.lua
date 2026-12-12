@@ -24,7 +24,7 @@ function CoverJob.run(http, payload, stage, pacing, now)
         local res, err = http:request{path = path, method = "GET", anonymous = true}
         if not res then
             if type(err) == "table" and err.code == "RATE_LIMITED" then
-                pacing.retry_until = now() + math.max(1, tonumber(err.retry_after) or 60)
+                pacing.retry_until = math.max(pacing.retry_until or 0, now() + math.max(1, tonumber(err.retry_after) or 60))
             end
             return nil, err
         end

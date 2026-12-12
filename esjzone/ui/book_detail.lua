@@ -62,6 +62,7 @@ function Detail:renderBody(width, height)
     local meta = VerticalGroup:new{align="left", self.title_widget, K.vspace(K.px(8)), self.author_widget,
         K.vspace(K.px(8)), self.tags_widget}
     local cover = K.cover{path=self.cover_path, title=book.title, width=cover_w, height=cover_h}
+    self.cover_slot = cover
     self.cover_widget = K.tap(cover, self.on_cover)
     local hero = HorizontalGroup:new{align="top", self.cover_widget, K.hspace(gap), meta}
 
@@ -119,7 +120,8 @@ function Detail:renderBody(width, height)
     return FrameContainer:new{width=width, height=height, padding=0, padding_left=margin, margin=0, bordersize=0, body}
 end
 function Detail:setCover(path)
-    if self.closed or path == self.cover_path then return end
+    -- An unchanged token is redrawn only while the slot still shows the jacket.
+    if self.closed or (path == self.cover_path and (not path or (self.cover_slot and self.cover_slot:isLoaded()))) then return end
     self.cover_path = path
     self:refresh()
 end

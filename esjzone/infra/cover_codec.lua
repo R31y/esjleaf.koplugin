@@ -28,23 +28,52 @@ local function fit(w, h, max_w, max_h)
     return math.max(1, math.floor(w * ratio)), math.max(1, math.floor(h * ratio))
 end
 
+-- Still WebP decodes with libwebp's one-shot decoder into a single RGBA buffer (about half the
+-- peak memory of the animation decoder, which keeps its own canvas and copies each frame).
+local webp_lib
+local function decode_webp_gray(bytes)
+    local ffi = require("ffi")
+    if not webp_lib then
+        pcall(ffi.cdef, [[
+            uint8_t* WebPDecodeRGBA(const uint8_t* data, size_t data_size, int* width, int* height);
+            void WebPFree(void* ptr);
+        ]])
+        webp_lib = ffi.loadlib("webp", "7")
+    end
+    local w, h = ffi.new("int[1]"), ffi.new("int[1]")
+    local rgba = webp_lib.WebPDecodeRGBA(ffi.cast("const uint8_t*", bytes), #bytes, w, h)
+    if rgba == nil then return nil end -- e.g. animated: handled by the animation decoder
+    local Blitbuffer = require("ffi/blitbuffer")
+    local ok, gray = pcall(function()
+        -- Borrowed view of libwebp's buffer (straight alpha, RGBA byte order = BBRGB32).
+        local view = Blitbuffer.new(w[0], h[0], Blitbuffer.TYPE_BBRGB32, rgba, w[0] * 4)
+        return assert(ZstdBB.flattenToBB8(view, {max_side = ImageProbe.SIDE_LIMIT}))
+    end)
+    webp_lib.WebPFree(rgba)
+    if not ok then error(gray, 0) end
+    return gray
+end
+
 -- A BB8 of tw x th, owned by the caller.
 local function render_gray(bytes, mime, tw, th)
     local Mupdf = require("ffi/mupdf")
     if mime == "image/webp" then
-        -- libwebp yields straight alpha: flatten the (borrowed) frame first, then scale the gray copy.
-        local doc = require("ffi/webp").fromData(bytes, #bytes)
-        local gray, scaled
-        local ok, err = pcall(function()
-            gray = assert(ZstdBB.flattenToBB8(doc:getFrameImage(1, true)))
-            scaled = Mupdf.scaleBlitBuffer(gray, tw, th)
-        end)
-        pcall(doc.close, doc)
-        if scaled ~= gray and gray then pcall(gray.free, gray) end
-        if not ok then
-            if scaled and scaled ~= gray then pcall(scaled.free, scaled) end
-            error(err, 0)
+        local gray = decode_webp_gray(bytes)
+        if not gray then
+            -- libwebp yields straight alpha: flatten the (borrowed) frame first, then scale the gray copy.
+            local doc = require("ffi/webp").fromData(bytes, #bytes)
+            local ok, err = pcall(function()
+                gray = assert(ZstdBB.flattenToBB8(doc:getFrameImage(1, true), {max_side = ImageProbe.SIDE_LIMIT}))
+            end)
+            pcall(doc.close, doc)
+            if not ok then
+                if gray then pcall(gray.free, gray) end
+                error(err, 0)
+            end
         end
+        local ok, scaled = pcall(Mupdf.scaleBlitBuffer, gray, tw, th)
+        if not ok or scaled ~= gray then pcall(gray.free, gray) end
+        if not ok then error(scaled, 0) end
         return scaled
     end
     -- MuPDF yields premultiplied alpha.
