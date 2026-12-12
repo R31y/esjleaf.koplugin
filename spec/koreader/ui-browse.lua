@@ -232,4 +232,137 @@ do
     print("PASS shelf: search/refresh/× actions, continue card from local progress, long-press menu, failed refresh keeps the shelf")
 end
 
+-- 8. Discovery pages by row: headings stay with their first row, measured heights match the
+--    built rows, only the current page decodes covers, ranking and update lines are 44 px targets.
+do
+    local Feed = require("esjzone.ui.feed")
+    local decodes = 0
+    local BB = require("ffi/blitbuffer")
+    K.setCoverLoader(function() decodes = decodes + 1; local bb = BB.new(30, 45, BB.TYPE_BB8); bb:fill(BB.COLOR_BLACK); return bb end)
+    local items = books_list(12)
+    for _, b in ipairs(items) do b.latest_title = "第 9 话"; b.views = 12345 end
+    local feed = Feed:new{title = "发现", cover_path = function() return "img" end, sections = {
+        {title = "热门推荐", items = items, on_more = function() end},
+        {title = "最新更新 · 翻译", kind = "list", items = items, on_more = function() end},
+        {title = "上周最热门", kind = "rank", items = items, on_more = function() end},
+        {title = "热门推荐 二", items = items},
+        {title = "上周最热门 二", kind = "rank", items = items}}}
+    UIManager:show(feed); paint()
+    assert(feed:pageCount() >= 2, "feed fixture needs two pages")
+    local function check_page()
+        local units = feed.pages[feed.page]
+        assert(units[#units].kind ~= "heading", "a heading ends the page alone")
+        local used = 0
+        for _, u in ipairs(units) do
+            assert(u.widget:getSize().h == u.h, string.format("%s measured %d, built %d", u.kind, u.h, u.widget:getSize().h))
+            used = used + u.h
+        end
+        assert(used <= feed._body_h, "rows overflow the viewport")
+        for _, c in ipairs(feed.cells) do
+            if not c.cover_widget then assert(c.dimen.h >= K.px(44) - 1, "a ranking or update line is below 44 px") end
+        end
+        assert(decodes == #feed.cover_widgets, "decoded covers outside the current page: " .. decodes .. " vs " .. #feed.cover_widgets)
+    end
+    check_page()
+    for _ = 2, feed:pageCount() do decodes = 0; feed:onNextPage(); paint(); check_page() end
+    feed:close(); paint()
+    K.setCoverLoader(nil)
+    print("PASS discovery: row pagination, headings kept with a row, exact heights, current-page decodes only, 44 px lines")
+end
+
+-- Deferred tasks and timers so a test can order network results.
+local scheduled = {}
+local function run_scheduled() local list = scheduled; scheduled = {}; for _, fn in ipairs(list) do fn() end end
+local orig_schedule = UIManager.scheduleIn
+screens.loadCovers = function() end
+
+-- 9. Discovery: a stale cache that refreshes offline keeps the sections and shows the snapshot
+--    age; a failed manual refresh keeps them and says so.
+do
+    local sections = {{title = "熱門推薦", items = books_list(4)}, {title = "上週最熱門", kind = "rank", items = books_list(4)}}
+    results["cache:home"] = {sections = sections, fetched_at = os.time() - 13 * 3600, cache_state = "cached"}
+    results.home = {{sections = sections, fetched_at = os.time() - 13 * 3600, cache_state = "offline"}}
+    UIManager.scheduleIn = function(_, _, fn) scheduled[#scheduled+1] = fn end
+    local view = assert(screens:discovery())
+    local shown = #view.sections
+    run_scheduled(); run_scheduled()
+    UIManager.scheduleIn = orig_schedule
+    paint()
+    assert(view.notice and view.notice.text == "离线快照 · 更新于 13 小时前", "stale offline refresh: " .. tostring(view.notice and view.notice.text))
+    assert(#view.sections == shown and view.caption == nil, "offline refresh dropped the sections or kept the loading caption")
+    results.home = {nil, {code = "TIMEOUT"}}
+    view.action_buttons.refresh.callback(); paint()
+    assert(view.notice and view.notice.text == "刷新失败，显示的是之前的内容" and not view.closed, "failed discovery refresh")
+    view:close(); paint()
+    print("PASS discovery: offline snapshot age after a stale refresh, failed refresh keeps the sections")
+end
+
+-- 10. Category: one filter row with choice sheets; a late response for an earlier filter is dropped.
+do
+    results["cache:list"] = nil
+    results.list = function(key) return {items = books_list(6, "c" .. key:sub(1, 2)), fetched_at = os.time()} end
+    local view = assert(screens:browse{category = "0", sort = "1"}); paint()
+    local cat, sort = view.filter_buttons.category, view.filter_buttons.sort
+    assert(cat and sort and cat.dimen.y == sort.dimen.y and cat.dimen.h >= K.px(44) - 1, "filters are not one 44 px row")
+    assert(view.filter_note == "已加载 6 本", "filter note: " .. tostring(view.filter_note))
+    tap(cat)
+    local sheet = top()
+    assert(sheet.buttons and sheet.buttons[1][1].text == "✓ 全部类型", "category sheet lacks the current choice")
+    sheet.buttons[2][1].callback(); paint()
+    assert(screens.library ~= view and screens.library.filters[1].text == "日轻", "choosing a category did not show it")
+    -- Deferred network: choose 原创 then 韩轻; the 原创 response arrives last and is dropped.
+    local tasks = {}
+    local sync_task = screens.task
+    screens.task = function(_, fn) tasks[#tasks+1] = fn end
+    screens:browse{category = "2", sort = "1"}
+    screens:browse{category = "3", sort = "1"}
+    screens.task = sync_task
+    tasks[2](); tasks[1](); paint()
+    assert(screens.library.filters[1].text == "韩轻", "a late response replaced the newer filter")
+    screens:exit(); paint(); screens.exiting = false
+    print("PASS category: one 44 px filter row, choice sheet with the current choice, late responses dropped")
+end
+
+-- 11. Search: the keyboard opens at once; history can be cleared; filters are part of the cache
+--     key; results offer filters and 改词, and a new filter replaces the open results.
+do
+    local history = {"勇者"}
+    account_store.getSearchHistory = function() return history end
+    account_store.setSearchHistory = function(_, list) history = list; return true end
+    local keys = {}
+    results.search = function(key) keys[#keys+1] = key; return {items = books_list(3, "s"), fetched_at = os.time()} end
+    local hist = assert(screens:startSearch()); paint()
+    assert(top() ~= hist and top().getInputText, "搜索 did not open the keyboard")
+    UIManager:close(top()); paint()
+    assert(top() == hist and not hist.closed, "cancelling the keyboard closed the history")
+    local clear
+    for _, row in ipairs(hist.rows) do if row.key == "clear-history" then clear = row end end
+    assert(clear, "history has no 清空历史 row")
+    clear.callback(); paint()
+    local confirm = top()
+    assert(confirm.ok_callback, "清空历史 asks for no confirmation")
+    UIManager:close(confirm); confirm.ok_callback(); paint()
+    assert(#history == 0 and not hist.closed, "清空历史 did not clear the history")
+    hist:close(); paint()
+    screens:search("勇者", {category = "1", sort = "2"})
+    screens:search("勇者", {category = "0", sort = "1"})
+    assert(#keys == 2 and keys[1] ~= keys[2] and keys[1]:find("\0" .. "1" .. "\0" .. "2", 1, true), "search cache key ignores filters")
+    local results_view = top()
+    assert(results_view.filters and results_view.action_buttons.edit, "results lack filters or 改词")
+    results_view.filters[2].callback(); paint()
+    top().buttons[3][1].callback(); paint()
+    assert(results_view.closed and top() ~= results_view and top().filters[2].text == "最高评分", "a new filter did not replace the results")
+    -- A slower response for an earlier query never opens on top of a newer one.
+    local tasks = {}
+    local sync_task = screens.task
+    screens.task = function(_, fn) tasks[#tasks+1] = fn end
+    screens:search("旧词", {category = "0", sort = "1"})
+    screens:search("新词", {category = "0", sort = "1"})
+    screens.task = sync_task
+    tasks[2](); tasks[1](); paint()
+    assert(top().caption and top().caption:find("新词", 1, true), "a late response for an older query opened on top")
+    screens:exit(); paint(); screens.exiting = false
+    print("PASS search: keyboard at once, clear history, filter-aware cache keys, results filters replace the list")
+end
+
 print("PASS ui-browse")

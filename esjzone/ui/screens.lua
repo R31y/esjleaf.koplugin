@@ -281,7 +281,34 @@ function Screens:showRoot(view)
     return view
 end
 function Screens:searchAction()
-    return {text="搜索",callback=function() self:search() end}
+    return {text="搜索",callback=function() self:startSearch() end}
+end
+local CATEGORIES={{"0","全部类型"},{"1","日轻"},{"2","原创"},{"3","韩轻"}}
+local SORTS={"最新更新","最新上架","最高评分","最多观看","最多文章","最多讨论","最多收藏","最多字数"}
+-- The category/sort selectors shared by the category page and search results (UX_SPEC §3.3).
+function Screens:filterChoices(opts,apply)
+    local cat_label,sort_label=CATEGORIES[1][2],SORTS[tonumber(opts.sort)] or SORTS[1]
+    for _,cat in ipairs(CATEGORIES) do if cat[1]==opts.category then cat_label=cat[2] end end
+    return {
+        {key="category",text=cat_label,callback=function()
+            local list={}
+            for _,cat in ipairs(CATEGORIES) do
+                local value=cat[1]
+                list[#list+1]={text=cat[2],checked=value==opts.category,callback=function()
+                    if value~=opts.category then apply{category=value,sort=opts.sort} end end}
+            end
+            self:choose("类型",list)
+        end},
+        {key="sort",text=sort_label,callback=function()
+            local list={}
+            for i,name in ipairs(SORTS) do
+                local value=tostring(i)
+                list[#list+1]={text=name,checked=value==opts.sort,callback=function()
+                    if value~=opts.sort then apply{category=opts.category,sort=value} end end}
+            end
+            self:choose("排序",list)
+        end},
+    }
 end
 local SHELF_TABS={{"favorites","收藏"},{"history","记录"},{"local","已下载"}}
 -- Cover grid. Root shelves (favorites/history/local) get the bottom navigation.
@@ -319,13 +346,14 @@ function Screens:libraryView(options)
     -- Every root page closes ESJReader from its top-right corner (UX_SPEC §3).
     if shelf then
         options.actions=options.actions or {self:searchAction()}
-        if options.on_refresh then
-            options.actions[#options.actions+1]={text="刷新",key="refresh",callback=function()
-                if view and not view.closed then options.on_refresh(view) end end}
-        end
         options.lead=self:continueLead()
-        options.on_hold=options.on_hold or function(book) self:bookMenu(book,view,tab) end
     end
+    if options.on_refresh then
+        options.actions=options.actions or {}
+        options.actions[#options.actions+1]={text="刷新",key="refresh",callback=function()
+            if view and not view.closed then options.on_refresh(view) end end}
+    end
+    options.on_hold=options.on_hold or function(book) self:bookMenu(book,view,tab) end
     if options.nav then options.actions=self:rootActions(options.actions) end
     if not shelf then options.caption=options.caption or options.subtitle end
     options.on_select=options.on_select or function(book) self:detail(book) end
@@ -366,6 +394,8 @@ function Screens:libraryView(options)
     view=Library:new(options)
     if options.nav then return self:showRoot(view) end
     self:showWindow(view)
+    -- A results page for new filters replaces the previous one only once it is shown.
+    if options.replace and not options.replace.closed then options.replace:close() end
     return view
 end
 function Screens:home()
@@ -495,6 +525,7 @@ function Screens:books(title,page,on_next,options)
         end
     end
     options.books=books
+    if options.filters then options.filter_note="已加载 "..#books.." 本" end
     self:rememberCovers(books)
     options.page=options.initial_page or 1
     options.empty_title=options.empty_title or "没有找到作品"
@@ -518,6 +549,7 @@ function Screens:books(title,page,on_next,options)
         target.on_next,target.fetched_at=options.on_next,options.fetched_at
         -- Shelves are deliberately captionless; only views that show a caption update it.
         if target.caption then target:setCaption(options.caption) end
+        if target.filters then target:setFilterNote("已加载 "..#books.." 本") end
         if notice then
             notice.callback=options.on_refresh and function() options.on_refresh(target) end
             target:setNotice(notice)
@@ -645,7 +677,8 @@ function Screens:discovery()
     local view
     view=require("esjzone.ui.feed"):new{title="发现",caption="正在读取…",nav=self:nav("discover"),
         restore_page=(self:rootState("home") or {}).page or 1,
-        actions=self:rootActions{self:searchAction()},
+        actions=self:rootActions{self:searchAction(),{text="刷新",key="refresh",callback=function()
+            if view and not view.closed then view:setNotice(nil); self:loadDiscovery(view,true) end end}},
         cover_path=function(book)
             if not self:coverService():isEnabled() then return nil end
             return self:coverService():token(book)
@@ -672,6 +705,10 @@ function Screens:discovery()
     return view
 end
 function Screens:loadDiscovery(view,refresh)
+    local function offline_notice(home)
+        return {text=require("esjzone.ui.messages").offline(home.fetched_at),
+            callback=function() if not view.closed then view:setNotice(nil); self:loadDiscovery(view,true) end end}
+    end
     return self:cachedView("home","home",function(c) return c:home() end,function(home)
         if view.closed then return end
         if #(home.sections or {})==0 then return self:error{code="PARSE_CHANGED",message="无法识别首页区块"} end
@@ -694,29 +731,46 @@ function Screens:loadDiscovery(view,refresh)
             local source,label=item.section,section_label(item.section.title)
             -- Home shows featured, latest translated and last week's ranking only.
             if rank(source)==4 then break end
-            local kind=source.kind or "covers"
+            -- Latest updates read best as a compact list with the newest chapter.
+            local kind=source.kind or (rank(source)==2 and "list" or "covers")
             sections[#sections+1]={title=label,kind=kind,items=source.items,on_more=function()
                 self:books(label,{items=source.items},nil,{caption="首页 · "..#source.items.." 本"})
             end}
         end
-        view:setCaption(home.cache_state=="offline" and "离线快照" or nil)
+        view:setCaption(nil)
+        if home.cache_state=="offline" then view:setNotice(offline_notice(home)) else view:setNotice(nil) end
         if view.restore_page then view.page=view.restore_page; view.restore_page=nil end
         view:updateSections(sections)
         return view
-    end,{target=view,refresh=refresh})
+    end,{target=view,refresh=refresh,
+        -- A stale-cache refresh that fell back offline keeps the sections and says so.
+        on_offline=function(home) view:setNotice(offline_notice(home)) end,
+        on_failure=refresh and function()
+            view:setNotice{text="刷新失败，显示的是之前的内容",callback=function() view:setNotice(nil); self:loadDiscovery(view,true) end}
+        end or nil})
 end
-function Screens:search(query,opts,cursor,previous_books,initial_page)
+-- 搜索 opens the keyboard at once, over the history page (UX_SPEC §3.4); cancelling the
+-- keyboard leaves the history visible.
+function Screens:startSearch()
+    local view=self:search()
+    if view then self:promptSearch(view) end
+    return view
+end
+function Screens:promptSearch(view,initial,opts,replace)
+    return self:input("搜索","书名或关键词",function(q)
+        q=(q or ""):match("^%s*(.-)%s*$")
+        if q=="" then return end
+        if view and not view.closed and not replace then view:close() end
+        self:search(q,opts,nil,nil,nil,replace)
+    end,false,initial)
+end
+function Screens:search(query,opts,cursor,previous_books,initial_page,replace)
     if not query then
         local store=self.app:accountStore() or self.app.store
         local view
         local function rows()
             local recent=store:getSearchHistory() or {}
-            local items={{text="输入关键词搜索",bold=true,callback=function()
-                self:input("搜索","书名或关键词",function(q)
-                    q=q:match("^%s*(.-)%s*$")
-                    if q~="" then view:close(); self:search(q) end
-                end)
-            end}}
+            local items={{text="输入关键词搜索",bold=true,callback=function() self:promptSearch(view) end}}
             if #recent>0 then items[#items+1]={section=true,text="最近搜索"} end
             for _,q in ipairs(recent) do
                 local keyword=q
@@ -733,6 +787,15 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
                         if not view.closed then view.rows=rows(); view:refresh() end
                     end}
             end
+            if #recent>0 then
+                items[#items+1]={text="清空历史",key="clear-history",callback=function()
+                    self:showWindow(ConfirmBox:new{text="清空全部搜索历史？",ok_text="清空",ok_callback=function()
+                        local ok,e=store:setSearchHistory({})
+                        if not ok then return self:error(e) end
+                        if not view.closed then view.rows=rows(); view:refresh() end
+                    end})
+                end}
+            end
             return items
         end
         view=self:menu("搜索",rows())
@@ -746,8 +809,16 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
         for _,q in ipairs(recent) do if q~=query and #next_recent<12 then next_recent[#next_recent+1]=q end end
         store:setSearchHistory(next_recent)
     end
+    opts=opts or {category="0",sort="1"}
+    -- Results for a new query or filter start a new sequence; later pages of an older one drop.
+    if not cursor then self.search_seq=(self.search_seq or 0)+1 end
+    local seq=self.search_seq
+    -- The filters are part of the cache key: the same words under another category or sort are
+    -- another result list.
+    local key=table.concat({query,opts.category or "",opts.sort or "",tostring(cursor)},"\0")
     self:task(function()
-        local page,e=self.app:cached("search",query..tostring(cursor),function(c) return c:search(query,opts or {},cursor) end,{quiet=self.extending_quiet})
+        local page,e=self.app:cached("search",key,function(c) return c:search(query,opts,cursor) end,{quiet=self.extending_quiet})
+        if seq~=self.search_seq then self.extending,self.extending_quiet=nil,nil; return end
         if not page then
             local quiet,view=self.extending_quiet,self.extending
             self.extending,self.extending_quiet=nil,nil
@@ -755,41 +826,38 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
             if quiet or (e and e.code=="CANCELLED") then return end
             return self:error(e)
         end
-        self:books("“"..query.."”",page,function(next_cursor,books,next_page) self:search(query,opts,next_cursor,books,next_page) end,
-            {title="搜索结果",previous_books=previous_books,initial_page=initial_page})
+        local results
+        results=self:books("“"..query.."”",page,function(next_cursor,books,next_page) self:search(query,opts,next_cursor,books,next_page) end,
+            {title="搜索结果",previous_books=previous_books,initial_page=initial_page,replace=replace,
+             filters=self:filterChoices(opts,function(next_opts) self:search(query,next_opts,nil,nil,nil,results) end),
+             actions={{text="改词",key="edit",callback=function() self:promptSearch(results,query,opts,results) end}},
+             empty_title="没有找到作品",empty_text="换一个关键词、类型或排序再试试。"})
     end)
 end
-local CATEGORIES={{"0","全部"},{"1","日轻"},{"2","原创"},{"3","韩轻"}}
-local SORTS={"最新更新","最新上架","最高评分","最多观看","最多文章","最多讨论","最多收藏","最多字数"}
 function Screens:browse(opts)
     opts=opts or self.browse_opts or {category="0",sort="1"}
     self.browse_opts=opts
-    self:list(opts)
+    return self:list(opts)
 end
 function Screens:list(opts,cursor,previous_books,initial_page,refresh)
-    local categories,sorts,label={},{},"全部"
-    for _,cat in ipairs(CATEGORIES) do
-        local value=cat[1]
-        if value==opts.category then label=cat[2] end
-        categories[#categories+1]={text=cat[2],active=opts.category==value,callback=function()
-            self:browse{category=value,sort=opts.sort} end}
-    end
-    for i,name in ipairs(SORTS) do
-        local value=tostring(i)
-        sorts[#sorts+1]={text=name,active=opts.sort==value,callback=function()
-            self:browse{category=opts.category,sort=value} end}
-    end
     local target,quiet=self.extending,self.extending_quiet
     self.extending,self.extending_quiet=nil,nil
+    -- The open list stays until the new one arrives; cachedView drops a late response for an
+    -- earlier filter because the root view changed meanwhile.
     return self:cachedView("list",opts.category..opts.sort..tostring(cursor),function(c) return c:list(opts,cursor) end,function(page,view)
         self.extending=view
-        return self:books(label.." · "..(SORTS[tonumber(opts.sort)] or ""),page,function(next_cursor,books,next_page)
+        return self:books("分类",page,function(next_cursor,books,next_page)
             self:list(opts,next_cursor,books,next_page) end,
-            {title="分类",caption="",nav_key="browse",hide_meta=true,chip_rows={categories,sorts},
+            {title="分类",caption="",nav_key="browse",hide_meta=true,
+             filters=self:filterChoices(opts,function(next_opts) self:browse(next_opts) end),
              state_key="list:"..opts.category..":"..opts.sort,restore_state=not refresh and not cursor,
              actions={self:searchAction()},
+             on_refresh=function(v) self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end,
              previous_books=previous_books,initial_page=initial_page})
-    end,{target=target,quiet=quiet,refresh=refresh})
+    end,{target=target,quiet=quiet,refresh=refresh,on_failure=target and refresh and function(_,v)
+        v:setNotice{text="刷新失败，显示的是之前的内容",callback=function()
+            v:setNotice(nil); self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end}
+    end or nil})
 end
 -- Opening a book counts as seeing its latest chapter: its shelf update badge clears.
 function Screens:markSeen(book)

@@ -234,12 +234,15 @@ local Feed = require("esjzone.ui.feed")
 local Geom = require("ui/geometry")
 local picked = 0
 local TallFeed = Feed:extend{}
-function TallFeed:_block(_, width)
-    local h = (self._body_h or 400) + K.px(80)
+function TallFeed:_units(width, height)
+    self._m = self:_metrics(width, height)
+    return {{kind = "tall", h = height + K.px(80)}, {kind = "tall", h = height + K.px(80)}}
+end
+function TallFeed:_build(unit, m)
     local cell = K.tap(require("ui/widget/verticalgroup"):new{align="left", K.text("封面卡片"),
-        K.vspace(h), K.rule(width)}, function() picked = picked + 1 end)
+        K.vspace(unit.h), K.rule(m.inner)}, function() picked = picked + 1 end)
     cell.book = {book_id = "tall"}
-    return require("ui/widget/verticalgroup"):new{align="left", cell}, {{cell}}, {}
+    return require("ui/widget/verticalgroup"):new{align="left", cell}, {{cell}}
 end
 local tfeed = TallFeed:new{title = "发现", sections = {{title = "一", kind = "covers", items = {}},
     {title = "二", kind = "covers", items = {}}}}
