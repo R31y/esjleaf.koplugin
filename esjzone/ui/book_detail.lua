@@ -7,7 +7,6 @@ local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local LineWidget = require("ui/widget/linewidget")
 local TextBoxWidget = require("ui/widget/textboxwidget")
-local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local K = require("esjzone.ui.kit")
 local Shell = require("esjzone.ui.shell")
@@ -131,7 +130,14 @@ function Detail:onSetRotationMode(rotation)
     if rotation ~= nil and rotation ~= require("device").screen:getRotationMode() then self:close() end
     return false
 end
-function Detail:onShowingReader() self:close() end
+function Detail:onShowingReader()
+    Shell.onShowingReader(self)
+    self:close()
+end
 Detail.onSetupShowReader = Detail.onShowingReader
-function Detail:onShow() UIManager:setDirty(self, "ui") end
+function Detail:onShow() Shell.onShow(self) end
+-- Registers the detail's cover queue again (e.g. after covers were switched back on).
+function Detail:queueCovers()
+    if self.on_load_covers and not self.closed then self.on_load_covers() end
+end
 return Detail

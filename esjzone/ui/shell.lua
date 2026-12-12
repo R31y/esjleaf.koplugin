@@ -247,6 +247,11 @@ function Shell:onShow()
     -- A fullscreen view appeared: a covered cover queue stops (its timers too).
     if Shell.after_show then Shell.after_show(self) end
 end
+-- ReaderUI is about to open (also a native reload or document switch, after which no ESJReader
+-- plugin instance receives this broadcast): views left open here hold their cover queue.
+function Shell:onShowingReader()
+    if Shell.on_showing_reader then Shell.on_showing_reader(self) end
+end
 function Shell:paintTo(bb, x, y)
     FocusManager.paintTo(self, bb, x, y)
     -- KOReader paints only uncovered windows: being painted means being visible.

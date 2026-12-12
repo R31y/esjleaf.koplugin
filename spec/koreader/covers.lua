@@ -198,14 +198,18 @@ local Shell=require("esjzone.ui.shell")
 local jobs,submitted={},0
 local fbus={isPaused=function() return false end,
     submit=function(_,_,payload,_,cb) submitted=submitted+1; jobs[#jobs+1]={id=payload.book_id,cb=cb}; return "j"..submitted end}
-local lq=Covers.new{store=cold.store,bus=fbus,max_in_flight=1,schedule=function(_,fn) fn() end}
+local later={}
+local lq=Covers.new{store=cold.store,bus=fbus,max_in_flight=1,
+    schedule=function(d,fn) if d==0 then fn() else later[#later+1]=fn end end}
 screens.cover_service=lq
 Shell.after_close=function() lq:wakeSoon() end
 Shell.after_paint=function(v) lq:painted(tostring(v)) end
+Shell.on_showing_reader=function() lq:hold() end
 local function shelf(start_id)
     local list={}
     for n=start_id,start_id+2 do list[#list+1]={book_id=tostring(n),title="队列 "..n,cover_url="https://covers.invalid/q"..n..".png"} end
-    local v=Library:new{title="队列",books=list,cover_path=function(book) return lq:token(book) end}
+    local v=Library:new{title="队列",books=list,cover_path=function(book) return lq:token(book) end,
+        on_load_covers=function(visible_books,shown) screens:loadCovers(visible_books,shown) end}
     UIManager:show(v); UIManager:forceRePaint()
     screens:loadCovers(v:visibleBooks(),v)
     return v
@@ -241,6 +245,23 @@ local real_queue=under.queueCovers
 under.queueCovers=function(self) queued=queued+1; return real_queue(self) end
 under:onSetDimensions()
 assert(queued==1,"a resize registers the cover queue again")
-lq:stop(); under:close(); Shell.after_close=nil; Shell.after_paint=nil
+-- ReaderUI opening (also a native reload/switch: the broadcast reaches only open windows) holds the
+-- queue; the exposed shelf is painted but starts nothing until ReaderReady.
+local held_before=submitted
+UIManager:broadcastEvent(require("ui/event"):new("ShowingReader"))
+assert(lq._held,"the open shelf forwards ShowingReader")
+for _=1,#jobs do table.remove(jobs,1).cb(nil,{code="COVER_FETCH_FAILED"}) end
+UIManager:setDirty(under,"ui"); UIManager:forceRePaint()
+assert(submitted==held_before,"nothing starts while the reader is opening")
+lq:release()
+assert(submitted==held_before+1 and lq._hold_cb==nil,"release continues and cancels the watchdog")
+-- Covers off drops retained views; back on, open views register again.
+require("ffi/util").usleep(150000); UIManager:_checkTasks() -- run registrations queued earlier
+lq:setEnabled(false); assert(next(lq._views)==nil)
+lq:setEnabled(true); screens:requeueOpenCovers()
+require("ffi/util").usleep(150000); UIManager:_checkTasks()
+assert(lq._views[tostring(under)] and lq._target and lq._target.owner==tostring(under),"re-enabled covers re-register open views")
+lq:stop(); under:close(); Shell.after_close=nil; Shell.after_paint=nil; Shell.on_showing_reader=nil
+assert(lq:hold()==nil and lq._hold_cb==nil,"no hold timer without registered views")
 print("PASS native cover queue follows the window stack: top view served, fullscreen reader pauses, uncover repaint wakes, other host's exit scoped, resize requeues")
 UIManager:quit(0)

@@ -186,6 +186,8 @@ function Screens:coverService()
     -- The plugin shares one Covers across screens and hosts (see ESJ:coverService).
     if not self.cover_service and self.plugin and self.plugin.coverService then
         self.cover_service=self.plugin:coverService()
+        -- Rendering reads the in-memory switch; it starts from the saved preference.
+        if self:preferences().covers==false then self.cover_service:setEnabled(false) end
     end
     if not self.cover_service then
         local Covers=require("esjzone.services.covers")
@@ -238,6 +240,13 @@ function Screens:loadCovers(books,view,on_done,priorities)
         end
         return 0
     end)
+end
+-- Views left open (also under other windows) register their cover queue again.
+function Screens:requeueOpenCovers()
+    for _,entry in ipairs(UIManager._window_stack or {}) do
+        local w=entry.widget
+        if w.queueCovers and not w.closed then w:queueCovers() end
+    end
 end
 function Screens:nav(active)
     return {active=active,items={
@@ -297,10 +306,9 @@ function Screens:libraryView(options)
     for _,book in ipairs(options.books or {}) do
         if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false end
     end
-    local show_covers=self:preferences().covers~=false
     local urls,covers=self:coverURLs(),self:coverService()
     options.cover_path=function(book)
-        if not show_covers then return nil end
+        if not self:coverService():isEnabled() then return nil end
         book.cover_url=book.cover_url or urls[book.book_id] or nil
         return covers:token(book)
     end
@@ -360,7 +368,11 @@ function Screens:more()
         {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
             prefs.covers=prefs.covers==false
             local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed)
-            if ok then self:coverService():setEnabled(prefs.covers~=false) end
+            if ok then
+                local enabled=prefs.covers~=false
+                self:coverService():setEnabled(enabled)
+                if enabled then self:requeueOpenCovers() end
+            end
             -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
             if not ok then self:more(); return self:error(e) end
             self:more()
@@ -506,12 +518,11 @@ end
 function Screens:discovery()
     if not self.app:account() then return self:home() end
     local view
-    local show_covers=self:preferences().covers~=false
     view=require("esjzone.ui.feed"):new{title="首页",caption="正在读取…",nav=self:nav("discover"),
         restore_page=(self:rootState("home") or {}).page or 1,
         actions=self:rootActions{self:searchAction()},
         cover_path=function(book)
-            if not show_covers then return nil end
+            if not self:coverService():isEnabled() then return nil end
             return self:coverService():token(book)
         end,
         on_load_covers=function(books,v)
@@ -686,10 +697,9 @@ end
 function Screens:showDetail(book)
     local Detail=require("esjzone.ui.book_detail")
     local covers=self:coverService()
-    local show_covers=self:preferences().covers~=false
     local entry,progress=self:localProgress(book)
     local view
-    view=Detail:new{book=book,cover_path=show_covers and covers:token(book) or nil,
+    view=Detail:new{book=book,cover_path=covers:isEnabled() and covers:token(book) or nil,
         read_label=entry and ("继续阅读 · "..entry.title) or progress and "继续阅读" or "开始阅读",
         on_catalog=function() self:catalog(book) end,
         on_read=function() self:continueLocal(book) end,
@@ -700,11 +710,14 @@ function Screens:showDetail(book)
             local TextViewer=require("ui/widget/textviewer")
             self:showWindow(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
         end}
-    if not self:showWindow(view) then return nil end
     -- Also when the stored cover could not be shown (the slot fell back to the jacket).
-    if show_covers and (not view.cover_path or not (view.cover_slot and view.cover_slot:isLoaded())) then
-        self:loadCovers({book},view,function() view:setCover(covers:token(book)) end)
+    view.on_load_covers=function()
+        if not (view.cover_path and view.cover_slot and view.cover_slot:isLoaded()) then
+            self:loadCovers({book},view,function() view:setCover(covers:token(book)) end)
+        end
     end
+    if not self:showWindow(view) then return nil end
+    view:queueCovers()
     return view
 end
 function Screens:continueLocal(book)

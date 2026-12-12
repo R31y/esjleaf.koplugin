@@ -34,6 +34,7 @@ function ESJ:coverService()
         Shell.after_close=function() shared_covers:wakeSoon() end
         Shell.after_show=function() shared_covers:wakeSoon() end
         Shell.after_paint=function(view) shared_covers:painted(tostring(view)) end
+        Shell.on_showing_reader=function() shared_covers:hold() end
     end
     return shared_covers
 end

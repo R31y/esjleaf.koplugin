@@ -296,13 +296,18 @@ function Covers:_top()
     return best
 end
 
--- Make the top snapshot the target; a newly active view repaints its stored covers first.
+-- Make the top snapshot the target; a newly active view repaints its stored covers first, and so
+-- does the same view after a cover was stored while it could not be repainted (covered or held).
 function Covers:_syncTarget()
     local top = self:_top()
     if top ~= self._target then
         if not top or not self._target or top.id ~= self._target.id then self._failed = {} end
         self._target = top
+        self._repaint_due = false
         if top then self:_repaint(top) end
+    elseif top and self._repaint_due then
+        self._repaint_due = false
+        self:_repaint(top)
     end
     return top
 end
@@ -346,19 +351,25 @@ end
 -- While ReaderUI is being opened (ShowingReader until ReaderReady) nothing new starts: the views
 -- exposed for a moment underneath are about to be covered. release() re-evaluates. A hold that is
 -- never released (the document failed to open) ends after `timeout` seconds.
+-- Without registered views there is nothing to hold (and no timer is armed).
 function Covers:hold(timeout)
-    self._hold_seq = (self._hold_seq or 0) + 1
-    local seq = self._hold_seq
+    if not next(self._views) then return end
     self._held = true
     self:_disarm("_rate_cb"); self:_disarm("_retry_cb"); self._stalled = false
-    self:_after(timeout or 15, function() if self._hold_seq == seq then self:release() end end)
+    self:_disarm("_hold_cb")
+    self:_arm("_hold_cb", timeout or 15, function() self:release() end)
 end
 
 function Covers:release()
+    self:_disarm("_hold_cb")
     if not self._held then return end
     self._held = false
+    -- A resume or reconnect may have arrived during the hold.
+    if not (self.bus.isPaused and self.bus:isPaused()) then self._paused = false end
     self:wakeSoon()
 end
+
+function Covers:isEnabled() return not self._disabled end
 
 -- Covers switched off: retained snapshots are dropped and nothing runs until a view registers
 -- again (views register only while covers are on).
@@ -515,7 +526,10 @@ function Covers:_submit(book, target)
             self._refused = true
             return
         end
-        if committed_key then self:_repaint(current, committed_key) end
+        if committed_key then
+            if visible(current) and not self._held then self:_repaint(current, committed_key)
+            else self._repaint_due = true end
+        end
         if stalled then
             self._stalled = true
             if self._in_flight == 0 then self:_arm("_retry_cb", 1, function() self._stalled = false; self:_pump() end) end
@@ -533,8 +547,8 @@ end
 -- Continue after suspend or a lost connection. Timers are recomputed: KOReader's timer clock
 -- stops during suspend, while a Retry-After deadline is wall-clock time.
 function Covers:resume()
-    if self._stopped or self._held then return end
-    self._paused = false
+    if self._stopped then return end
+    self._paused = false -- recorded during a hold too; only dispatch waits for release()
     self:_disarm("_rate_cb"); self:_disarm("_retry_cb")
     self._stalled = false
     self:_pump()
@@ -546,7 +560,7 @@ function Covers:inFlight() return self._in_flight end
 -- Nothing restarts the queue afterwards except a new schedule() call.
 function Covers:stop()
     self._target, self._views, self._stopped = nil, {}, true
-    self:_disarm("_rate_cb"); self:_disarm("_retry_cb")
+    self:_disarm("_rate_cb"); self:_disarm("_retry_cb"); self:_disarm("_hold_cb"); self._held = false
 end
 
 return Covers
