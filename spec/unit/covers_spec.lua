@@ -66,7 +66,8 @@ return function(t)
             local function le16(n) return string.char(n%256,math.floor(n/256)%256) end
             return "RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\157\1\42"..le16(w)..le16(h).."payload"
         end
-        local w,h=ImageProbe.check(webp(2900,4215),"image/webp"); t.eq(w,2900); t.eq(h,4215)
+        local w,h=ImageProbe.check(webp(2480,3508),"image/webp"); t.eq(w,2480); t.eq(h,3508)
+        local _,_,big=ImageProbe.check(webp(3100,3100),"image/webp"); t.eq(big,"COVER_TOO_LARGE","9 Mi pixel decode bound")
         local _,_,code=ImageProbe.check(webp(8193,10),"image/webp"); t.eq(code,"COVER_TOO_LARGE")
     end)
     t.test("Cover keys need a public HTTPS URL; books without one have no token",function()

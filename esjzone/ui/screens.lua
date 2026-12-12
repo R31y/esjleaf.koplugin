@@ -213,11 +213,10 @@ function Screens:loadCovers(books,view,on_done,priorities)
     local covers=self:coverService()
     local target=tostring(view)..":"..tostring(view.page)
     covers:schedule(books,priorities,function(ready)
-        if view.closed then return end
         if on_done then on_done()
         elseif view.refreshCovers then view:refreshCovers(ready)
         else view:refresh() end
-    end,target)
+    end,target,function() return not view.closed end)
 end
 function Screens:nav(active)
     return {active=active,items={
@@ -485,11 +484,12 @@ end
 function Screens:discovery()
     if not self.app:account() then return self:home() end
     local view
+    local show_covers=self:preferences().covers~=false
     view=require("esjzone.ui.feed"):new{title="首页",caption="正在读取…",nav=self:nav("discover"),
         restore_page=(self:rootState("home") or {}).page or 1,
         actions=self:rootActions{self:searchAction()},
         cover_path=function(book)
-            if self:preferences().covers==false then return nil end
+            if not show_covers then return nil end
             return self:coverService():token(book)
         end,
         on_load_covers=function(books,v)

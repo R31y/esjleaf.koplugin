@@ -187,11 +187,18 @@ UIManager:scheduleIn(0.05, function()
             return val, ferr
         end
 
+        -- 0. Staging directories left by a process that no longer exists are swept at startup.
+        local lfs = require("libs/libkoreader-lfs")
+        local stale = staging .. "/esj-bus-999999-1-1"
+        lfs.mkdir(stale)
+        local orphan = assert(io.open(stale .. "/j-1-1.part", "wb")); orphan:write("orphan"); orphan:close()
+
         -- 1. Clean exec ping: low RSS (< 24 MiB vs >140 MiB parent KOReader) and 1 worker spawn.
         local pong = assert(run_sync("ping", {}))
         assert(pong.pong == true and pong.pid > 0)
         assert(pong.rss_kb and pong.rss_kb < 24576, "expected clean worker RSS < 24 MiB, got " .. tostring(pong.rss_kb))
         assert(Telemetry.snapshot().counters.worker_spawns == 1)
+        assert(lfs.attributes(stale, "mode") == nil, "a dead process's staging directory is swept")
 
         -- 2. 5 sequential HTTP/1.1 Keep-Alive requests (including chunked gzip > 40 KiB staged to disk).
         local reused_count = 0

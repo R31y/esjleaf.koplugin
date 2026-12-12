@@ -600,6 +600,12 @@ end)()
     end
     local newest = active()
     assert(store:commitPublication(rec("/x/p.epub", "New")) and active() == newest, "identical repeat is a no-op")
+    -- Removing the active rendition while an identical one survives repairs the active pointer.
+    assert(store:replacePublications({rec("/x/p.epub", "New")}))
+    local after_active = active()
+    local surviving = assert(repo0.db:queryOne("SELECT rend_id FROM publication_renditions WHERE epub_path = ?;", {"/x/p.epub"}))[1]
+    assert(after_active == surviving, "active rendition must point at a surviving one")
+    assert(store:commitPublication(rec("/x/q.epub", "New")))
     assert(p.chapter_to_href["/forum/1/1.html"] == "c1.xhtml" and p.chapter_to_spine["/forum/1/1.html"] == 1)
 
     -- Steps cross KOReader's worker pipe (string.buffer), then commit to and reload from SQLite:

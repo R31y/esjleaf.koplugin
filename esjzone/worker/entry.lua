@@ -54,6 +54,8 @@ local auth_origin = "https://www.esjzone.cc"
 local auth_test_mode = false
 local auth_cafile = nil
 local auth_keep_alive = true
+-- Anonymous cover lookups share one site rate limit (HTTP 429 Retry-After) across jobs.
+local cover_pacing = {retry_until = 0}
 local auth_allow_gzip = false
 local auth_min_interval = 1.05
 local auth_last_request = nil
@@ -292,7 +294,7 @@ local function execute_job(task)
         }, task)
         return require("esjzone.worker.cover_job").run(h, payload, function(bytes)
             return write_staged(task.job_id, bytes)
-        end)
+        end, cover_pacing)
     end
 
     return nil, {code = "UNKNOWN_OP", message = "不支援的 worker 操作：" .. tostring(op), retryable = false}

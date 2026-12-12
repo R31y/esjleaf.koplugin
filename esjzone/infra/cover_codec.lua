@@ -1,6 +1,7 @@
 -- Cover images as stored: grayscale (BB8) thumbnails, ZSTD-compressed, at most MAX_W x MAX_H.
--- encode() decodes untrusted bytes with KOReader's native decoders (MuPDF; libwebp for WebP),
--- scales once, flattens onto white and compresses. It runs in the resident worker (no UI) or,
+-- encode() decodes untrusted bytes with KOReader's native decoders (MuPDF; libwebp for WebP; both
+-- decode the full source raster, bounded by ImageProbe.PIXEL_LIMIT), scales once, flattens onto
+-- white (honouring each decoder's alpha convention) and compresses. It runs in the resident worker (no UI) or,
 -- for EPUB packaging, in a forked task. decode() rebuilds a BB8 in about 0.1 ms.
 local ImageProbe = require("esjzone.infra.image_probe")
 local ZstdBB = require("esjzone.infra.zstd_bb")
@@ -27,21 +28,31 @@ local function fit(w, h, max_w, max_h)
     return math.max(1, math.floor(w * ratio)), math.max(1, math.floor(h * ratio))
 end
 
-local function render(bytes, mime, tw, th)
+-- A BB8 of tw x th, owned by the caller.
+local function render_gray(bytes, mime, tw, th)
+    local Mupdf = require("ffi/mupdf")
     if mime == "image/webp" then
-        local WebP = require("ffi/webp")
-        local doc = WebP.fromData(bytes, #bytes)
-        local ok, result = pcall(function()
-            local frame = doc:getFrameImage(1, true)
-            local scaled = require("ffi/mupdf").scaleBlitBuffer(frame, tw, th)
-            if scaled == frame then scaled = frame:copy() end
-            return scaled
+        -- libwebp yields straight alpha: flatten the (borrowed) frame first, then scale the gray copy.
+        local doc = require("ffi/webp").fromData(bytes, #bytes)
+        local gray, scaled
+        local ok, err = pcall(function()
+            gray = assert(ZstdBB.flattenToBB8(doc:getFrameImage(1, true)))
+            scaled = Mupdf.scaleBlitBuffer(gray, tw, th)
         end)
         pcall(doc.close, doc)
-        if not ok then error(result, 0) end
-        return result
+        if scaled ~= gray and gray then pcall(gray.free, gray) end
+        if not ok then
+            if scaled and scaled ~= gray then pcall(scaled.free, scaled) end
+            error(err, 0)
+        end
+        return scaled
     end
-    return require("ffi/mupdf").renderImage(bytes, #bytes, tw, th)
+    -- MuPDF yields premultiplied alpha.
+    local image = Mupdf.renderImage(bytes, #bytes, tw, th)
+    local ok, gray = pcall(ZstdBB.flattenToBB8, image, {premultiplied = true})
+    pcall(image.free, image)
+    if not ok or not gray then error("flatten", 0) end
+    return gray
 end
 
 -- {w, h, bb_type, stride, decoded_bytes, bytes = zstd string} or nil, err.
@@ -50,24 +61,36 @@ function CoverCodec.encode(bytes, mime, opts)
     local w, h, code = ImageProbe.check(bytes, mime)
     if not w then return fail(code) end
     local tw, th = fit(w, h, opts.max_w or CoverCodec.MAX_W, opts.max_h or CoverCodec.MAX_H)
-    local image, gray
+    local gray
     local ok, packed = pcall(function()
-        image = render(bytes, mime, tw, th)
-        gray = assert(ZstdBB.flattenToBB8(image))
+        gray = render_gray(bytes, mime, tw, th)
         return assert(ZstdBB.compressToString(gray))
     end)
     if gray then pcall(gray.free, gray) end
-    if image then pcall(image.free, image) end
     if not ok or type(packed) ~= "table" or type(packed.bytes) ~= "string" then return fail("COVER_DECODE") end
     return {w = packed.w, h = packed.h, bb_type = packed.bb_type, stride = packed.stride,
         decoded_bytes = packed.decoded_bytes, bytes = packed.bytes}
 end
 
--- A fresh BB8 owned by the caller, or nil.
+-- A fresh BB8 owned by the caller, or nil and an error. err.corrupt is true only when the stored
+-- data itself is bad (not for transient conditions such as memory or a missing native library).
+local TRANSIENT = {OOM = true, ZSTD_UNAVAILABLE = true, BLITBUFFER_UNAVAILABLE = true}
 function CoverCodec.decode(meta, bytes)
-    if type(meta) ~= "table" or type(bytes) ~= "string" then return nil end
-    local bb = ZstdBB.decompress(meta, bytes, #bytes)
-    return bb or nil
+    if type(meta) ~= "table" or type(bytes) ~= "string" then return nil, {code = "INVALID_BLOB", corrupt = true} end
+    local bb, e = ZstdBB.decompress(meta, bytes, #bytes)
+    if bb then return bb end
+    e = type(e) == "table" and e or {code = "COVER_DECODE"}
+    e.corrupt = not TRANSIENT[e.code]
+    return nil, e
+end
+
+-- Write a BB8 as an 8-bit grayscale PNG; true only when the encoder reports success.
+function CoverCodec.writePng(bb, path)
+    local ffi = require("ffi")
+    if bb:getType() ~= require("ffi/blitbuffer").TYPE_BB8 or bb.stride ~= bb:getWidth() then return false end
+    local ok, done = pcall(require("ffi/png").encodeToFile, path, ffi.cast("const unsigned char*", bb.data),
+        bb:getWidth(), bb:getHeight(), 1)
+    return ok and done == true
 end
 
 return CoverCodec

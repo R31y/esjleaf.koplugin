@@ -599,6 +599,12 @@ function AccountDB:replacePublications(records, check)
         local ok, e = self.db:run(
             "DELETE FROM publications WHERE pub_id NOT IN (SELECT pub_id FROM publication_renditions);")
         if not ok then return nil, e end
+        -- A surviving publication whose active rendition was removed points at its newest one.
+        ok, e = self.db:run([[UPDATE publications SET active_rend_id = (
+                SELECT r.rend_id FROM publication_renditions r WHERE r.pub_id = publications.pub_id
+                ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1)
+            WHERE active_rend_id IS NULL OR active_rend_id NOT IN (SELECT rend_id FROM publication_renditions);]])
+        if not ok then return nil, e end
         return true
     end)
 end

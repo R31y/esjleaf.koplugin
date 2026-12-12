@@ -148,4 +148,27 @@ return function(t)
         ok,e=downloads:commitStep(stepped)
         t.eq(ok,nil); t.eq(e.code,"NOT_FOUND"); t.eq(#store:listDownloadJobs(),0)
     end)
+    t.test("A temporary cover file is released after packaging, also when an existing EPUB is reused or the build fails",function()
+        serial=serial+1
+        local root=".work/test-cover-release/"..os.time().."-"..math.floor(os.clock()*1000000).."-"..serial
+        local store=require("spec.helpers.memory_store").new{root=root}
+        local client={chapter=function(_,entry) return {xhtml="<p>"..entry.title.."</p>",asset_refs={},completeness="complete"} end}
+        local issued,released=0,0
+        local png="\137PNG\13\10\26\10fixture"
+        local function cover()
+            issued=issued+1
+            local path=root.."/cover-"..issued..".png"
+            assert(Epub.mkdir(root)); local f=assert(io.open(path,"wb")); f:write(png); f:close()
+            return path,function() released=released+1; os.remove(path) end
+        end
+        local reading=Reading.new{store=store,client=client,root=root,cover=cover}
+        local entries={{kind="chapter",chapter_key="/forum/7/1.html",title="C1"}}
+        local book={book_id="7",title="Cover release"}
+        local first=assert(reading:prepare(book,entries))
+        t.eq(issued,1); t.eq(released,1); t.eq(io.open(root.."/cover-1.png","rb"),nil)
+        local again=assert(reading:prepare(book,entries,{offline=true}))
+        t.eq(again.epub_path,first.epub_path); t.eq(issued,2); t.eq(released,2,"reusing the EPUB still releases the cover")
+        reading.epub={build=function() error("disk failure") end}
+        t.ok(not pcall(reading.prepare,reading,{book_id="8",title="Fails"},entries)); t.eq(released,3)
+    end)
 end

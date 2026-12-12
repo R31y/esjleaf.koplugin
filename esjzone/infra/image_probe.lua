@@ -3,7 +3,9 @@
 local ImageProbe = {}
 
 ImageProbe.SOURCE_LIMIT = 16 * 1024 * 1024
-ImageProbe.PIXEL_LIMIT = 4096 * 4096
+-- MuPDF decodes the full source raster before scaling, so this bounds the worker's transient
+-- memory: 9 Mi pixels is at most 36 MiB as RGBA (an A4 scan at 300 dpi, 2480x3508, still fits).
+ImageProbe.PIXEL_LIMIT = 9 * 1024 * 1024
 ImageProbe.SIDE_LIMIT = 8192
 
 local function u16(s,p) local a,b=s:byte(p,p+1); return b and a*256+b or 0 end

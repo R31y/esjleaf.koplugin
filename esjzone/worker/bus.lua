@@ -208,6 +208,27 @@ function Bus:_cleanupStagingDir(remove_dir)
     end
 end
 
+-- A KOReader process that quit (or crashed) cannot remove its private staging directory; the next
+-- process removes those whose owning PID no longer exists. Only our own naming pattern, only real
+-- directories (never followed links), and only regular files inside them are removed.
+function Bus:_sweepStaleStagingDirs()
+    local base = self._staging_base
+    if lfs.attributes(base, "mode") ~= "directory" then return end
+    local me = PosixIpc.getpid()
+    for name in lfs.dir(base) do
+        local pid = tonumber(name:match("^esj%-bus%-(%d+)%-%d+%-%d+$"))
+        local dir = base .. "/" .. name
+        local attr = pid and pid ~= me and lfs.symlinkattributes(dir)
+        if attr and attr.mode == "directory" and not lfs.attributes("/proc/" .. pid, "mode") then
+            for file in lfs.dir(dir) do
+                local fattr = file ~= "." and file ~= ".." and lfs.symlinkattributes(dir .. "/" .. file)
+                if fattr and fattr.mode == "file" then os.remove(dir .. "/" .. file) end
+            end
+            pcall(lfs.rmdir, dir)
+        end
+    end
+end
+
 function Bus:_ensureStagingDir()
     if self._owns_staging_dir and self._staging_dir then return true end
     if lfs.attributes(self._staging_base, "mode") ~= "directory" then
@@ -216,6 +237,7 @@ function Bus:_ensureStagingDir()
     if lfs.attributes(self._staging_base, "mode") ~= "directory" then
         return fail("WORKER_SPAWN_FAILED", "無法建立暫存根目錄")
     end
+    self:_sweepStaleStagingDirs()
     for _ = 1, 16 do
         self._staging_attempt = self._staging_attempt + 1
         local candidate = string.format("%s/esj-bus-%d-%d-%d",

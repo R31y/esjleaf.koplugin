@@ -44,6 +44,16 @@ for name,source in pairs(sources) do
     assert(dark<60 and light>200,name.." pixels must survive: "..dark.."/"..light)
     print(string.format("PASS native encode %s: %d bytes -> %d (%.1f ms)",name,#source[1],#enc.bytes,took*1000))
 end
+-- MuPDF output is premultiplied: 50% transparent white over white must stay white (straight-alpha
+-- blending would darken it to about 191).
+-- (bb:writePNG would drop the alpha channel, so the RGBA fixture is encoded with ffi/png directly.)
+local px=ffi.new("unsigned char[?]",40*60*4)
+for i=0,40*60-1 do px[i*4],px[i*4+1],px[i*4+2],px[i*4+3]=255,255,255,128 end
+assert(require("ffi/png").encodeToFile(evidence.."/alpha.png",px,40,60,4))
+local aenc=assert(CoverCodec.encode(read(evidence.."/alpha.png"),"image/png"))
+local abb=assert(CoverCodec.decode(aenc,aenc.bytes))
+local white=abb:getPixel(10,10):getColor8().a; abb:free()
+assert(white>=245,"premultiplied alpha must be flattened as premultiplied, got "..white)
 local broken=sources.png[1]:sub(1,200)
 local bad,be=CoverCodec.encode(broken,"image/png")
 assert(bad==nil and (be.code=="COVER_DECODE" or be.code=="COVER_FORMAT"),"a truncated image fails cleanly")
@@ -86,7 +96,12 @@ end
 assert(fetches==12)
 
 -- 3. A fresh Covers (cold process) renders from SQLite: tokens from the key index, images from blobs.
-local cold=Covers.new{store=App.globalStore(data),http={fetchAsset=function() error("stored covers must not download") end}}
+local cold=Covers.new{store=App.globalStore(data),http=http}
+local real_fetch=http.fetchAsset
+http.fetchAsset=function(self,url,opts)
+    assert(url:match("/7[78]%.png$") or url:match("/99%.png$"),"stored covers must not download")
+    return real_fetch(self,url,opts)
+end
 local screens=Screens.new{app={store=cold.store,client={}}}
 screens.cover_service=cold
 require("esjzone.ui.kit").setCoverLoader(function(token) return cold:image(token) end)
@@ -121,10 +136,32 @@ assert(view2.cover_widgets[1].widget.cover_path and view2[1]==layout,"late cover
 view2:close(); view:close()
 
 -- 5. EPUB packaging gets a PNG exported from the stored cover; the stored blob is untouched.
-local png_path=assert(cold:exportPng(books[3],evidence.."/epub-covers"))
+local png_path,release=cold:exportPng(books[3],evidence.."/epub-covers")
+assert(png_path and release,"a stored cover exports")
+local second=assert(cold:exportPng(books[3],evidence.."/epub-covers"))
+assert(second~=png_path,"each export is a new file, never a reused one")
 local reread=assert(require("ui/renderimage"):renderImageFile(png_path,false))
 assert(reread:getWidth()==300 and reread:getHeight()==450); reread:free()
+release(); assert(io.open(png_path,"rb")==nil,"release removes the temporary PNG"); os.remove(second)
 assert(cold:exportPng({book_id="77",cover_url="https://covers.invalid/77.png"},evidence.."/epub-covers")==nil,
     "no fetch unless asked")
+local writes=0
+for _,name in ipairs({"putCoverBlob","touchCoverBlobs","evictCoversToBudget","deleteCoverBlob","setCoverUrls"}) do
+    local real=cold.store[name]
+    cold.store[name]=function(...) writes=writes+1; return real(...) end
+end
+local fetched_path,fetched_release=cold:exportPng({book_id="78",cover_url="https://covers.invalid/78.png"},
+    evidence.."/epub-covers",{fetch=true})
+assert(fetched_path and writes==0,"a packaging export fetches for itself and never writes the cover store")
+fetched_release()
+
+-- 6. A slot whose stored cover failed to load shows the jacket and reloads the same token later.
+local fails=true
+require("esjzone.ui.kit").setCoverLoader(function(token) if fails then return nil end return cold:image(token) end)
+local slot=require("esjzone.ui.kit").cover{path=cold:token(books[1]),title="重试",width=100,height=150}
+fails=false
+assert(slot:setCoverPath(cold:token(books[1]))==true,"an unchanged token reloads while the jacket is shown")
+assert(slot:setCoverPath(cold:token(books[1]))==false,"a loaded cover is not reloaded")
+slot:free()
 print("PASS native cover job + commit + cold SQLite render + slot repaint + EPUB PNG export")
 UIManager:quit(0)

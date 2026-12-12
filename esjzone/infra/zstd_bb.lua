@@ -48,7 +48,8 @@ end
 
 -- Flatten any BlitBuffer (including rotated/viewport sources) onto a white
 -- background into a canonical, unrotated, tight, owned 8-bit grayscale BB8.
-function ZstdBB.flattenToBB8(source)
+-- opts.premultiplied: the source alpha is premultiplied (MuPDF output); otherwise straight (libwebp).
+function ZstdBB.flattenToBB8(source, opts)
     if not ok_bb or not Blitbuffer then return fail("BLITBUFFER_UNAVAILABLE", "Blitbuffer unavailable") end
     if not source or type(source.getWidth) ~= "function" then return fail("INVALID_BB", "Invalid BlitBuffer") end
     local w, h = source:getWidth(), source:getHeight()
@@ -59,7 +60,11 @@ function ZstdBB.flattenToBB8(source)
     dest:fill(Blitbuffer.COLOR_WHITE)
     local src_type = source:getType()
     if src_type == Blitbuffer.TYPE_BB8A or src_type == Blitbuffer.TYPE_BBRGB32 then
-        dest:alphablitFrom(source, 0, 0, 0, 0, w, h)
+        if opts and opts.premultiplied then
+            dest:pmulalphablitFrom(source, 0, 0, 0, 0, w, h)
+        else
+            dest:alphablitFrom(source, 0, 0, 0, 0, w, h)
+        end
     else
         dest:blitFrom(source, 0, 0, 0, 0, w, h)
     end

@@ -606,8 +606,13 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
         end,function() self.sync_flushing=nil end)
     end)
 end
+function ESJ:resumeCovers()
+    local covers=self.screens and self.screens.cover_service
+    if covers then covers:resume() end
+end
 function ESJ:onNetworkConnected()
     if self.worker_bus then self.worker_bus:onNetworkConnected() end
+    self:resumeCovers()
     self:flushPending(false)
 end
 function ESJ:onNetworkDisconnecting()
@@ -657,6 +662,7 @@ end
 function ESJ:onResume()
     self.suspended=false
     if self.worker_bus then self.worker_bus:onResume() end
+    self:resumeCovers()
     if self.port then self.port:observe(self.ui,"Resume") end
     self:flushPending(false)
     if self.ui and self.ui._esj_hooked then self:schedulePreload() end

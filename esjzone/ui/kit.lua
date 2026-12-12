@@ -97,6 +97,7 @@ local function cover_widget(o)
     local w, h, depth = o.width, o.height, math.max(2, K.px(3))
     local inner_w, inner_h = w - depth - 2, h - depth - 2
     local content = valid_image(o.path, inner_w, inner_h)
+    o.loaded = content ~= nil
     if not content then
         local title = (o.title or "未命名作品"):gsub("[\r\n]+", " ")
         local area = Geom:new{w=inner_w, h=inner_h}
@@ -129,8 +130,10 @@ end
 function K.cover(o)
     local slot=FrameContainer:new{width=o.width,height=o.height,padding=0,margin=0,bordersize=0,cover_widget(o)}
     slot.cover_path=o.path
+    -- An unchanged token is reloaded only while its slot still shows the typographic jacket
+    -- (e.g. the stored cover was unreadable and has since been fetched again).
     function slot:setCoverPath(path)
-        if self.cover_path==path then return false end
+        if self.cover_path==path and (o.loaded or not path) then return false end
         local previous=self[1]
         o.path=path
         self[1]=cover_widget(o)

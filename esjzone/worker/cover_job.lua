@@ -1,21 +1,33 @@
 -- One cover fetch as the resident worker runs it (op "fetch_cover"): resolve the URL from the
 -- public detail page when unknown, download the image, encode it (CoverCodec) and stage the
 -- compressed bytes. `http` provides request{} and fetchAsset(); `stage(bytes)` writes the staged
--- file and returns its path. Returns a small receipt for Covers:commit().
+-- file and returns its path; `pacing` ({retry_until}) is shared by all cover jobs of the worker, so
+-- an HTTP 429 from the site holds every anonymous detail lookup until its Retry-After passes.
+-- Returns a small receipt for Covers:commit().
 local CoverCodec = require("esjzone.infra.cover_codec")
 local Hash = require("esjzone.infra.hash")
 
 local CoverJob = {}
 
-function CoverJob.run(http, payload, stage)
+function CoverJob.run(http, payload, stage, pacing, now)
+    pacing, now = pacing or {}, now or os.time
     local url = payload.url
     if url == nil then
+        if (pacing.retry_until or 0) > now() then
+            return nil, {code = "RATE_LIMITED", message = "RATE_LIMITED", retryable = true,
+                retry_after = pacing.retry_until - now()}
+        end
         local Routes = require("esjzone.adapters.esj.routes")
         local Pages = require("esjzone.adapters.esj.parsers.pages")
         local path = Routes.detail(tostring(payload.book_id or ""))
         if not path then return nil, {code = "COVER_METADATA", message = "COVER_METADATA", retryable = false} end
         local res, err = http:request{path = path, method = "GET", anonymous = true}
-        if not res then return nil, err end
+        if not res then
+            if type(err) == "table" and err.code == "RATE_LIMITED" then
+                pacing.retry_until = now() + math.max(1, tonumber(err.retry_after) or 60)
+            end
+            return nil, err
+        end
         if res.status ~= 200 then return nil, {code = "COVER_FETCH_FAILED", message = "detail " .. tostring(res.status), retryable = true} end
         local detail, pe = Pages.detail(res.body or "", tostring(payload.book_id))
         if not detail then return nil, pe end

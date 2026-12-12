@@ -216,7 +216,15 @@ function Reading:prepare(book, entries, options)
             if options.on_chapter then options.on_chapter(entry.chapter_key, #chapters) end
         end
     end
-    local cover_path = self.cover and self.cover(book,options) or nil
+    -- The cover may be a temporary file (exported for this package); it is released on every outcome.
+    local cover_path, release_cover
+    if self.cover then cover_path, release_cover = self.cover(book, options) end
+    local results = {pcall(self._package, self, book, options, chapters, assets, revisions, fresh, cover_path)}
+    if release_cover then pcall(release_cover) end
+    if not results[1] then error(results[2], 0) end
+    return unpack(results, 2, table.maxn(results))
+end
+function Reading:_package(book, options, chapters, assets, revisions, fresh, cover_path)
     if cover_path then revisions[#revisions + 1] = "cover:" .. Epub.fileDigest(cover_path) end
     local cover = cover_path and {path=cover_path, media_type="image/png"} or nil
     -- One-chapter files are named after the chapter so they stay distinct in KOReader's history.

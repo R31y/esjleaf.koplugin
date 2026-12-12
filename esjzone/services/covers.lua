@@ -5,7 +5,8 @@
 -- verifies the staged result and stores it. Rendering a cover decompresses its blob into a fresh
 -- BB8 (about 0.1 ms) owned by the widget that shows it; a small memory LRU keeps recently shown
 -- blobs so page turns read nothing from disk. Page turns never write: use is recorded in memory and
--- written in one batch right before the next eviction.
+-- written in one batch right before the next eviction. Only the UI process writes cover_blobs (a
+-- forked EPUB task reads, and encodes an uncached cover just for its own package).
 local CoverCodec = require("esjzone.infra.cover_codec")
 local Hash = require("esjzone.infra.hash")
 
@@ -27,8 +28,8 @@ function Covers.new(opts)
         max_in_flight = math.max(1, math.min(tonumber(opts.max_in_flight) or 4, 8)),
         _known = nil, _urls = nil,
         _mem = {}, _mem_bytes = 0, _mem_seq = 0,
-        _touched = {},
-        _jobs = {}, _in_flight = 0, _failed = {}, _target = nil,
+        _touched = {}, _corrupt = {},
+        _jobs = {}, _job_seq = 0, _in_flight = 0, _failed = {}, _target = nil, _paused = false,
     }, Covers)
 end
 
@@ -51,9 +52,10 @@ function Covers:rememberUrls(map)
         if urls[id] ~= url then changed = changed or {}; changed[id] = url end
     end
     if not changed then return true end
-    local ok, e = self.store:setCoverUrls(changed)
-    if not ok then self._urls = nil; return nil, e end
+    -- Memory is updated either way, so a failed write cannot make the same lookup run again.
     for id, url in pairs(changed) do urls[id] = url end
+    local ok, e = self.store:setCoverUrls(changed)
+    if not ok then return nil, e end
     return true
 end
 
@@ -122,6 +124,7 @@ function Covers:image(token)
     if item then
         self._mem_seq = self._mem_seq + 1
         item.seq = self._mem_seq
+        self._touched[key] = true
     else
         local meta, me = self.store:getCoverBlob(key, self.variant)
         if me then return nil end -- unreadable now; the cover stays known
@@ -135,8 +138,12 @@ function Covers:image(token)
         item = self._mem[key]
         self._touched[key] = true
     end
-    local bb = CoverCodec.decode(item.meta, item.bytes)
-    if not bb then self:_forget(key); pcall(self.store.deleteCoverBlob, self.store, key, self.variant) end
+    local bb, de = CoverCodec.decode(item.meta, item.bytes)
+    if not bb and de and de.corrupt then
+        -- Bad stored data: forget it now; it is deleted (a write) with the next stored cover.
+        self:_forget(key)
+        self._corrupt[key] = true
+    end
     return bb
 end
 
@@ -150,13 +157,19 @@ function Covers:_store(key, encoded, pinned)
     if known then known[key] = true end
     local cached = self._mem[key]
     if cached then self._mem_bytes = self._mem_bytes - cached.size; self._mem[key] = nil end
+    self._corrupt[key] = nil
+    for bad in pairs(self._corrupt) do
+        if self.store:deleteCoverBlob(bad, self.variant) then self._corrupt[bad] = nil end
+    end
     if next(self._touched) then
         if self.store:touchCoverBlobs(self._touched, self.variant, self.clock()) then self._touched = {} end
     end
     local protect = {[key] = true}
     for k in pairs(pinned or {}) do protect[k] = true end
-    local _, removed = self.store:evictCoversToBudget(self.disk_budget, protect)
-    for k in pairs(removed or {}) do self:_forget(k) end
+    local evicted, removed = self.store:evictCoversToBudget(self.disk_budget, protect)
+    if evicted then
+        for k in pairs(removed or {}) do self:_forget(k) end
+    end
     return true
 end
 
@@ -177,117 +190,136 @@ function Covers:commit(receipt, pinned)
         decoded_bytes = receipt.decoded_bytes, bytes = bytes}, pinned)
 end
 
--- In-process fetch (forked EPUB packaging task, or no worker): same format, same table.
-function Covers:fetchNow(book)
-    local url = self:urlFor(book)
-    if not url then return failure("COVER_MISSING") end
-    local key, ke = CoverCodec.key(url)
-    if not key then return nil, ke end
-    if not self.http or type(self.http.fetchAsset) ~= "function" then return failure("COVER_TRANSPORT") end
-    local asset, e = self.http:fetchAsset(url, {max_bytes = 16 * 1024 * 1024, allow_webp = true})
-    if not asset then return nil, e end
-    local encoded, ee = CoverCodec.encode(asset.body, asset.mime)
-    if not encoded then return nil, ee end
-    return self:_store(key, encoded)
-end
-
--- A PNG of the stored cover for EPUB packaging (fetched first when allowed), or nil.
+-- A temporary PNG of the cover for EPUB packaging, and a function that removes it. Read-only: the
+-- stored blob is used when present; otherwise (with opts.fetch) the cover is fetched and encoded
+-- for this package only. Each call writes a new file, so a stale or damaged PNG is never reused.
+local export_seq = 0
 function Covers:exportPng(book, directory, opts)
+    local url = self:urlFor(book)
+    local key = url and CoverCodec.key(url)
+    if not key then return nil end
     local token = self:token(book)
-    if not token and opts and opts.fetch then
-        if self:fetchNow(book) then token = self:token(book) end
+    local bb = token and self:image(token)
+    if not bb and opts and opts.fetch and self.http and type(self.http.fetchAsset) == "function" then
+        local asset = self.http:fetchAsset(url, {max_bytes = 16 * 1024 * 1024, allow_webp = true})
+        local encoded = asset and CoverCodec.encode(asset.body, asset.mime)
+        bb = encoded and CoverCodec.decode(encoded, encoded.bytes)
     end
-    if not token then return nil end
-    local path = directory .. "/" .. key_of(token) .. ".png"
-    local existing = io.open(path, "rb")
-    if existing then existing:close(); return path end
-    local bb = self:image(token)
     if not bb then return nil end
-    local ok = pcall(function()
-        local Epub = require("esjzone.infra.epub")
-        assert(Epub.mkdir(directory))
-        bb:writePNG(path .. ".tmp")
-        assert(os.rename(path .. ".tmp", path))
-    end)
+    export_seq = export_seq + 1
+    local path = string.format("%s/%s-%d-%d.png", directory, key, require("esjzone.worker.posix_ipc").getpid(), export_seq)
+    local made = require("esjzone.infra.epub").mkdir(directory)
+    local ok = made and CoverCodec.writePng(bb, path)
     bb:free()
-    if not ok then os.remove(path .. ".tmp"); return nil end
-    return path
+    if not ok then os.remove(path); return nil end
+    return path, function() os.remove(path) end
 end
 
 -- Scheduling ---------------------------------------------------------------------------------------
--- schedule(books, priorities, on_update, target): fetch missing covers through the worker, the
--- lowest priority tier first (1 = visible), at most max_in_flight at once, up to MAX_ATTEMPTS per
--- cover for the current target. on_update(ready_ids) runs after each completed cover. A new target
--- (another view or page) starts with fresh attempt counts. With nothing in flight, no timer runs.
-function Covers:schedule(books, priorities, on_update, target)
-    if not self.bus then return end
-    local urls = self:urls()
-    local known = self:_knownKeys()
-    if not urls or not known then return end
-    if not self._target or self._target.id ~= target then self._failed = {} end
-    priorities = priorities or {}
-    self._target = {id = target, books = books, priorities = priorities, on_update = on_update}
-    local needed, active = {}, nil
-    for _, book in ipairs(books or {}) do
-        local id = book.book_id
-        if id then
-            local url = self:urlFor(book)
-            local key = url and CoverCodec.key(url)
-            local missing = (key and not known[key]) or (not url and urls[id] == nil)
-            needed[id] = (self._failed[id] or 0) < Covers.MAX_ATTEMPTS and missing and not self._jobs[id] and book or nil
-            if needed[id] or self._jobs[id] then active = math.min(active or math.huge, priorities[id] or 1) end
-        end
-    end
-    for _, book in ipairs(books or {}) do
-        if self._in_flight >= self.max_in_flight then break end
-        local id = book.book_id
-        if id and needed[id] and (priorities[id] or 1) == active then
-            needed[id] = nil
-            self:_submit(book)
-        end
-    end
+-- schedule(books, priorities, on_update, target, alive): fetch missing covers through the worker,
+-- the lowest priority tier first (1 = visible), at most max_in_flight at once, up to MAX_ATTEMPTS
+-- per cover for the current target. on_update(ready_ids) runs after each completed cover. A new
+-- target (another view or page) starts with fresh attempt counts. alive() false (e.g. the view
+-- closed) ends the target: running covers are still stored, nothing new starts. Suspend, offline
+-- and cancellation pause the queue without using attempts; resume() continues it.
+local PAUSE = {SUSPENDED = true, NETWORK_OFFLINE = true, CANCELLED = true}
+
+local function alive(target)
+    return target and (not target.alive or target.alive())
 end
 
+function Covers:schedule(books, priorities, on_update, target, is_alive)
+    if not self.bus then return end
+    if not self._target or self._target.id ~= target then self._failed = {} end
+    self._target = {id = target, books = books, priorities = priorities or {}, on_update = on_update, alive = is_alive}
+    self._paused = false
+    self:_pump()
+end
+
+function Covers:_pump()
+    local target = self._target
+    if not alive(target) then self._target = nil; return end
+    if self._paused or self._pumping then return end
+    local urls, known = self:urls(), self:_knownKeys()
+    if not urls or not known then return end
+    self._pumping, self._stalled = true, false
+    local priorities = target.priorities
+    local function wanted(book)
+        local id = book.book_id
+        if not id or self._jobs[id] or (self._failed[id] or 0) >= Covers.MAX_ATTEMPTS then return false end
+        local url = self:urlFor(book)
+        local key = url and CoverCodec.key(url)
+        return (key and not known[key]) or (not url and urls[id] == nil)
+    end
+    local active
+    for _, book in ipairs(target.books or {}) do
+        local id = book.book_id
+        if id and (self._jobs[id] or wanted(book)) then active = math.min(active or math.huge, priorities[id] or 1) end
+    end
+    -- Re-checked per book: a submission can deliver older results synchronously.
+    for _, book in ipairs(target.books or {}) do
+        if self._in_flight >= self.max_in_flight or self._paused or self._stalled or self._target ~= target then break end
+        if (priorities[book.book_id] or 1) == active and wanted(book) then self:_submit(book, target) end
+    end
+    self._pumping = false
+end
+
+-- Covers of the visible tier are never evicted while a cover is stored.
 function Covers:_pinned()
-    local pinned = {}
-    for _, book in ipairs(self._target and self._target.books or {}) do
-        local key = self:key(book)
+    local pinned, target = {}, self._target
+    if not target then return pinned end
+    local top
+    for _, book in ipairs(target.books or {}) do
+        if book.book_id then top = math.min(top or math.huge, target.priorities[book.book_id] or 1) end
+    end
+    for _, book in ipairs(target.books or {}) do
+        local key = book.book_id and (target.priorities[book.book_id] or 1) == top and self:key(book)
         if key then pinned[key] = true end
     end
     return pinned
 end
 
-function Covers:_submit(book)
+function Covers:_submit(book, target)
     local id = book.book_id
     local url = self:urlFor(book)
-    self._jobs[id] = true
+    self._job_seq = self._job_seq + 1
+    local token = self._job_seq
+    self._jobs[id] = token
     self._in_flight = self._in_flight + 1
     local sync, done = true, false
     local function finish(result, err)
         if done then return end
         done = true
-        self._jobs[id] = nil
+        if self._jobs[id] == token then self._jobs[id] = nil end
         self._in_flight = math.max(0, self._in_flight - 1)
-        local ready = false
+        local current = self._target == target
+        local ready, failed = false, false
         if not result then
-            self._failed[id] = (self._failed[id] or 0) + 1
+            if err and PAUSE[err.code] then self._paused = true
+            elseif err and err.code == "IPC_BACKPRESSURE" then self._stalled = true -- refilled by the next completion
+            else failed = true end
         elseif result.missing then
-            self:rememberUrls({[id] = false})
+            if not self:rememberUrls({[id] = false}) then failed = true end
         else
-            if result.cover_url ~= url then self:rememberUrls({[id] = result.cover_url}) end
-            if self:commit(result, self:_pinned()) then ready = true
-            else self._failed[id] = (self._failed[id] or 0) + 1 end
+            if result.cover_url ~= url and not self:rememberUrls({[id] = result.cover_url}) then failed = true end
+            if self:commit(result, self:_pinned()) then ready = true else failed = true end
         end
-        local target = self._target
-        if sync or not target then return end
-        if ready and target.on_update then target.on_update({[id] = true}) end
-        self:schedule(target.books, target.priorities, target.on_update, target.id)
-        return err
+        if failed and current then self._failed[id] = (self._failed[id] or 0) + 1 end
+        if sync then return end
+        if ready and current and alive(target) and target.on_update then target.on_update({[id] = true}) end
+        self:_pump()
     end
     local payload = {book_id = id, url = url, variant = self.variant, max_w = CoverCodec.MAX_W, max_h = CoverCodec.MAX_H}
     local job, e = self.bus:submit("fetch_cover", payload, {lane = "cover"}, finish)
     sync = false
     if not job then finish(nil, e) end
+end
+
+-- Continue after suspend or a lost connection.
+function Covers:resume()
+    if not self._paused then return end
+    self._paused = false
+    self:_pump()
 end
 
 function Covers:inFlight() return self._in_flight end
