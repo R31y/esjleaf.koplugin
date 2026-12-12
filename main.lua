@@ -560,9 +560,9 @@ function ESJ:bindScreens()
         local selected={}
         for _,entry in ipairs(entries or {}) do if entry.kind~="volume" then selected[#selected+1]=entry end end
         options=options or {}
-        local job,err=services.download:enqueue({book=book,entries=selected,catalog_revision=book.catalog_revision},options)
+        local job,err,existed=services.download:enqueue({book=book,entries=selected,catalog_revision=book.catalog_revision},options)
         if not job then return screens:error(err) end
-        -- Deduplication may return an existing non-runnable task: inform honestly instead of announcing a new download.
+        -- Deduplication may return an existing task: report its real state without announcing a new admission.
         if job.state=="READY" then
             screens:notify("所选章节已完成下载")
             screens:jobDetail(job)
@@ -573,6 +573,12 @@ function ESJ:bindScreens()
             local label=require("esjzone.services.download_queue").stateLabel(job,{now=os.time()})
             screens:notify("已有相同下载任务（"..label.."），可在此继续或解锁")
             screens:jobDetail(job)
+            return job
+        end
+        if existed then
+            local label=require("esjzone.services.download_queue").stateLabel(job,{now=os.time()})
+            screens:notify("该下载任务已在进行中（"..label.."）")
+            self:downloadQueue():start()
             return job
         end
         self:downloadQueue():enqueueAndStart(job)
@@ -634,6 +640,7 @@ function ESJ:bindScreens()
                         if not plan then if pe and pe.code=="CANCELLED" then return end; return screens:error(pe) end
                         active,ae=self:guardContext(services.context); if not active then return screens:error(ae) end
                         local ok,ce=services.download:commitRemoval(plan); if not ok then return screens:error(ce) end
+                        if shared_downloads then shared_downloads:pruneRemovedJobs() end
                         view:close(); screens:localLibrary()
                         if type(ce)=="table" and #(ce.archived_paths or {})>0 then
                             screens:info("旧版本含标注，已归档保留")

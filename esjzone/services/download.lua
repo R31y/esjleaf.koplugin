@@ -425,14 +425,14 @@ function Download:enqueue(selection, options)
                 if ie then return nil, ie end
                 if intact then
                     local owned, oe=self:_owned(job); if not owned then return nil,oe end
-                    return job
+                    return job, nil, true
                 end
                 -- Result files were deleted or superseded: create a fresh job rather than returning stale READY.
                 stale_matches = stale_matches + 1
                 refresh_generation = math.max(refresh_generation, job.refresh_generation or 0)
             elseif not options.refresh or (job.state ~= "READY" and job.state ~= "FAILED" and job.state ~= "CANCELLED_RESUMABLE") then
                 local owned, oe=self:_owned(job); if not owned then return nil,oe end
-                return job
+                return job, nil, true
             else
                 refresh_generation=math.max(refresh_generation,job.refresh_generation or 0)
             end
@@ -516,13 +516,22 @@ function Download:resume(value)
     local job, e = locate(self, value)
     if not job then if e then return nil,e end; return failure("NOT_FOUND", "Download task was not found") end
     local owned, oe=self:_owned(job); if not owned then return nil,oe end
+    local dirty = {}
     if job.state ~= "READY" then
         local fresh, fe = self:checkFresh(job)
         if not fresh then return nil, fe end
-        -- Preserve retry_at so manual resume can never bypass server Retry-After pacing.
-        job.state = "QUEUED"; job.last_error = nil; job.attempts = nil
+        -- Persist reset chapter attempt counts into download_job_items so manual retry gets a fresh budget.
+        for ch_key in pairs(job.attempts or {}) do dirty[ch_key] = true end
+        job.attempts = nil
+        job.last_error = nil
+        -- Preserve retry_at and stay in RETRY_WAIT when a server Retry-After deadline is still active.
+        if job.retry_at and os.time() < job.retry_at then
+            job.state = "RETRY_WAIT"
+        else
+            job.state = "QUEUED"
+        end
     end
-    return self:_save(job, {})
+    return self:_save(job, dirty)
 end
 -- One bounded unit of work per invocation. Caller runs it in the cancellable
 -- worker and calls commitStep in the parent. Chapter cache is durable already.

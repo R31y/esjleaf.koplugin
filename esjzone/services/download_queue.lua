@@ -400,6 +400,7 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
         if cookie_sig(snap.jar) == submitted_sig then
             ctx.sync_cookies(res.cookies)
             self._synced_cookie_sig = cookie_sig(res.cookies)
+            if type(self.bus.updateCookies) == "function" then self.bus:updateCookies(res.cookies) end
         end
     end
     local jobs = services.download:list()
@@ -424,7 +425,6 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
         local persisted, pe = self:_persistStagedChapter(services, live, entry, res)
         cleanup_staged(res)
         if persisted then
-            self._storage_failures[job_id] = nil
             if not user_stopped then
                 live.completed = live.completed or {}
                 live.completed[chapter_key] = persisted.content_revision
@@ -439,6 +439,8 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
                     self:_handleStorageFailure(services, live, ce)
                     return
                 end
+                -- Clear storage failure counter only after the progress commit itself succeeded.
+                self._storage_failures[job_id] = nil
             end
         else
             err = pe
@@ -482,16 +484,16 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
             live.attempts = live.attempts or {}
             local attempts = (live.attempts[chapter_key] or 0) + 1
             live.attempts[chapter_key] = attempts
+            local server_wait = tonumber(err.retry_after)
+                or (err.retry_until and math.max(0, math.ceil(err.retry_until - self.clock())))
+                or (code == "RATE_LIMITED" and 60 or 0)
             if attempts > self.max_auto_retries then
-                -- Finite automatic retry budget exhausted: mark FAILED (部分失败), user may retry explicitly.
+                -- Finite automatic retry budget exhausted: mark FAILED, preserving any server Retry-After deadline.
                 live.state = "FAILED"
-                live.retry_at = nil
+                live.retry_at = server_wait > 0 and (self.clock() + server_wait) or nil
             else
                 live.state = "RETRY_WAIT"
                 local backoff = math.min(900, 2 ^ math.min(attempts, 9))
-                local server_wait = tonumber(err.retry_after)
-                    or (err.retry_until and math.max(0, math.ceil(err.retry_until - self.clock())))
-                    or (code == "RATE_LIMITED" and 60 or 0)
                 live.retry_at = self.clock() + math.max(backoff, server_wait)
             end
             local committed, ce = services.download:commitStep(live)
@@ -625,8 +627,9 @@ function Queue:_pump()
         skipped = skipped + 1
         entry = self:_nextUnfinishedChapter(next_job)
         if skipped >= Queue.MAX_CACHE_SKIP_PER_TICK and entry then
+            -- Positive delay lets KOReader poll input before the next cache-verification batch.
             self:_emit(false, services.download:list() or jobs)
-            self:_scheduleStep(0)
+            self:_scheduleStep(0.05)
             return
         end
     end
@@ -752,6 +755,19 @@ function Queue:unlock(job_id, secret, chapter_key)
     self._paused_offline = not self.is_online()
     self:refreshSummary()
     self:_scheduleStep(0)
+end
+
+-- Prune in-memory secrets belonging to jobs removed by library removal, and refresh summary.
+function Queue:pruneRemovedJobs()
+    local ctx = self.context()
+    local live_ids = {}
+    local jobs = ctx and ctx.services and ctx.services.download:list() or {}
+    for _, j in ipairs(jobs) do live_ids[tostring(j.job_id)] = true end
+    for skey in pairs(self._secrets) do
+        local jid = skey:match("^[^\0]*\0([^\0]*)\0")
+        if jid and not live_ids[jid] then self._secrets[skey] = nil end
+    end
+    self:_emit(true, jobs)
 end
 
 function Queue:onAccountChanged()

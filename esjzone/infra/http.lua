@@ -279,7 +279,14 @@ function Http:fetchAsset(url,opts)
             if r.status~=200 then
                 -- Permanent 4xx statuses (except 408/429) will not succeed on automatic retry.
                 local retryable = r.status>=500 or r.status==408 or r.status==429
-                return err("ASSET_FAILED","插圖下載失敗",retryable)
+                local _,ae=err("ASSET_FAILED","插圖下載失敗",retryable)
+                if r.status==429 then
+                    local raw=r.headers["retry-after"] or r.headers["Retry-After"] or ""
+                    local delay=tonumber(raw)
+                    if not delay then local date=Jar.parseHttpDate(raw); if date then delay=date-os.time() end end
+                    ae.retry_after=math.max(1,math.min(delay or 60,86400))
+                end
+                return nil,ae
             end
             local mime=(r.headers["content-type"] or ""):match("^([^;]+)")
             local body=r.body or ""

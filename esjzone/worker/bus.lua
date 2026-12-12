@@ -617,7 +617,8 @@ end
 
 -- Refresh cookies for the SAME generation without clearing Retry-After or resetting the pool.
 function Bus:updateCookies(cookies)
-    self._cookies = cookies or {}
+    self._config = self._config or {}
+    self._config.cookies = cookies or {}
     if self:isRunning() then
         local epoch = self._epoch
         local ok, err, tore_down = self:_sendCtl("configure", self:_buildConfigPayload())

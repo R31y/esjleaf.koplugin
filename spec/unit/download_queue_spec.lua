@@ -340,6 +340,107 @@ return function(t)
         t.eq(#h.bus.cookie_updates, 1, "same-gen cookie refresh must push via updateCookies")
     end)
 
+    t.test("manual resume resets persisted attempts while preserving future Retry-After", function()
+        local h = fake_harness()
+        local j = assert(h.download:enqueue({book = {book_id = "21", title = "重开书", author = "A"},
+            entries = {{chapter_key = "/forum/21/1.html", title = "1", kind = "chapter"}}}))
+        h.q:enqueueAndStart(j)
+        h.drain()
+        for attempt = 1, 3 do
+            h.bus.submitted[attempt].on_done(nil, {code = "TIMEOUT", retryable = true})
+            h.drain()
+            local cur = h.download:list()[1]
+            if attempt <= 2 then h.drain(cur.retry_at + 1) end
+        end
+        t.eq(h.download:list()[1].state, "FAILED")
+        -- Resume by ID must persist attempts=0 into download_job_items, giving a fresh retry budget.
+        assert(h.download:resume(j.job_id))
+        local reloaded = h.download:list()[1]
+        t.eq(reloaded.state, "QUEUED")
+        h.q:start()
+        h.drain()
+        t.eq(#h.bus.submitted, 4)
+        h.bus.submitted[4].on_done(nil, {code = "TIMEOUT", retryable = true})
+        h.drain()
+        t.eq(h.download:list()[1].state, "RETRY_WAIT", "reloaded job after resume must have a fresh retry budget")
+
+        -- Server Retry-After on resume keeps state in RETRY_WAIT until deadline passes.
+        local cur = h.download:list()[1]
+        cur.retry_at = os.time() + 120
+        cur.state = "PAUSED"
+        assert(h.store:saveDownloadJob(cur, {}))
+        assert(h.download:resume(cur.job_id))
+        t.eq(h.download:list()[1].state, "RETRY_WAIT", "resume must stay in RETRY_WAIT while retry_at is in the future")
+    end)
+
+    t.test("cached chapter skipping yields with positive delay after MAX_CACHE_SKIP_PER_TICK", function()
+        local h = fake_harness()
+        local entries = {}
+        for i = 1, 10 do
+            local ch = "/forum/22/" .. i .. ".html"
+            entries[i] = {chapter_key = ch, title = "第" .. i .. "章", kind = "chapter"}
+            local x = "<p>缓存正文" .. i .. "</p>"
+            local d = h.reading.root .. "/content/books/22/_2fforum_2f22_2f" .. i .. "_2ehtml"
+            assert(Epub.mkdir(d))
+            local px = d .. "/" .. Epub.digest(x) .. ".xhtml"
+            assert(Epub.atomicWrite(px, x))
+            assert(h.store:upsertChapterBlob({
+                book_id = "22", chapter_key = ch, title = entries[i].title,
+                xhtml_path = px, content_revision = Epub.digest(x), assets = {}, completeness = "complete",
+            }))
+        end
+        local j = assert(h.download:enqueue({book = {book_id = "22", title = "批量缓存书", author = "A"}, entries = entries}))
+        h.q:enqueueAndStart(j)
+        -- Drain at t=1000 only (0-delay): batch 1 processes exactly 8 chapters and yields with +0.05s.
+        h.drain(1000)
+        local done = 0
+        for _ in pairs(h.download:list()[1].completed or {}) do done = done + 1 end
+        t.eq(done, 8, "first tick must stop at 8 cached chapters and yield to input")
+        h.drain(1001)
+        t.eq(h.download:list()[1].state, "READY")
+    end)
+
+    t.test("storage retry budget is not reset when blob write succeeds but progress commit fails", function()
+        local h = fake_harness()
+        h.q.max_storage_retries = 2
+        local j = assert(h.download:enqueue({book = {book_id = "23", title = "锁冲突书", author = "A"},
+            entries = {{chapter_key = "/forum/23/1.html", title = "1", kind = "chapter"}}}, {refresh = true}))
+        local orig_commit = h.store.commitJobStep
+        local busy_commits = 0
+        h.store.commitJobStep = function(s, jb, dirty, pubs, opts)
+            if dirty and dirty["/forum/23/1.html"] and jb.state == "FETCH_CHAPTERS" then
+                busy_commits = busy_commits + 1
+                return nil, {code = "STORAGE_BUSY", message = "busy", retryable = true}
+            end
+            return orig_commit(s, jb, dirty, pubs, opts)
+        end
+        h.q:enqueueAndStart(j)
+        h.drain()
+        for attempt = 1, 3 do
+            local x = "<p>正文" .. attempt .. "</p>"
+            local s = write_stage(h.stage, "busy" .. attempt .. ".part", x)
+            h.bus.submitted[attempt].on_done({
+                chapter_key = "/forum/23/1.html", title = "1",
+                content_revision = Epub.digest(x), xhtml_path = s, xhtml_sha256 = Hash.sha256(x),
+                assets = {}, staged_paths = {s},
+            })
+            if attempt <= 2 then h.drain(1000 + attempt * 60) else h.drain(1500) end
+        end
+        t.eq(busy_commits, 3)
+        t.eq(h.download:list()[1].state, "FAILED", "exhausted storage retries must terminate job")
+    end)
+
+    t.test("Bus:updateCookies updates _config.cookies without resetting Retry-After", function()
+        local Bus = require("esjzone.worker.bus")
+        local b = Bus.new{staging_dir = tmpdir(), config = {origin = "http://127.0.0.1:9", test_mode = true}}
+        b._retry_until = 99999
+        b._retry_until_gen = 0
+        assert(b:updateCookies({{name = "sid", value = "fresh-cookie"}}))
+        local cfg = b:_buildConfigPayload()
+        t.eq(cfg.cookies[1].value, "fresh-cookie")
+        t.eq(b._retry_until, 99999, "updateCookies must preserve learned Retry-After")
+    end)
+
     t.test("retry backoff schedules once and offline disconnect pauses until reconnect", function()
         local h = fake_harness()
         local book = {book_id = "12", title = "重试书", author = "作者"}
