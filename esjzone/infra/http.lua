@@ -276,7 +276,11 @@ function Http:fetchAsset(url,opts)
             if location:sub(1,1)=="/" and location:sub(1,2)~="//" then location="https://"..host..location end
             url=location
         else
-            if r.status~=200 then return err("ASSET_FAILED","插圖下載失敗",true) end
+            if r.status~=200 then
+                -- Permanent 4xx statuses (except 408/429) will not succeed on automatic retry.
+                local retryable = r.status>=500 or r.status==408 or r.status==429
+                return err("ASSET_FAILED","插圖下載失敗",retryable)
+            end
             local mime=(r.headers["content-type"] or ""):match("^([^;]+)")
             local body=r.body or ""
             local kind

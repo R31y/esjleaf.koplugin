@@ -487,31 +487,40 @@ function Download:cancel(value)
     if job.state ~= "READY" then job.state = "CANCELLED_RESUMABLE" end
     return self:_save(job, {})
 end
+-- Read-only staleness check for offline_volume / offline_book jobs; persists FAILED only when
+-- the catalog or family actually became stale, without touching retry_at or state otherwise.
+function Download:checkFresh(job)
+    if job.pub_kind ~= "offline_volume" and job.pub_kind ~= "offline_book" then return true end
+    local fresh, fe = check_catalog_fresh(self.store, job.book_id, job.catalog_revision, job.pub_kind)
+    if not fresh then
+        if fe and fe.code == "CATALOG_STALE" then
+            job.state, job.last_error = "FAILED", "CATALOG_STALE"
+            local saved, se = self:_save(job, {})
+            if not saved then return nil, se end
+        end
+        return nil, fe
+    end
+    local fam_ok, fme = check_family_fresh(self.store, job.book_id, job.pub_kind, job.volume_key,
+        job.expected_family_gen, job.expected_family_rend_ids)
+    if not fam_ok then
+        if fme and fme.code == "LIBRARY_CHANGED" then
+            job.state, job.last_error = "FAILED", "LIBRARY_CHANGED"
+            local saved, se = self:_save(job, {})
+            if not saved then return nil, se end
+        end
+        return nil, fme
+    end
+    return true
+end
 function Download:resume(value)
     local job, e = locate(self, value)
     if not job then if e then return nil,e end; return failure("NOT_FOUND", "Download task was not found") end
     local owned, oe=self:_owned(job); if not owned then return nil,oe end
     if job.state ~= "READY" then
-        local fresh, fe = check_catalog_fresh(self.store, job.book_id, job.catalog_revision, job.pub_kind)
-        if not fresh then
-            if fe and fe.code == "CATALOG_STALE" then
-                job.state, job.last_error = "FAILED", "CATALOG_STALE"
-                local saved, se = self:_save(job, {})
-                if not saved then return nil, se end
-            end
-            return nil, fe
-        end
-        local fam_ok, fme = check_family_fresh(self.store, job.book_id, job.pub_kind, job.volume_key,
-            job.expected_family_gen, job.expected_family_rend_ids)
-        if not fam_ok then
-            if fme and fme.code == "LIBRARY_CHANGED" then
-                job.state, job.last_error = "FAILED", "LIBRARY_CHANGED"
-                local saved, se = self:_save(job, {})
-                if not saved then return nil, se end
-            end
-            return nil, fme
-        end
-        job.state = "QUEUED"; job.last_error = nil
+        local fresh, fe = self:checkFresh(job)
+        if not fresh then return nil, fe end
+        -- Preserve retry_at so manual resume can never bypass server Retry-After pacing.
+        job.state = "QUEUED"; job.last_error = nil; job.attempts = nil
     end
     return self:_save(job, {})
 end
@@ -621,6 +630,7 @@ function Download:step(value, options)
         local slice_key = #slices > 1 and ((job.volume_key or pub_kind) .. "#part-" .. idx) or nil
         local publication, e = self.reading:prepare(job.book, chunk_entries, {
             offline = true, defer_commit = true, verified = verified,
+            skip_cover_fetch = options and options.skip_cover_fetch == true,
             pub_kind = pub_kind, volume_key = job.volume_key, volume_title = job.volume_title,
             pinned = pinned, slice_key = slice_key, slice_index = idx, slice_count = #slices,
         })
@@ -713,5 +723,14 @@ function Download:commitStep(job)
         end
     end
     return true, type(info) == "table" and {archived_paths = info.archived_paths or {}} or nil
+end
+-- Remove newly built, unregistered EPUB files left over after a failed commitStep so
+-- subsequent retries do not accumulate .recovered-N.epub copies.
+function Download:cleanupUncommitted(job)
+    if type(job) ~= "table" then return end
+    for _, p in ipairs(job._created_files or {}) do
+        if not self:_shouldPreserve(p) and Epub.exists(p) then os.remove(p) end
+    end
+    job._created_files = nil
 end
 return Download

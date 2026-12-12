@@ -85,7 +85,7 @@ function Detail:_metaGroup(meta_w, title_lines)
     return meta
 end
 -- Honest local progress strip: only shown when a saved breakpoint exists.
-function Detail:_progressStrip(width)
+function Detail:_readingProgress(width)
     local info = self.progress_info
     if not info or not info.label then return nil end
     local label = K.text(info.label, {width=width, size=T.FONT.meta, color=K.MUTED})
@@ -175,7 +175,7 @@ function Detail:_renderWide(width, height)
     local right_w = math.min(K.px(640), inner - left_w - gap)
     local pad_v = K.px(T.SPACE.m)
     local actions, action_focus = self:_actionBlock(left_w, true)
-    local progress = self:_progressStrip(left_w)
+    local progress = self:_readingProgress(left_w)
     local left_fixed = pad_v * 2 + actions:getSize().h + K.px(T.SPACE.m)
         + (progress and (progress:getSize().h + K.px(T.SPACE.s)) or 0)
     local max_cover_h = math.max(K.px(84), height - left_fixed)
@@ -208,7 +208,7 @@ function Detail:renderBody(width, height)
     local pad_top = K.px(T.SPACE.m)
     local pad_bot = K.px(T.SPACE.s)
     local actions, action_focus = self:_actionBlock(inner, false)
-    local progress = self:_progressStrip(inner)
+    local progress = self:_readingProgress(inner)
     local min_summary = K.px(T.HIT_MIN) + K.px(T.SPACE.xs) + math.floor(K.face(T.FONT.body).size * 1.3 + 0.5)
     local non_hero = pad_top + pad_bot + K.px(T.SPACE.m) + actions:getSize().h + K.px(T.SPACE.m)
         + (progress and (progress:getSize().h + K.px(T.SPACE.s)) or 0) + min_summary

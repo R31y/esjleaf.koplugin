@@ -54,19 +54,32 @@ function Epub.mkdir(path)
     end
     return true
 end
+local atomic_seq = 0
+local function current_pid()
+    local ok_ipc, PosixIpc = pcall(require, "esjzone.worker.posix_ipc")
+    if ok_ipc and type(PosixIpc.getpid) == "function" then return PosixIpc.getpid() end
+    return 0
+end
 function Epub.atomicWrite(path, bytes)
-    local f = io.open(path .. ".tmp", "wb")
+    atomic_seq = atomic_seq + 1
+    local tmp = string.format("%s.tmp.%d.%d", path, current_pid(), atomic_seq)
+    local f = io.open(tmp, "wb")
     if not f then return err("DISK_FULL", "Cannot create content file") end
     local wrote = f:write(bytes)
     local closed = f:close()
-    if not wrote or not closed then os.remove(path .. ".tmp"); return err("DISK_FULL", "Cannot write content file") end
+    if not wrote or not closed then os.remove(tmp); return err("DISK_FULL", "Cannot write content file") end
     -- Versioned content files are never replaced.
     if exists(path) then
-        os.remove(path .. ".tmp")
+        os.remove(tmp)
         if Epub.fileDigest(path) ~= Epub.digest(bytes) then return err("CACHE_CORRUPT", "Existing content checksum does not match") end
         return true
     end
-    if not os.rename(path .. ".tmp", path) then os.remove(path .. ".tmp"); return err("DISK_FULL", "Cannot commit content file") end
+    if not os.rename(tmp, path) then
+        os.remove(tmp)
+        -- A concurrent writer may have committed identical immutable content first.
+        if exists(path) and Epub.fileDigest(path) == Epub.digest(bytes) then return true end
+        return err("DISK_FULL", "Cannot commit content file")
+    end
     return true
 end
 

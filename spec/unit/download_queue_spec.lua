@@ -25,11 +25,13 @@ local function fake_bus()
         submitted = {},
         cancelled = {},
         sessions = {},
+        cookie_updates = {},
         network_down = false,
         seq = 0,
     }
     function bus:isNetworkDown() return self.network_down end
     function bus:onSessionChanged(gen, jar) self.sessions[#self.sessions + 1] = {gen = gen, jar = jar} end
+    function bus:updateCookies(jar) self.cookie_updates[#self.cookie_updates + 1] = jar end
     function bus:submit(op, payload, opts, on_done)
         self.seq = self.seq + 1
         local id = "b-" .. self.seq
@@ -55,6 +57,15 @@ local function fake_harness()
     local timers, notices, summaries = {}, {}, {}
     local online = true
     local account_key, gen = "acct-q", 1
+    local current_jar = {{name = "sid", value = "v1"}}
+    local synced_jars = {}
+    local cover_fetch_calls = 0
+    local cover_skip_flags = {}
+    reading.cover = function(_, opts)
+        cover_fetch_calls = cover_fetch_calls + 1
+        cover_skip_flags[#cover_skip_flags + 1] = opts and opts.skip_cover_fetch == true
+        return nil
+    end
     local function schedule(delay, fn) timers[#timers + 1] = {at = now + (delay or 0), fn = fn} end
     local function unschedule(fn)
         for i = #timers, 1, -1 do if timers[i].fn == fn then table.remove(timers, i) end end
@@ -82,8 +93,12 @@ local function fake_harness()
             if not account_key then return nil end
             return {
                 services = {store = store, reading = reading, download = download},
-                snapshot = {account = {account_key = account_key}, generation = gen, jar = {{name = "sid", value = "v" .. gen}}},
+                snapshot = {account = {account_key = account_key}, generation = gen, jar = current_jar},
                 capabilities = client.capabilities,
+                sync_cookies = function(jar)
+                    synced_jars[#synced_jars + 1] = jar
+                    current_jar = jar
+                end,
             }
         end,
         schedule = schedule,
@@ -93,13 +108,17 @@ local function fake_harness()
         notify = function(msg) notices[#notices + 1] = msg end,
         on_change = function(sum) summaries[#summaries + 1] = sum end,
         throttle_s = 2,
+        max_auto_retries = 2,
     }
     return {
-        q = q, bus = bus, download = download, store = store, stage = stage,
+        q = q, bus = bus, download = download, reading = reading, store = store, stage = stage,
         notices = notices, summaries = summaries, timers = timers, drain = drain,
+        synced_jars = synced_jars, cover_skip_flags = cover_skip_flags,
         set_online = function(v) online = v; bus.network_down = not v end,
         set_now = function(v) now = v end,
-        set_account = function(k, g) account_key, gen = k, g end,
+        set_account = function(k, g) account_key, gen = k, g; current_jar = {{name = "sid", value = "v" .. tostring(g)}} end,
+        set_jar = function(jar) current_jar = jar end,
+        get_jar = function() return current_jar end,
     }
 end
 
@@ -176,7 +195,7 @@ return function(t)
         t.ok(not h.q:hasActiveTimer(), "waiting password must not spin timers")
 
         assert(h.download:resume(jobs[1]))
-        h.q:unlock(jobs[1].job_id, "secret-123")
+        h.q:unlock(jobs[1].job_id, "secret-123", "/forum/11/1.html")
         h.drain()
         t.eq(#h.bus.submitted, 2)
         t.eq(h.bus.submitted[2].payload.password, "secret-123")
@@ -190,7 +209,135 @@ return function(t)
         })
         h.drain()
         t.eq(h.download:list()[1].state, "READY")
-        t.eq(h.q._passwords[jobs[1].job_id], nil, "password cleared from memory after use")
+        t.eq(next(h.q._secrets), nil, "password cleared from memory after use")
+        t.ok(h.cover_skip_flags[1] == true, "background build must pass skip_cover_fetch=true")
+    end)
+
+    t.test("unlock secret is bound to its exact chapter and never spills when cached externally", function()
+        local h = fake_harness()
+        local book = {book_id = "15", title = "密章隔离书", author = "作者"}
+        local entries = {
+            {chapter_key = "/forum/15/1.html", title = "密章A", kind = "chapter"},
+            {chapter_key = "/forum/15/2.html", title = "密章B", kind = "chapter"},
+        }
+        local job = assert(h.download:enqueue({book = book, entries = entries}))
+        h.q:enqueueAndStart(job)
+        h.drain()
+        h.bus.submitted[1].on_done(nil, {code = "PASSWORD_REQUIRED", retryable = false})
+        h.drain()
+        -- User independently opens and caches chapter A before unlocking the job.
+        local x1 = "<p>外部解锁的章A</p>"
+        local dir = h.reading.root .. "/content/books/15/_2fforum_2f15_2f1_2ehtml"
+        assert(Epub.mkdir(dir))
+        local p1 = dir .. "/" .. Epub.digest(x1) .. ".xhtml"
+        assert(Epub.atomicWrite(p1, x1))
+        assert(h.store:upsertChapterBlob({
+            book_id = "15", chapter_key = "/forum/15/1.html", title = "密章A",
+            xhtml_path = p1, content_revision = Epub.digest(x1), assets = {}, completeness = "complete",
+        }))
+        assert(h.download:resume(job.job_id))
+        h.q:unlock(job.job_id, "secret-for-A", "/forum/15/1.html")
+        h.drain()
+        t.eq(#h.bus.submitted, 2)
+        t.eq(h.bus.submitted[2].payload.entry.chapter_key, "/forum/15/2.html")
+        t.eq(h.bus.submitted[2].payload.password, nil, "secret for chapter A must never be sent to chapter B")
+    end)
+
+    t.test("finite automatic retry cap stops retrying and failed build commit never spins at 0 delay", function()
+        local h = fake_harness()
+        local book = {book_id = "16", title = "上限书", author = "作者"}
+        local entries = {{chapter_key = "/forum/16/1.html", title = "一", kind = "chapter"}}
+        local job = assert(h.download:enqueue({book = book, entries = entries}))
+        h.q:enqueueAndStart(job)
+        h.drain()
+        -- max_auto_retries = 2: attempts 1 and 2 enter RETRY_WAIT; attempt 3 transitions to FAILED.
+        for attempt = 1, 3 do
+            h.bus.submitted[attempt].on_done(nil, {code = "TIMEOUT", retryable = true})
+            h.drain()
+            local cur = h.download:list()[1]
+            if attempt <= 2 then
+                t.eq(cur.state, "RETRY_WAIT")
+                h.drain(cur.retry_at + 1)
+            else
+                t.eq(cur.state, "FAILED")
+                t.ok(not h.q:hasActiveTimer(), "exhausted retries must stop scheduling")
+            end
+        end
+
+        -- Build commit failure when storage is completely full (even persisting FAILED fails):
+        -- must stop pumping immediately instead of spinning at 0 delay.
+        local h2 = fake_harness()
+        local b2 = {book_id = "17", title = "满盘书", author = "作者"}
+        local e2 = {{chapter_key = "/forum/17/1.html", title = "一", kind = "chapter"}}
+        local j2 = assert(h2.download:enqueue({book = b2, entries = e2}))
+        local x = "<p>正文</p>"
+        local d = h2.reading.root .. "/content/books/17/_2fforum_2f17_2f1_2ehtml"
+        assert(Epub.mkdir(d))
+        local px = d .. "/" .. Epub.digest(x) .. ".xhtml"
+        assert(Epub.atomicWrite(px, x))
+        assert(h2.store:upsertChapterBlob({
+            book_id = "17", chapter_key = "/forum/17/1.html", title = "一",
+            xhtml_path = px, content_revision = Epub.digest(x), assets = {}, completeness = "complete",
+        }))
+        local orig_commit = h2.store.commitJobStep
+        local fail_builds = 0
+        local block_all_commits = false
+        h2.store.commitJobStep = function(s, jb, dirty, pubs, opts)
+            if pubs or block_all_commits then
+                block_all_commits = true
+                if pubs then fail_builds = fail_builds + 1 end
+                return nil, {code = "DISK_FULL", message = "no space", retryable = false}
+            end
+            return orig_commit(s, jb, dirty, pubs, opts)
+        end
+        h2.q:enqueueAndStart(j2)
+        h2.drain()
+        t.eq(fail_builds, 1, "DISK_FULL build failure must not spin even when FAILED cannot be saved")
+        t.ok(not h2.q:hasActiveTimer(), "failed build must leave zero timers")
+    end)
+
+    t.test("single transport NETWORK_OFFLINE while connected retries per-job without stranding queue", function()
+        local h = fake_harness()
+        local j1 = assert(h.download:enqueue({book = {book_id = "18", title = "书1", author = "A"},
+            entries = {{chapter_key = "/forum/18/1.html", title = "1", kind = "chapter"}}}))
+        local j2 = assert(h.download:enqueue({book = {book_id = "19", title = "书2", author = "A"},
+            entries = {{chapter_key = "/forum/19/1.html", title = "1", kind = "chapter"}}}))
+        h.q:enqueueAndStart(j1)
+        h.q:enqueueAndStart(j2)
+        h.drain()
+        local first_ch = h.bus.submitted[1].payload.entry.chapter_key
+        -- Device is still online, but this single request got NETWORK_OFFLINE (e.g. DNS blip).
+        h.bus.submitted[1].on_done(nil, {code = "NETWORK_OFFLINE", retryable = true})
+        h.drain()
+        t.eq(#h.bus.submitted, 2, "second job must still run instead of stranding the whole queue")
+        t.ok(h.bus.submitted[2].payload.entry.chapter_key ~= first_ch, "must advance the other job")
+    end)
+
+    t.test("same-generation cookie refresh uses updateCookies and stale receipts never clobber newer cookies", function()
+        local h = fake_harness()
+        local j = assert(h.download:enqueue({book = {book_id = "20", title = "续期书", author = "A"},
+            entries = {
+                {chapter_key = "/forum/20/1.html", title = "1", kind = "chapter"},
+                {chapter_key = "/forum/20/2.html", title = "2", kind = "chapter"},
+            }}))
+        h.q:enqueueAndStart(j)
+        h.drain()
+        t.eq(#h.bus.sessions, 1)
+        -- Foreground silent renewal replaced cookies while keeping generation == 1.
+        h.set_jar({{name = "sid", value = "renewed"}})
+        local x1 = "<p>章一</p>"
+        local s1 = write_stage(h.stage, "r1.part", x1)
+        h.bus.submitted[1].on_done({
+            chapter_key = "/forum/20/1.html", title = "1",
+            content_revision = Epub.digest(x1), xhtml_path = s1, xhtml_sha256 = Hash.sha256(x1),
+            assets = {}, staged_paths = {s1},
+            cookies = {{name = "sid", value = "v1"}},
+        })
+        t.eq(#h.synced_jars, 0, "stale receipt must not overwrite renewed cookies")
+        t.eq(h.get_jar()[1].value, "renewed")
+        h.drain()
+        t.eq(#h.bus.sessions, 1, "same-gen cookie refresh must not reset_session")
+        t.eq(#h.bus.cookie_updates, 1, "same-gen cookie refresh must push via updateCookies")
     end)
 
     t.test("retry backoff schedules once and offline disconnect pauses until reconnect", function()

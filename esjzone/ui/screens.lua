@@ -1021,9 +1021,16 @@ function Screens:showDetail(book)
     end
     local progress_info
     if entry and total>0 then
-        local pct=idx/total
-        progress_info={chapter_index=idx,chapter_total=total,percent=pct,
-            label=string.format("本机进度：第 %d / %d 章 (%d%%)",idx,total,math.floor(pct*100+0.5))}
+        local frac=progress and tonumber(progress.chapter_fraction)
+        if frac and frac>=0 and frac<=1 then
+            local pct=math.max(0,math.min(1,((idx-1)+frac)/total))
+            progress_info={chapter_index=idx,chapter_total=total,percent=pct,
+                label=string.format("本机进度：第 %d / %d 章 (%d%%)",idx,total,math.floor(pct*100+0.5))}
+        else
+            -- Without a saved in-chapter fraction, report chapter index honestly (never show 100% at ch 1 start).
+            progress_info={chapter_index=idx,chapter_total=total,
+                label=string.format("本机进度：第 %d / %d 章",idx,total)}
+        end
     elseif progress then
         progress_info={label="已保存本机阅读断点"}
     end
@@ -1058,7 +1065,8 @@ function Screens:toggleFavorite(book,view)
     if not self:canWriteFavorite() then
         return self:info("网站收藏写回尚未完成真站验证，当前仅显示只读状态。")
     end
-    if not self.app:account() or book.is_favorite==nil then
+    local account=self.app:account()
+    if not account or account.auth_state=="EXPIRED" or book.is_favorite==nil then
         return self:info("无法确认当前收藏状态，请先登录或刷新详情。")
     end
     if view and view._favorite_busy then return end
@@ -1191,20 +1199,28 @@ end
 function Screens:bookCacheInfo(book)
     local store=self.app:accountStore()
     local pubs=store and store:listPublications(book.book_id) or {}
+    local archived_pubs=(store and store.listArchivedPublications and store:listArchivedPublications(book.book_id)) or {}
     local Epub=require("esjzone.infra.epub")
     local total_bytes,chapters,active_count,archived_count=0,0,0,0
-    local seen={}
-    for _,pub in ipairs(pubs) do
-        if pub.archived then archived_count=archived_count+1 else active_count=active_count+1 end
-        if pub.epub_path and Epub.exists(pub.epub_path) then
-            local f=io.open(pub.epub_path,"rb")
+    local seen,seen_paths={},{}
+    local function add_size(pub)
+        local p=pub and pub.epub_path
+        if p and not seen_paths[p] and Epub.exists(p) then
+            seen_paths[p]=true
+            local f=io.open(p,"rb")
             if f then total_bytes=total_bytes+(f:seek("end") or 0); f:close() end
         end
-        if not pub.archived then
-            for _,e in ipairs(pub.entries or {}) do
-                if not seen[e.chapter_key] then seen[e.chapter_key]=true; chapters=chapters+1 end
-            end
+    end
+    for _,pub in ipairs(pubs) do
+        active_count=active_count+1
+        add_size(pub)
+        for _,e in ipairs(pub.entries or {}) do
+            if not seen[e.chapter_key] then seen[e.chapter_key]=true; chapters=chapters+1 end
         end
+    end
+    for _,pub in ipairs(archived_pubs) do
+        archived_count=archived_count+1
+        add_size(pub)
     end
     local mb=string.format("%.2f MiB",total_bytes/(1024*1024))
     local rows={
@@ -1241,6 +1257,21 @@ function Screens:favorite(book,desired,detail_view)
             if detail_view and not detail_view.closed and detail_view.setFavorite then
                 detail_view:setFavorite(desired,true)
             end
+            -- Synchronize account-scoped detail & favorites caches so reopening reflects the write.
+            local store=self.app:accountStore()
+            if store and store.getCacheEntry and store.putCacheEntry and self.app.cacheKey then
+                local dk=self.app:cacheKey("detail",book.book_id)
+                local dc=store:getCacheEntry(dk)
+                if dc and type(dc.value)=="table" then
+                    dc.value.is_favorite=desired
+                    store:putCacheEntry(dk,"detail",dc.value,dc.fetched_at or os.time())
+                end
+                local fk=self.app:cacheKey("favorites","nil")
+                local fc=store:getCacheEntry(fk)
+                if fc and type(fc.value)=="table" then
+                    store:putCacheEntry(fk,"favorites",fc.value,0)
+                end
+            end
             local state=self:rootState("favorites")
             if state then state.fetched_at=0 end
             self:notify(desired and "已加入收藏" or "已取消收藏")
@@ -1270,17 +1301,36 @@ function Screens:catalog(book,opts)
     local query=opts.query
     local collapsed={}
     local chapters,vol_order,vol_stats={},{},{}
+    local current_vol_key
+    local vol_seq,last_raw_id,last_title=0,nil,nil
+    local chapter_vol={}
     for _,entry in ipairs(book.entries or {}) do
-        if entry.kind~="volume" then
+        if entry.kind=="volume" then
+            -- Explicit volume separator starts a distinct volume bucket even when titles repeat.
+            vol_seq=vol_seq+1
+            last_raw_id=entry.volume_id or ("__sep_"..vol_seq)
+            last_title=entry.title
+        else
             chapters[#chapters+1]=entry
             local vt=(entry.volume_title and entry.volume_title~="") and entry.volume_title or nil
-            if vt then
-                if not vol_stats[vt] then
-                    vol_stats[vt]={title=vt,total=0,done=0}
-                    vol_order[#vol_order+1]=vol_stats[vt]
+            local vid
+            if type(entry.volume_id)=="string" and entry.volume_id~="" then
+                vid=entry.volume_id
+            elseif vt then
+                if last_title~=vt or not last_raw_id then
+                    vol_seq=vol_seq+1; last_raw_id="__title_"..vol_seq; last_title=vt
                 end
-                vol_stats[vt].total=vol_stats[vt].total+1
-                if downloaded[entry.chapter_key] then vol_stats[vt].done=vol_stats[vt].done+1 end
+                vid=last_raw_id
+            end
+            chapter_vol[entry]=vid
+            if vid then
+                if not vol_stats[vid] then
+                    vol_stats[vid]={key=vid,title=vt or vid,total=0,done=0}
+                    vol_order[#vol_order+1]=vol_stats[vid]
+                end
+                vol_stats[vid].total=vol_stats[vid].total+1
+                if downloaded[entry.chapter_key] then vol_stats[vid].done=vol_stats[vid].done+1 end
+                if current and entry.chapter_key==current.chapter_key then current_vol_key=vid end
             end
         end
     end
@@ -1300,20 +1350,20 @@ function Screens:catalog(book,opts)
         for _,chapter in ipairs(list) do
             local match=not query or query=="" or (chapter.title or ""):find(query,1,true)
             if match then
-                local vt=(chapter.volume_title and chapter.volume_title~="") and chapter.volume_title or nil
-                if vt and vt~=seen_vol then
-                    seen_vol=vt
-                    local stat=vol_stats[vt]
-                    local vname=vt
-                    rows[#rows+1]={section_toggle=true,text=vname,collapsed=collapsed[vname]==true,
+                local vid=chapter_vol[chapter]
+                if vid and vid~=seen_vol then
+                    seen_vol=vid
+                    local stat=vol_stats[vid]
+                    local vkey=vid
+                    rows[#rows+1]={section_toggle=true,text=stat and stat.title or vkey,collapsed=collapsed[vkey]==true,
                         value=stat and (stat.done.."/"..stat.total.." 章") or nil,
                         callback=function()
-                            collapsed[vname]=not collapsed[vname] or nil
+                            collapsed[vkey]=not collapsed[vkey] or nil
                             rebuild_rows()
                         end}
-                    if not vol_row_index[vname] then vol_row_index[vname]=#rows end
+                    if not vol_row_index[vkey] then vol_row_index[vkey]=#rows end
                 end
-                if not (vt and collapsed[vt] and (not query or query=="")) then
+                if not (vid and collapsed[vid] and (not query or query=="")) then
                     local ch=chapter
                     local is_cur=current~=nil and ch.chapter_key==current.chapter_key
                     rows[#rows+1]={text=ch.title or "未命名章节",bold=is_cur,
@@ -1343,7 +1393,7 @@ function Screens:catalog(book,opts)
         end},
         {key="locate",text="定位当前",callback=function()
             if not current then return self:info("还没有这本书的本机阅读记录。") end
-            if current.volume_title and collapsed[current.volume_title] then collapsed[current.volume_title]=nil end
+            if current_vol_key and collapsed[current_vol_key] then collapsed[current_vol_key]=nil end
             if query and query~="" then
                 query=nil
                 view:setToolbarText("search","搜目录")
@@ -1360,12 +1410,12 @@ function Screens:catalog(book,opts)
         toolbar[#toolbar+1]={key="volumes",text="分卷 ▾",callback=function()
             local choices={}
             for _,stat in ipairs(vol_order) do
-                local vname=stat.title
-                choices[#choices+1]={text=vname.."（"..stat.done.."/"..stat.total.." 章）",callback=function()
-                    collapsed[vname]=nil
+                local vkey=stat.key
+                choices[#choices+1]={text=stat.title.."（"..stat.done.."/"..stat.total.." 章）",callback=function()
+                    collapsed[vkey]=nil
                     if query and query~="" then query=nil; view:setToolbarText("search","搜目录") end
                     rebuild_rows()
-                    if vol_row_index[vname] then view:goToIndex(vol_row_index[vname],true) end
+                    if vol_row_index[vkey] then view:goToIndex(vol_row_index[vkey],true) end
                 end}
             end
             self:choose("跳到分卷",choices)
@@ -1417,14 +1467,32 @@ function Screens:confirmDownload(book,raw_entries,options)
         return self:error{message="暂无可下载章节"}
     end
     local kind=options.pub_kind or "custom_selection"
-    local mode_label=kind=="offline_volume" and "按卷合包" or kind=="offline_book" and "整本合包" or "选章合包"
+    local eff_options={}
+    for k,v in pairs(options) do eff_options[k]=v end
+    -- A selection containing unsupported external chapters must never be registered as a complete
+    -- offline_book / offline_volume family or replace an existing complete family.
+    local downgraded=false
+    if #external>0 and (kind=="offline_book" or kind=="offline_volume") then
+        kind="custom_selection"
+        eff_options.pub_kind="custom_selection"
+        eff_options.volume_key=nil
+        eff_options.volume_title=nil
+        downgraded=true
+    end
+    local mode_label=kind=="offline_volume" and "按卷合包" or kind=="offline_book" and "整本合包"
+        or (#supported==1 and "单章离线" or "选章合包")
     local lines={
         (options.label or "确认后台下载").."（"..mode_label.."）",
         string.format("站内可下载：%d 章（已下载复用 %d 章，需联网 %d 章）",#supported,already,to_fetch),
     }
     if #external>0 then
-        lines[#lines+1]=string.format("注意：包含 %d 个站外章节无法自动下载，本次将仅下载上述 %d 个站内章节。",
-            #external,#supported)
+        if downgraded then
+            lines[#lines+1]=string.format("注意：包含 %d 个站外章节无法自动下载，本次将以选章合包仅保存上述 %d 个站内章节，不会覆盖已有整本或分卷。",
+                #external,#supported)
+        else
+            lines[#lines+1]=string.format("注意：包含 %d 个站外章节无法自动下载，本次将仅下载上述 %d 个站内章节。",
+                #external,#supported)
+        end
     end
     lines[#lines+1]="确认后立即加入后台队列，可继续看书。"
     return self:showWindow(ConfirmBox:new{
@@ -1432,12 +1500,12 @@ function Screens:confirmDownload(book,raw_entries,options)
         ok_text="开始后台下载",
         cancel_text="取消",
         ok_callback=function()
-            self:download(book,supported,options)
+            self:download(book,supported,eff_options)
         end,
     })
 end
--- Efficient download presets (UX_SPEC §3.6): volume, next 20/50, all unread, whole book,
--- start..end chapter range, or manual checkbox selection.
+-- Efficient download presets (UX_SPEC §3.6): current volume, pick volume, next 20/50,
+-- all unread, whole book, start..end chapter range, or manual checkbox selection.
 function Screens:downloadMenu(book,opts)
     opts=opts or {}
     local Packaging=require("esjzone.domain.packaging")
@@ -1460,6 +1528,30 @@ function Screens:downloadMenu(book,opts)
     local vols=Packaging.volumes(book.entries)
     local choices={}
     if #vols>1 then
+        -- Direct shortcut for the volume containing the current chapter (UX_SPEC §3.6).
+        local cur_vol
+        if current then
+            for _,vol in ipairs(vols) do
+                for _,e in ipairs(vol.entries) do
+                    if e.chapter_key==current.chapter_key then cur_vol=vol; break end
+                end
+                if cur_vol then break end
+            end
+        end
+        if cur_vol then
+            choices[#choices+1]={text="下载本卷 · "..cur_vol.volume_title.."（"..#cur_vol.entries.." 章）",callback=function()
+                local store=self.app:accountStore()
+                local pubs,pe
+                if store then pubs,pe=store:listPublications(book.book_id); if pe then return self:error(pe) end end
+                local resolved=Packaging.resolveVolumeTargets(pubs or {},vols)
+                local target=cur_vol
+                for _,rv in ipairs(resolved) do
+                    if rv.raw_volume_id==cur_vol.raw_volume_id and rv.volume_title==cur_vol.volume_title then target=rv; break end
+                end
+                self:confirmDownload(book,target.entries,{pub_kind="offline_volume",volume_key=target.volume_key,
+                    volume_title=target.volume_title,pinned=true,label="下载本卷 · "..target.volume_title})
+            end}
+        end
         choices[#choices+1]={text="按卷下载（共 "..#vols.." 卷）",callback=function() self:pickVolume(book,vols) end}
     end
     local remaining=#all_entries-start_idx+1
@@ -1656,7 +1748,7 @@ function Screens:pickChapters(book)
     self:pick("选择章节",items,function(n) return "下载 "..n.." 章" end,function(chosen)
         local entries={}
         for _,item in ipairs(chosen) do entries[#entries+1]=item.entry end
-        self:download(book,entries)
+        self:confirmDownload(book,entries,{pub_kind="custom_selection",pinned=true,label="手动选章"})
     end)
 end
 -- Reading/download methods are bound by the main composition root.

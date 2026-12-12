@@ -58,7 +58,6 @@ function Tap:init()
 end
 function Tap:onTapItem() if self.callback then self.callback() end; return true end
 function Tap:onHoldItem() (self.hold_callback or self.callback or function() end)(); return true end
-Tap.onPress = Tap.onTapItem
 function Tap:onFocus()
     if self.focus_border then self.frame.color = K.BLACK else self.frame.invert = true end
     return true

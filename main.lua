@@ -80,26 +80,67 @@ function ESJ:coverService()
     end
     return shared_covers
 end
+local cached_mem_mib
+local function device_mem_mib()
+    if cached_mem_mib ~= nil then return cached_mem_mib or nil end
+    local f = io.open("/proc/meminfo", "r")
+    if f then
+        local first = f:read("*l")
+        f:close()
+        local kb = first and tonumber(first:match("MemTotal:%s*(%d+)"))
+        if kb and kb > 0 then cached_mem_mib = math.floor(kb / 1024); return cached_mem_mib end
+    end
+    cached_mem_mib = false
+    return nil
+end
+local function shared_bound_snapshot()
+    if not shared_app then return nil end
+    local legacy=shared_app.client:snapshot()
+    if not shared_source then
+        if not (legacy and legacy.account and legacy.account.account_key) then return nil end
+        return legacy
+    end
+    local snap=shared_source.session:snapshot()
+    if type(snap)~="table" or type(snap.account)~="table" or not snap.account.account_key then return nil end
+    if not (legacy and legacy.account and legacy.account.account_key==snap.account.account_key) then return nil end
+    return snap
+end
+local function shared_cover_for(book,options)
+    local prefs=shared_app and shared_app.store and shared_app.store:getPreferences()
+    if type(prefs)=="table" and prefs.covers==false then return nil end
+    if not shared_covers then return nil end
+    -- Background builds always pass skip_cover_fetch=true (0 network I/O on the UI thread).
+    return shared_covers:exportPng(book,shared_app.root.."/cache/epub-covers",{fetch=not (options and options.skip_cover_fetch)})
+end
+-- Build services from module-level shared state so the background queue never pins a destroyed host.
+local function shared_queue_context()
+    if not shared_app then return nil end
+    local store=shared_app:accountStore(); if not store then return nil end
+    local snap=shared_bound_snapshot(); if not snap then return nil end
+    local Reading=require("esjzone.services.reading")
+    local Download=require("esjzone.services.download")
+    local reading=Reading.new{store=store,data_source=shared_source,client=shared_app.client,root=store.root,
+        cover=shared_cover_for}
+    local download=Download.new{store=store,reading=reading,account_key=snap.account.account_key,
+        mem_mib=device_mem_mib()}
+    return {
+        services={store=store,reading=reading,download=download,
+            context={account_key=snap.account.account_key,generation=snap.generation}},
+        snapshot=snap,
+        capabilities=shared_app.client.capabilities,
+        sync_cookies=function(jar)
+            shared_app.client.http.jar:load(jar)
+            shared_app:commitSession()
+        end,
+    }
+end
 -- One shared non-blocking background download queue for every host (UX_SPEC §3.7).
 function ESJ:downloadQueue()
     if not shared_downloads then
         local DownloadQueue=require("esjzone.services.download_queue")
         shared_downloads=DownloadQueue.new{
             bus=shared_bus,
-            context=function()
-                local services=self:services()
-                if not services then return nil end
-                local snap=self.app.client:snapshot()
-                return {
-                    services=services,
-                    snapshot=snap,
-                    capabilities=self.app.client.capabilities,
-                    sync_cookies=function(jar)
-                        self.app.client.http.jar:load(jar)
-                        self.app:commitSession()
-                    end,
-                }
-            end,
+            context=shared_queue_context,
             is_online=function()
                 if shared_bus and shared_bus:isNetworkDown() then return false end
                 local ok_nm,NetworkMgr=pcall(require,"ui/network/manager")
@@ -378,19 +419,6 @@ function ESJ:boundSnapshot()
     end
     return snap
 end
-local cached_mem_mib
-local function device_mem_mib()
-    if cached_mem_mib ~= nil then return cached_mem_mib or nil end
-    local f = io.open("/proc/meminfo", "r")
-    if f then
-        local first = f:read("*l")
-        f:close()
-        local kb = first and tonumber(first:match("MemTotal:%s*(%d+)"))
-        if kb and kb > 0 then cached_mem_mib = math.floor(kb / 1024); return cached_mem_mib end
-    end
-    cached_mem_mib = false
-    return nil
-end
 function ESJ:services()
     local store,e=self.app:accountStore(); if not store then return nil,e end
     local snapshot,se=self:boundSnapshot(); if not snapshot then return nil,se end
@@ -534,6 +562,19 @@ function ESJ:bindScreens()
         options=options or {}
         local job,err=services.download:enqueue({book=book,entries=selected,catalog_revision=book.catalog_revision},options)
         if not job then return screens:error(err) end
+        -- Deduplication may return an existing non-runnable task: inform honestly instead of announcing a new download.
+        if job.state=="READY" then
+            screens:notify("所选章节已完成下载")
+            screens:jobDetail(job)
+            return job
+        end
+        if job.state=="PAUSED" or job.state=="CANCELLED_RESUMABLE" or job.state=="FAILED"
+            or job.state=="BLOCKED" or job.state=="WAITING_PASSWORD" then
+            local label=require("esjzone.services.download_queue").stateLabel(job,{now=os.time()})
+            screens:notify("已有相同下载任务（"..label.."），可在此继续或解锁")
+            screens:jobDetail(job)
+            return job
+        end
         self:downloadQueue():enqueueAndStart(job)
         return job
     end
@@ -618,13 +659,20 @@ function ESJ:bindScreens()
             fn()
         end
     end
+    local function reload_job(services,job_id)
+        local list,le=services.download:list()
+        if not list then return nil,le end
+        for _,j in ipairs(list) do if j.job_id==job_id then return j end end
+        return nil
+    end
     screens.jobDetail=function(_,job)
         local services,e=self:services(); if not services then return screens:error(e) end
         -- Re-read the latest persisted state so live progress is shown accurately.
-        local all_jobs=services.download:list()
-        if all_jobs then
-            for _,j in ipairs(all_jobs) do if j.job_id==job.job_id then job=j; break end end
-        end
+        local job_id=type(job)=="table" and job.job_id or job
+        local live_init,le=reload_job(services,job_id)
+        if le then return screens:error(le) end
+        if not live_init then screens:info("该下载任务已不存在"); return screens:jobs() end
+        job=live_init
         local title=job.book and job.book.title or job.book_id or job.job_id
         local total,done=#(job.selected_chapters or {}),count(job.completed)
         local state_label=DownloadQueue.stateLabel(job,{offline=is_offline(),now=os.time()})
@@ -638,11 +686,20 @@ function ESJ:bindScreens()
             rows[#rows+1]={text="原因",value=Messages.text({code=job.last_error})}
         end
         local view
+        local function refresh_stale(msg,current_job)
+            screens:notify(msg)
+            if view and not view.closed then view:close() end
+            if current_job then screens:jobDetail(current_job) else screens:jobs() end
+        end
         if job.state=="QUEUED" or job.state=="FETCH_CHAPTERS" or job.state=="BUILD" or job.state=="RETRY_WAIT"
             or job.state=="PAUSED" or job.state=="WAITING_PASSWORD" then
             rows[#rows+1]={text="取消任务",callback=guarded(services,function()
-                local ok,ce=services.download:cancel(job); if not ok then return screens:error(ce) end
-                self:downloadQueue():cancelJob(job.job_id)
+                local cur,re=reload_job(services,job_id); if re then return screens:error(re) end
+                if not cur or cur.state=="READY" then
+                    return refresh_stale(cur and "该任务已完成，未取消" or "该任务已不存在",cur)
+                end
+                local ok,ce=services.download:cancel(job_id); if not ok then return screens:error(ce) end
+                self:downloadQueue():cancelJob(job_id)
                 view:close(); screens:jobs()
             end)}
         end
@@ -717,13 +774,23 @@ function ESJ:bindScreens()
                 local ok,oe=self:readerPort():open(target_pub,{user_initiated=true}); if not ok then screens:error(oe) end
             end)}
         elseif job.state=="WAITING_PASSWORD" then
+            local pw_chapter
+            for _,entry in ipairs(job.selected_chapters or {}) do
+                local fc=job.failed and job.failed[entry.chapter_key]
+                if fc=="PASSWORD_REQUIRED" or fc=="PASSWORD_REJECTED" then pw_chapter=entry.chapter_key; break end
+            end
             footer={text="输入章节密码解锁",callback=guarded(services,function()
                 screens:input("章节密码","输入密码后继续后台下载",function(password)
                     local active,ae=self:guardContext(services.context); if not active then return screens:error(ae) end
                     if not password or password=="" then return end
-                    local resumed,re=services.download:resume(job)
-                    if not resumed then return screens:error(re) end
-                    self:downloadQueue():unlock(job.job_id,password)
+                    local cur,re=reload_job(services,job_id); if re then return screens:error(re) end
+                    if not cur or cur.state~="WAITING_PASSWORD" then
+                        password=nil -- luacheck: ignore 311
+                        return refresh_stale("任务状态已更新",cur)
+                    end
+                    local resumed,rse=services.download:resume(job_id)
+                    if not resumed then return screens:error(rse) end
+                    self:downloadQueue():unlock(job_id,password,pw_chapter)
                     password=nil -- luacheck: ignore 311
                     if view and not view.closed then view:close() end
                     screens:notify("已提交密码，继续后台下载")
@@ -732,24 +799,32 @@ function ESJ:bindScreens()
             end)}
         elseif job.state=="QUEUED" or job.state=="FETCH_CHAPTERS" or job.state=="BUILD" or job.state=="RETRY_WAIT" then
             footer={text="暂停",callback=guarded(services,function()
-                local ok,pe=services.download:pause(job); if not ok then return screens:error(pe) end
-                self:downloadQueue():pauseJob(job.job_id)
+                local cur,re=reload_job(services,job_id); if re then return screens:error(re) end
+                if not cur or cur.state=="READY" then
+                    return refresh_stale(cur and "该任务已完成，未暂停" or "该任务已不存在",cur)
+                end
+                local ok,pe=services.download:pause(job_id); if not ok then return screens:error(pe) end
+                self:downloadQueue():pauseJob(job_id)
                 view:close(); screens:jobs()
             end)}
         else
             local retry_label=(job.state=="FAILED" or job.state=="BLOCKED") and "重试下载" or "继续下载"
             footer={text=retry_label,callback=guarded(services,function()
-                local ok,re=services.download:resume(job); if not ok then return screens:error(re) end
+                local cur,re=reload_job(services,job_id); if re then return screens:error(re) end
+                if not cur or cur.state=="READY" then
+                    return refresh_stale(cur and "该任务已完成" or "该任务已不存在",cur)
+                end
+                local ok,rse=services.download:resume(job_id); if not ok then return screens:error(rse) end
                 self:downloadQueue():start()
                 view:close(); screens:jobs()
             end)}
         end
         view=require("esjzone.ui.rows"):new{title=title,caption="下载任务",back=true,no_progress_strip=true,
             rows=rows,footer=footer,
-            actions={{text="刷新",callback=function() view:close(); screens:jobDetail(job) end},
+            actions={{text="刷新",callback=function() view:close(); screens:jobDetail(job_id) end},
                 {text="删除记录",callback=guarded(services,function()
-                    self:downloadQueue():cancelJob(job.job_id)
-                    local ok,re=services.download:retain(function(j) return j.job_id~=job.job_id end); if not ok then return screens:error(re) end
+                    self:downloadQueue():cancelJob(job_id)
+                    local ok,re=services.download:retain(function(j) return j.job_id~=job_id end); if not ok then return screens:error(re) end
                     self:downloadQueue():refreshSummary()
                     view:close(); screens:jobs()
                 end)}}}

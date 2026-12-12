@@ -615,6 +615,22 @@ function Bus:cancelLane(lane)
     return #removed_ids
 end
 
+-- Refresh cookies for the SAME generation without clearing Retry-After or resetting the pool.
+function Bus:updateCookies(cookies)
+    self._cookies = cookies or {}
+    if self:isRunning() then
+        local epoch = self._epoch
+        local ok, err, tore_down = self:_sendCtl("configure", self:_buildConfigPayload())
+        if not ok then
+            if not tore_down and self._epoch == epoch then
+                self:_teardown("WORKER_RESTARTED", "更新會話 Cookie 失敗", true, true)
+            end
+            return nil, err
+        end
+    end
+    return true
+end
+
 function Bus:onSessionChanged(new_gen, cookies)
     self._session_gen = tonumber(new_gen) or (self._session_gen + 1)
     self._config.cookies = cookies

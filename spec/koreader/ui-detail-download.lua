@@ -10,6 +10,7 @@ package.path = root .. "/?.lua;" .. package.path
 
 G_defaults = require("luadefaults"):open()
 G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
+G_reader_settings:saveSetting("extra_plugin_paths", {evidence .. "/plugins"})
 G_reader_settings:saveSetting("language", "zh_CN")
 require("gettext").changeLang("zh_CN")
 local Device = require("device")
@@ -89,7 +90,8 @@ UIManager:show(bg); paint()
 local global_store = App.globalStore(evidence .. "/store")
 local acct_store = App.accountStoreFor(evidence .. "/store", "acct-detail")
 local book = make_book()
-assert(acct_store:saveProgress({book_id = "50", chapter_key = "/forum/50/28.html", local_seq = 1, updated_at = os.time()}))
+assert(acct_store:saveProgress({book_id = "50", chapter_key = "/forum/50/28.html", chapter_fraction = 0.5,
+    local_seq = 1, updated_at = os.time()}))
 
 local fav_write_cap = "unknown"
 local set_fav_calls = 0
@@ -126,8 +128,25 @@ do
     assert(view.read_button[1].background == K.BLACK and view.read_button.label_widget.fgcolor == K.WHITE,
         "primary CTA must be solid black with white text")
     assert(view.read_button.text:find("第 28 章", 1, true), "read button must name current chapter")
-    assert(view.progress_info and view.progress_info.chapter_index == 28 and view.progress_info.chapter_total == 60,
-        "honest local progress mismatch")
+    assert(view.progress_info and view.progress_info.chapter_index == 28 and view.progress_info.chapter_total == 60
+        and view.progress_info.label:find("46%%") ~= nil,
+        "honest local progress mismatch: " .. tostring(view.progress_info and view.progress_info.label))
+    -- Simultaneous reading progress AND non-modal download ProgressStrip on Detail (no name clash,
+    -- keyboard Hold on strip does not crash, text update repaints strip in place).
+    local strip_taps = 0
+    view:setProgressStrip{text = "下载中 · 伴读 1/5 章", callback = function() strip_taps = strip_taps + 1 end}; paint()
+    assert(view.progress_strip_tap and view.progress_strip_widget, "detail failed to render download ProgressStrip")
+    inside_screen(view.progress_strip_tap, "detail_progress_strip")
+    local g_strip = view.render_generation
+    view:setProgressStrip{text = "下载中 · 伴读 2/5 章", callback = function() strip_taps = strip_taps + 1 end}; paint()
+    assert(view.render_generation == g_strip and view.progress_strip_widget.text == "下载中 · 伴读 2/5 章",
+        "detail ProgressStrip text update rebuilt the screen")
+    -- Move focus to the download strip row and send real Hold / Press events (P0-1 & P0-2 regression).
+    view.selected = {x = 1, y = #view.layout}
+    assert(pcall(UIManager.sendEvent, UIManager, Event:new("Hold")), "Hold on detail download strip crashed")
+    UIManager:sendEvent(Event:new("Press")); paint()
+    assert(strip_taps >= 1, "Press on focused detail download strip did not activate it")
+    view:setProgressStrip(nil); paint()
     assert(view.favorite_button.text == "未收藏", "unverified favorite_write must show read-only status")
     assert(view.action_buttons and view.action_buttons.refresh, "detail lacks header refresh action")
 
@@ -190,6 +209,11 @@ do
         if entry.item.value == "读到这里" and entry.widget == focused_widget then found_current = true end
     end
     assert(found_current, "locate did not jump to and focus the current chapter row")
+    -- Real Press (keyboard Enter) on the located row must open chapter 28, not toggle volume 1 (P0-1).
+    local read_ch
+    screens.read = function(_, _, entries) read_ch = entries[1].chapter_key end
+    UIManager:sendEvent(Event:new("Press")); paint()
+    assert(read_ch == "/forum/50/28.html", "Press on located chapter triggered wrong action: " .. tostring(read_ch))
 
     -- Reverse sort updates toolbar text and order in place.
     tap(cat.toolbar_buttons.sort)
@@ -210,19 +234,60 @@ do
     assert(joined:find("按卷下载", 1, true) and joined:find("后 20 章", 1, true) and joined:find("下载整本", 1, true)
         and joined:find("起止章节", 1, true) and joined:find("手动勾选", 1, true),
         "download presets incomplete: " .. joined)
-    -- Pick "下载整本": confirmation must warn about the 2 external chapters and offer the 43 supported ones.
+    -- Pick "下载整本": confirmation must warn about the 2 external chapters and downgrade to custom_selection.
     for _, row in ipairs(menu.buttons) do
         if row[1].text:find("下载整本", 1, true) then row[1].callback(); break end
     end
     paint()
     local confirm = top()
     assert(confirm and confirm.text and confirm.text:find("2 个站外章节", 1, true)
-        and confirm.text:find("58 章", 1, true) and confirm.text:find("整本合包", 1, true),
-        "confirm dialog missing external warning or counts: " .. tostring(confirm and confirm.text))
+        and confirm.text:find("58 章", 1, true) and confirm.text:find("选章合包", 1, true),
+        "confirm dialog missing external warning or downgrade: " .. tostring(confirm and confirm.text))
     UIManager:close(confirm); confirm.ok_callback(); paint()
-    assert(enqueued and #enqueued.entries == 58 and enqueued.opts.pub_kind == "offline_book",
-        "confirmed download did not pass the 58 supported chapters")
-    print("PASS download menu & confirmation: presets, explicit external-chapter warning, packaging mode")
+    assert(enqueued and #enqueued.entries == 58 and enqueued.opts.pub_kind == "custom_selection",
+        "mixed external whole-book must downgrade to custom_selection")
+    print("PASS download menu & confirmation: presets, explicit external-chapter warning, safe downgrade")
+end
+
+-- 3b. Real main.lua jobDetail: Press (Enter) on focused footer button does NOT trigger row 1
+--     (取消任务), and stale pause/cancel buttons cannot overwrite a job that already finished (P0-1 & P0-5).
+do
+    local PluginLoader = require("pluginloader")
+    local esj_plugin
+    for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjzone" then esj_plugin = item end end
+    local ok_p, host = PluginLoader:createPluginInstance(assert(esj_plugin), {ui = {menu = {registerToMainMenu = function() end}}})
+    assert(ok_p, host)
+    host.app.client.account = {account_key = "acct-stale-job", auth_state = "AUTHENTICATED"}
+    host.app.client.generation = 1
+    local svcs = assert(host:services())
+    local j = assert(svcs.download:enqueue({
+        book = {book_id = "77", title = "任务测试书", author = "作者"},
+        entries = {{chapter_key = "/forum/77/1.html", title = "第一章", kind = "chapter"}},
+    }))
+    local detail_view = assert(host.screens:jobDetail(j)); paint()
+    -- Focus the bottom footer button (暂停) and send real Enter (Press): must pause, NOT cancel!
+    detail_view.selected = {x = 1, y = #detail_view.layout}
+    UIManager:sendEvent(Event:new("Press")); paint()
+    local after_press = svcs.download:list()[1]
+    assert(after_press and after_press.state == "PAUSED",
+        "Enter on focused 暂停 triggered wrong action; state=" .. tostring(after_press and after_press.state))
+
+    -- Reopen while PAUSED, finish the job behind the scenes, then invoke stale 取消任务: must keep READY!
+    local stale_view = assert(host.screens:jobDetail(j.job_id)); paint()
+    local live_job = svcs.download:list()[1]
+    live_job.state = "READY"
+    live_job.publication = {epub_path = evidence .. "/done-77.epub"}
+    live_job.publications = {live_job.publication}
+    assert(svcs.store:saveDownloadJob(live_job, {}))
+    local cancel_row
+    for _, r in ipairs(stale_view.rows) do if r.text == "取消任务" then cancel_row = r; break end end
+    assert(cancel_row and cancel_row.callback, "missing cancel row")
+    cancel_row.callback(); paint()
+    local still_ready = svcs.download:list()[1]
+    assert(still_ready and still_ready.state == "READY" and still_ready.publication,
+        "stale jobDetail overwrote completed READY job: state=" .. tostring(still_ready and still_ready.state))
+    host.screens:exit(); paint()
+    print("PASS jobDetail: real Press activates focused footer (not row 1), stale view never overwrites READY")
 end
 
 -- 4. End-to-end real WorkerBus non-blocking background download:

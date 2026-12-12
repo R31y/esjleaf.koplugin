@@ -4,9 +4,14 @@
 -- content directory; staged worker files are verified by SHA-256 and always unlinked.
 local Epub = require("esjzone.infra.epub")
 local Hash = require("esjzone.infra.hash")
+local Messages = require("esjzone.ui.messages")
 
 local Queue = {}
 Queue.__index = Queue
+
+Queue.MAX_AUTO_RETRIES = 5
+Queue.MAX_STORAGE_RETRIES = 3
+Queue.MAX_CACHE_SKIP_PER_TICK = 8
 
 local function key_safe(value)
     return (tostring(value or ""):gsub("[^%w_-]", function(c) return string.format("_%02x", c:byte()) end))
@@ -41,6 +46,21 @@ end
 
 local function is_runnable_state(state)
     return state == "QUEUED" or state == "FETCH_CHAPTERS" or state == "BUILD" or state == "RETRY_WAIT"
+end
+
+local function cookie_sig(jar)
+    if type(jar) ~= "table" then return "" end
+    local parts = {}
+    for i = 1, #jar do
+        local c = jar[i]
+        if type(c) == "table" then parts[#parts + 1] = tostring(c.name) .. "=" .. tostring(c.value) end
+    end
+    table.sort(parts)
+    return table.concat(parts, ";")
+end
+
+local function secret_key(account_key, job_id, chapter_key)
+    return tostring(account_key or "") .. "\0" .. tostring(job_id or "") .. "\0" .. tostring(chapter_key or "")
 end
 
 -- Human-readable status for task rows and the non-modal ProgressStrip (UX_SPEC §3.7).
@@ -85,6 +105,8 @@ function Queue.new(opts)
         notify = opts.notify or function() end,
         on_change = opts.on_change or function() end,
         throttle_s = tonumber(opts.throttle_s) or 2,
+        max_auto_retries = tonumber(opts.max_auto_retries) or Queue.MAX_AUTO_RETRIES,
+        max_storage_retries = tonumber(opts.max_storage_retries) or Queue.MAX_STORAGE_RETRIES,
         _in_flight_bus_id = nil,
         _active_job_id = nil,
         _retry_timer = nil,
@@ -92,9 +114,12 @@ function Queue.new(opts)
         _throttle_timer = nil,
         _last_emit_at = 0,
         _last_summary_sig = nil,
-        _passwords = {},
+        -- Per-(account, job, chapter) in-memory unlock secrets; never persisted, never shared across chapters.
+        _secrets = {},
+        _storage_failures = {},
         _synced_account = nil,
         _synced_gen = nil,
+        _synced_cookie_sig = nil,
         _paused_offline = false,
         _suspended = false,
         _cached_summary = nil,
@@ -113,6 +138,13 @@ end
 
 function Queue:isBusy()
     return self._in_flight_bus_id ~= nil
+end
+
+function Queue:_clearSecretsForJob(job_id)
+    local needle = "\0" .. tostring(job_id or "") .. "\0"
+    for k in pairs(self._secrets) do
+        if k:find(needle, 1, true) then self._secrets[k] = nil end
+    end
 end
 
 function Queue:_computeSummary(jobs)
@@ -284,29 +316,54 @@ function Queue:_scheduleRetry(retry_at)
     self.schedule(wait, self._retry_timer)
 end
 
--- Sync current account cookies into the resident worker when the account, generation, or cookie
--- values changed (silent session renewal keeps the generation but replaces cookies).
-local function cookie_sig(jar)
-    if type(jar) ~= "table" then return "" end
-    local parts = {}
-    for i = 1, #jar do
-        local c = jar[i]
-        if type(c) == "table" then parts[#parts + 1] = tostring(c.name) .. "=" .. tostring(c.value) end
+-- Handle a storage/commit error without spinning at 0 delay or starving KOReader input.
+function Queue:_handleStorageFailure(services, job, err)
+    local code = type(err) == "table" and err.code or "STORAGE_WRITE"
+    local retryable = type(err) == "table" and err.retryable == true and code ~= "DISK_FULL"
+    local n = (self._storage_failures[job.job_id] or 0) + 1
+    self._storage_failures[job.job_id] = n
+    if retryable and n <= self.max_storage_retries then
+        self:_scheduleRetry(self.clock() + math.min(30, 2 ^ n))
+        return
     end
-    table.sort(parts)
-    return table.concat(parts, ";")
+    self._storage_failures[job.job_id] = nil
+    self:_clearSecretsForJob(job.job_id)
+    -- Try to record terminal failure so the job stops being runnable; if storage itself cannot
+    -- write, stop pumping instead of spinning.
+    job.state = "FAILED"
+    job.last_error = code
+    job.publication, job.publications = nil, nil
+    job._dirty = {}
+    local saved = services.download:commitStep(job)
+    self.notify("后台下载已停止：" .. Messages.text(err or {code = code}))
+    local latest = services.download:list()
+    if latest then self:_emit(true, latest) else self:_emit(true, {}) end
+    if saved then self:_scheduleStep(0) end
 end
+
+-- Sync current account cookies into the resident worker:
+-- * Account/generation change -> full reset_session (clears old credentials & Retry-After).
+-- * Same-generation cookie refresh (e.g. silent foreground renewal) -> lightweight configure
+--   that updates cookies without clearing learned Retry-After or closing the auth pool.
 function Queue:_ensureWorkerSession(ctx)
     local snap = ctx.snapshot
     local key = snap and snap.account and snap.account.account_key
     local gen = snap and snap.generation or 0
     local sig = cookie_sig(snap and snap.jar)
-    if self._synced_account ~= key or self._synced_gen ~= gen or self._synced_cookie_sig ~= sig then
+    if self._synced_account ~= key or self._synced_gen ~= gen then
         self.bus:onSessionChanged(gen, snap and snap.jar or {})
         self._synced_account = key
         self._synced_gen = gen
         self._synced_cookie_sig = sig
+    elseif self._synced_cookie_sig ~= sig then
+        if type(self.bus.updateCookies) == "function" then
+            self.bus:updateCookies(snap and snap.jar or {})
+        else
+            self.bus:onSessionChanged(gen, snap and snap.jar or {})
+        end
+        self._synced_cookie_sig = sig
     end
+    return sig
 end
 
 function Queue:_findJob(jobs, job_id)
@@ -319,11 +376,15 @@ function Queue:_nextUnfinishedChapter(job)
     end
 end
 
-function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expected_gen, bus_id, res, err)
+function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expected_gen, submitted_sig, bus_id, res, err)
     if self._in_flight_bus_id == bus_id then
         self._in_flight_bus_id = nil
         self._active_job_id = nil
     end
+    -- Always consume the chapter-bound secret on receipt so it can never spill to another chapter.
+    local skey = secret_key(expected_account, job_id, chapter_key)
+    self._secrets[skey] = nil
+
     local ctx = self.context()
     local snap = ctx and ctx.snapshot
     local acct = snap and snap.account and snap.account.account_key
@@ -334,8 +395,12 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
         return
     end
     local services = ctx.services
+    -- Accept returned cookies only if the foreground session has not already moved to newer cookies.
     if res and type(res.cookies) == "table" and ctx.sync_cookies then
-        ctx.sync_cookies(res.cookies)
+        if cookie_sig(snap.jar) == submitted_sig then
+            ctx.sync_cookies(res.cookies)
+            self._synced_cookie_sig = cookie_sig(res.cookies)
+        end
     end
     local jobs = services.download:list()
     if not jobs then
@@ -345,6 +410,7 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
     local live = self:_findJob(jobs, job_id)
     if not live then
         cleanup_staged(res)
+        self:_clearSecretsForJob(job_id)
         self:_emit(true, jobs)
         self:_scheduleStep(0)
         return
@@ -358,7 +424,7 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
         local persisted, pe = self:_persistStagedChapter(services, live, entry, res)
         cleanup_staged(res)
         if persisted then
-            self._passwords[job_id] = nil
+            self._storage_failures[job_id] = nil
             if not user_stopped then
                 live.completed = live.completed or {}
                 live.completed[chapter_key] = persisted.content_revision
@@ -368,7 +434,11 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
                 live.last_error = nil
                 live.state = "FETCH_CHAPTERS"
                 live._dirty = {[chapter_key] = true}
-                services.download:commitStep(live)
+                local committed, ce = services.download:commitStep(live)
+                if not committed then
+                    self:_handleStorageFailure(services, live, ce)
+                    return
+                end
             end
         else
             err = pe
@@ -379,7 +449,12 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
 
     if err and not user_stopped then
         local code = type(err) == "table" and err.code or "DOWNLOAD_FAILED"
-        if code == "NETWORK_OFFLINE" or code == "SUSPENDED" or (code == "CANCELLED" and (self._paused_offline or self._suspended)) then
+        if code == "SUSPENDED" or (code == "CANCELLED" and (self._paused_offline or self._suspended)) then
+            self:_emit(true, services.download:list() or jobs)
+            return
+        end
+        if code == "NETWORK_OFFLINE" and (self._paused_offline or not self.is_online()) then
+            -- Confirmed device-offline transition: pause queue until reconnect event.
             self._paused_offline = true
             self:_emit(true, services.download:list() or jobs)
             return
@@ -393,29 +468,38 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
         live.failed[chapter_key] = code
         live._dirty = {[chapter_key] = true}
         if code == "PASSWORD_REQUIRED" or code == "PASSWORD_REJECTED" then
-            self._passwords[job_id] = nil
             live.state = "WAITING_PASSWORD"
-            services.download:commitStep(live)
+            local committed, ce = services.download:commitStep(live)
+            if not committed then self:_handleStorageFailure(services, live, ce); return end
             -- Never interrupt reading with a password modal; surface in task row & strip.
             local title = live.book and live.book.title or live.book_id or "作品"
             self.notify("需要章节密码：" .. title .. "（在下载任务中输入）")
         elseif code == "UNSAFE_DOWNLOAD" or code == "AUTH_REQUIRED" then
             live.state = "BLOCKED"
-            services.download:commitStep(live)
+            local committed, ce = services.download:commitStep(live)
+            if not committed then self:_handleStorageFailure(services, live, ce); return end
         elseif type(err) == "table" and err.retryable then
-            live.state = "RETRY_WAIT"
             live.attempts = live.attempts or {}
             local attempts = (live.attempts[chapter_key] or 0) + 1
             live.attempts[chapter_key] = attempts
-            local backoff = math.min(900, 2 ^ math.min(attempts, 9))
-            local server_wait = tonumber(err.retry_after)
-                or (err.retry_until and math.max(0, math.ceil(err.retry_until - self.clock())))
-                or (code == "RATE_LIMITED" and 60 or 0)
-            live.retry_at = self.clock() + math.max(backoff, server_wait)
-            services.download:commitStep(live)
+            if attempts > self.max_auto_retries then
+                -- Finite automatic retry budget exhausted: mark FAILED (部分失败), user may retry explicitly.
+                live.state = "FAILED"
+                live.retry_at = nil
+            else
+                live.state = "RETRY_WAIT"
+                local backoff = math.min(900, 2 ^ math.min(attempts, 9))
+                local server_wait = tonumber(err.retry_after)
+                    or (err.retry_until and math.max(0, math.ceil(err.retry_until - self.clock())))
+                    or (code == "RATE_LIMITED" and 60 or 0)
+                live.retry_at = self.clock() + math.max(backoff, server_wait)
+            end
+            local committed, ce = services.download:commitStep(live)
+            if not committed then self:_handleStorageFailure(services, live, ce); return end
         else
             live.state = "FAILED"
-            services.download:commitStep(live)
+            local committed, ce = services.download:commitStep(live)
+            if not committed then self:_handleStorageFailure(services, live, ce); return end
         end
     end
 
@@ -424,18 +508,28 @@ function Queue:_handleChapterResult(job_id, chapter_key, expected_account, expec
     self:_scheduleStep(0)
 end
 
--- Build EPUBs once every chapter is cached (0 network I/O; runs on the parent in one tick).
+-- Build EPUBs once every chapter is cached (0 network I/O: skip_cover_fetch=true uses only
+-- cached covers). Cleans up uncommitted EPUBs on failure and never spins at 0 delay.
 function Queue:_buildJob(services, job)
-    local updated, err = services.download:step(job, {})
+    local updated, err = services.download:step(job, {skip_cover_fetch = true})
     if not updated then
-        self:_emit(true, services.download:list() or {})
+        self:_handleStorageFailure(services, job, err)
         return nil, err
     end
     local ok, ce = services.download:commitStep(updated)
     if not ok then
-        self:_emit(true, services.download:list() or {})
+        if services.download.cleanupUncommitted then services.download:cleanupUncommitted(updated) end
+        if type(ce) == "table" and ce.code == "LIBRARY_CHANGED" then
+            -- Download:commitStep already persisted FAILED/LIBRARY_CHANGED and cleaned up files.
+            self._storage_failures[job.job_id] = nil
+            self:_emit(true, services.download:list() or {})
+            return updated
+        end
+        self:_handleStorageFailure(services, updated, ce)
         return nil, ce
     end
+    self._storage_failures[job.job_id] = nil
+    self:_clearSecretsForJob(job.job_id)
     if updated.state == "READY" then
         local title = updated.book and updated.book.title or updated.book_id or "作品"
         local archived = type(ce) == "table" and #(ce.archived_paths or {}) > 0
@@ -487,65 +581,80 @@ function Queue:_pump()
         return
     end
 
-    -- Check staleness before touching the network (reuses Download:step preflight semantics).
+    -- Read-only staleness check before touching the network.
     if next_job.pub_kind == "offline_volume" or next_job.pub_kind == "offline_book" then
-        local ok_fresh, fe = services.download:resume(next_job)
+        local ok_fresh, fe = services.download:checkFresh(next_job)
         if not ok_fresh then
             if fe and (fe.code == "CATALOG_STALE" or fe.code == "LIBRARY_CHANGED") then
+                self:_clearSecretsForJob(next_job.job_id)
                 self:_emit(true, services.download:list() or {})
                 self:_scheduleStep(0)
+            else
+                self:_handleStorageFailure(services, next_job, fe)
             end
             return
         end
     end
 
-    -- Skip chapters already in cache without worker round-trips (unless job.refresh == true).
+    local expected_account = ctx.snapshot.account.account_key
+    local expected_gen = ctx.snapshot.generation or 0
+
+    -- Skip a bounded number of already-cached chapters per UI tick so large pre-cached books
+    -- yield between batches. Clear any chapter-bound secret if that chapter is skipped via cache.
     local entry = self:_nextUnfinishedChapter(next_job)
-    while entry do
-        if not next_job.refresh then
-            local cached, ce = services.reading:cached(next_job.book_id, entry.chapter_key)
-            if ce then return end
-            if cached then
-                next_job.completed = next_job.completed or {}
-                next_job.completed[entry.chapter_key] = cached.content_revision
-                next_job.failed = next_job.failed or {}
-                next_job.failed[entry.chapter_key] = nil
-                next_job.state = "FETCH_CHAPTERS"
-                next_job._dirty = {[entry.chapter_key] = true}
-                local ok = services.download:commitStep(next_job)
-                if not ok then return end
-                entry = self:_nextUnfinishedChapter(next_job)
-            else
-                break
-            end
-        else
-            break
+    local skipped = 0
+    while entry and not next_job.refresh do
+        local cached, ce = services.reading:cached(next_job.book_id, entry.chapter_key)
+        if ce then
+            self:_handleStorageFailure(services, next_job, ce)
+            return
+        end
+        if not cached then break end
+        self._secrets[secret_key(expected_account, next_job.job_id, entry.chapter_key)] = nil
+        next_job.completed = next_job.completed or {}
+        next_job.completed[entry.chapter_key] = cached.content_revision
+        next_job.failed = next_job.failed or {}
+        next_job.failed[entry.chapter_key] = nil
+        next_job.state = "FETCH_CHAPTERS"
+        next_job._dirty = {[entry.chapter_key] = true}
+        local ok, commit_err = services.download:commitStep(next_job)
+        if not ok then
+            self:_handleStorageFailure(services, next_job, commit_err)
+            return
+        end
+        skipped = skipped + 1
+        entry = self:_nextUnfinishedChapter(next_job)
+        if skipped >= Queue.MAX_CACHE_SKIP_PER_TICK and entry then
+            self:_emit(false, services.download:list() or jobs)
+            self:_scheduleStep(0)
+            return
         end
     end
 
     if not entry then
-        self:_buildJob(services, next_job)
-        self:_scheduleStep(0)
+        local built = self:_buildJob(services, next_job)
+        if built then self:_scheduleStep(0) end
         return
     end
 
     if entry.kind and entry.kind ~= "chapter" then
+        self._secrets[secret_key(expected_account, next_job.job_id, entry.chapter_key)] = nil
         next_job.state = "FAILED"
         next_job.last_error = "EXTERNAL_SOURCE"
         next_job.failed = next_job.failed or {}
         next_job.failed[entry.chapter_key] = "EXTERNAL_SOURCE"
         next_job._dirty = {[entry.chapter_key] = true}
-        services.download:commitStep(next_job)
+        local ok, commit_err = services.download:commitStep(next_job)
+        if not ok then self:_handleStorageFailure(services, next_job, commit_err); return end
         self:_emit(true, services.download:list() or {})
         self:_scheduleStep(0)
         return
     end
 
     -- Submit one chapter fetch to the resident worker on the background lane.
-    self:_ensureWorkerSession(ctx)
-    local expected_account = ctx.snapshot.account.account_key
-    local expected_gen = ctx.snapshot.generation or 0
-    local pw = self._passwords[next_job.job_id]
+    local submitted_sig = self:_ensureWorkerSession(ctx)
+    local skey = secret_key(expected_account, next_job.job_id, entry.chapter_key)
+    local pw = self._secrets[skey]
     local payload = {
         entry = {
             chapter_key = entry.chapter_key,
@@ -558,7 +667,9 @@ function Queue:_pump()
     }
     if next_job.state ~= "FETCH_CHAPTERS" then
         next_job.state = "FETCH_CHAPTERS"
-        services.download:commitStep(next_job)
+        next_job._dirty = {}
+        local ok, commit_err = services.download:commitStep(next_job)
+        if not ok then self:_handleStorageFailure(services, next_job, commit_err); return end
     end
     self:_emit(false, services.download:list() or jobs)
     self._active_job_id = next_job.job_id
@@ -566,7 +677,7 @@ function Queue:_pump()
     local settled = false
     bus_id = self.bus:submit("fetch_chapter", payload, {lane = "background"}, function(res, err)
         settled = true
-        self:_handleChapterResult(next_job.job_id, entry.chapter_key, expected_account, expected_gen, bus_id, res, err)
+        self:_handleChapterResult(next_job.job_id, entry.chapter_key, expected_account, expected_gen, submitted_sig, bus_id, res, err)
     end)
     if bus_id and not settled then
         self._in_flight_bus_id = bus_id
@@ -601,7 +712,8 @@ function Queue:pauseJob(job_id)
         self._active_job_id = nil
         self.bus:cancel(bid)
     end
-    self._passwords[job_id] = nil
+    self:_clearSecretsForJob(job_id)
+    self._storage_failures[job_id] = nil
     self:refreshSummary()
     self:_scheduleStep(0)
 end
@@ -611,9 +723,31 @@ function Queue:cancelJob(job_id)
 end
 
 -- Unlock a WAITING_PASSWORD job after the user explicitly entered the password in jobDetail.
-function Queue:unlock(job_id, secret)
-    if type(secret) == "string" and secret ~= "" then
-        self._passwords[job_id] = secret
+-- The secret is bound strictly to (account_key, job_id, chapter_key) so it can never be sent for
+-- another chapter if the target chapter is skipped via cache.
+function Queue:unlock(job_id, secret, chapter_key)
+    local ctx = self.context()
+    local acct = ctx and ctx.snapshot and ctx.snapshot.account and ctx.snapshot.account.account_key
+    if acct and type(secret) == "string" and secret ~= "" then
+        local target_ch = chapter_key
+        if not target_ch and ctx.services then
+            local live = self:_findJob(ctx.services.download:list(), job_id)
+            if live then
+                for _, e in ipairs(live.selected_chapters or {}) do
+                    local fcode = live.failed and live.failed[e.chapter_key]
+                    if fcode == "PASSWORD_REQUIRED" or fcode == "PASSWORD_REJECTED" then
+                        target_ch = e.chapter_key; break
+                    end
+                end
+                if not target_ch then
+                    local next_e = self:_nextUnfinishedChapter(live)
+                    target_ch = next_e and next_e.chapter_key
+                end
+            end
+        end
+        if target_ch then
+            self._secrets[secret_key(acct, job_id, target_ch)] = secret
+        end
     end
     self._paused_offline = not self.is_online()
     self:refreshSummary()
@@ -626,9 +760,11 @@ function Queue:onAccountChanged()
         self._in_flight_bus_id = nil
         self._active_job_id = nil
     end
-    self._passwords = {}
+    self._secrets = {}
+    self._storage_failures = {}
     self._synced_account = nil
     self._synced_gen = nil
+    self._synced_cookie_sig = nil
     self:_stopTimers()
     self:_emit(true, {})
 end
