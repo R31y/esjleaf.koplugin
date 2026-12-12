@@ -112,13 +112,15 @@ end
 -- Row heights without building every row: single-line kinds have a height that does not depend
 -- on their text, so one template per kind/width is measured once per process. Long-text rows
 -- (comments) are measured once and the height is cached on the item for that width.
+-- Keys include the effective scale (K.px(1000)) as well as the width: KOReader's scale depends
+-- on both screen dimensions, so a resize can change row heights at an unchanged inner width.
 local templates = {}
 local body_heights = setmetatable({}, {__mode="k"})
 local function template_key(item, inner)
     if item.body then return nil end
     local kind = item.section and "s" or item.button and "b" or item.expand_callback and "e"
         or item.remove_callback and "r" or "n"
-    return table.concat({kind, inner, item.indent and 1 or 0, item.size or 17,
+    return table.concat({kind, inner, K.px(1000), item.indent and 1 or 0, item.size or 17,
         (item.subtitle and item.subtitle ~= "") and 1 or 0}, ":")
 end
 function Rows:_height(item, inner)
@@ -137,12 +139,13 @@ function Rows:_height(item, inner)
         end
         return h
     end
+    local scale = K.px(1000)
     local cache = body_heights[item]
-    if cache and cache.inner == inner and cache.body == item.body then return cache.h end
+    if cache and cache.inner == inner and cache.scale == scale and cache.body == item.body then return cache.h end
     local widget = self:_build(item, inner)
     local h = widget:getSize().h
     widget:free()
-    body_heights[item] = {inner=inner, body=item.body, h=h}
+    body_heights[item] = {inner=inner, scale=scale, body=item.body, h=h}
     return h
 end
 
@@ -150,12 +153,14 @@ end
 -- current page's entries get a widget. Pagination is reused across page turns.
 function Rows:_paginate(inner, height)
     -- Identity of the rows table is compared by reference (kept alive here), never by address.
-    local key = #self.rows .. ":" .. inner .. ":" .. height .. ":" .. (self._rows_rev or 0)
+    local key = #self.rows .. ":" .. inner .. ":" .. height .. ":" .. K.px(1000) .. ":" .. (self._rows_rev or 0)
     if self._page_key == key and self._paged_rows == self.rows and self._paged_card == self.card and self.pages then
         return
     end
     self._page_key, self._paged_rows, self._paged_card = key, self.rows, self.card
     self.pages = {}
+    self._entry_of, self._page_of = {}, {}
+    self._rendered_page = nil
     local current, used = {}, 0
     if self.card then
         local head = self.card(inner)
@@ -166,7 +171,9 @@ function Rows:_paginate(inner, height)
     for index, item in ipairs(self.rows) do
         local h = self:_height(item, inner)
         if #current > 0 and used + h > height then self.pages[#self.pages+1] = current; current, used = {}, 0 end
-        current[#current+1] = {item=item, index=index, h=h, tappable=item.callback ~= nil and not item.section}
+        local entry = {item=item, index=index, h=h, tappable=item.callback ~= nil and not item.section}
+        current[#current+1] = entry
+        self._entry_of[index], self._page_of[index] = entry, #self.pages + 1
         used = used + h
     end
     if #current > 0 then self.pages[#self.pages+1] = current end
@@ -183,10 +190,10 @@ function Rows:renderBody(width, height)
             K.text(self.empty_text or "暂无内容", {size=17, color=K.MUTED})}
     end
     self.page = math.max(1, math.min(self.page, #self.pages))
-    -- Widgets of the previous page belong to the old body, which the Shell frees.
-    for _, page in ipairs(self.pages) do
-        for _, entry in ipairs(page) do entry.widget = nil end
-    end
+    -- Widgets of the previously rendered page belong to the old body, which the Shell frees.
+    local previous = self._rendered_page and self.pages[self._rendered_page]
+    for _, entry in ipairs(previous or {}) do entry.widget = nil end
+    self._rendered_page = self.page
     local group = VerticalGroup:new{align="left"}
     for _, entry in ipairs(self.pages[self.page]) do
         entry.widget = entry.head and self.card(inner) or self:_build(entry.item, inner)
@@ -204,20 +211,18 @@ function Rows:replaceRow(index, item)
     local old_item = self.rows[index]
     self.rows[index] = item
     local inner = self._inner
-    local entry, position
-    for n, e in ipairs(self.pages and self.pages[self.page] or {}) do
-        if e.index == index then entry, position = e, n; break end
-    end
     local same = inner and old_item and self:_height(item, inner) == self:_height(old_item, inner)
-    if not same then
+    local entry = self._entry_of and self._entry_of[index]
+    if not same or not entry then
         self._rows_rev = (self._rows_rev or 0) + 1
         return self:refreshBody()
     end
-    -- Heights match: pagination stays valid; off-page rows need no repaint.
-    for _, page in ipairs(self.pages or {}) do
-        for _, e in ipairs(page) do if e.index == index then e.item = item; e.tappable = item.callback ~= nil and not item.section end end
-    end
-    if not entry or not entry.widget or not self._group then return end
+    -- Heights match: pagination stays valid; an off-page row needs no repaint.
+    entry.item, entry.tappable = item, item.callback ~= nil and not item.section
+    if self._page_of[index] ~= self.page or not entry.widget or not self._group then return end
+    local position
+    for n, e in ipairs(self.pages[self.page]) do if e == entry then position = n; break end end
+    if not position then return end
     local old = entry.widget
     local d = old.dimen
     local widget = self:_build(item, inner)

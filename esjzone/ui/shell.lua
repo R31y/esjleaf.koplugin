@@ -50,8 +50,16 @@ function Shell:_header(width)
         local size = action.size or 16
         local label_w = K.text(action.text, {size=size}):getSize().w
         local alt_w = action.alt_text and K.text(action.alt_text, {size=size}):getSize().w or 0
+        -- Dispatch through the current actions table: views replace self.actions (and their
+        -- closures) without rebuilding the header, so a mounted button must not keep a stale callback.
         local button = self:_button(action.text, math.max(hit, math.max(label_w, alt_w) + K.px(20)), hit,
-            action.callback, {size=size})
+            function()
+                local current = action
+                if action.key then
+                    for _, a in ipairs(self.actions or {}) do if a.key == action.key then current = a; break end end
+                end
+                if current.callback then current.callback() end
+            end, {size=size})
         button.action_key = action.key
         if action.key then self.action_buttons[action.key] = button end
         actions[#actions+1] = button; focus[#focus+1] = button
@@ -261,6 +269,7 @@ function Shell:rebuild()
     self.key_events.NextPage = {{Device.input.group.PgFwd}}
     self.key_events.PrevPage = {{Device.input.group.PgBack}}
     if previous then previous:free() end
+    self:_normalizeFocus()
     self:refocusWidget()
 end
 
@@ -284,9 +293,28 @@ function Shell:refreshBody()
     end
     if self._chrome_bottom then self.layout[#self.layout+1] = self._chrome_bottom end
     self.dithered = self:_showsImages()
+    self:_normalizeFocus()
     self:refocusWidget()
     UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h, w=self.width, h=self._body_h + self._pager_h},
         self.dithered)
+end
+
+-- Keep the focus cursor on an existing target after the layout changed (a shorter page, a
+-- pager that disappeared): KOReader's FocusManager retries stale coordinates and later indexes
+-- a missing row on the next key press.
+function Shell:_normalizeFocus()
+    local sel = self.selected
+    if not sel then return end
+    local layout = self.layout or {}
+    local row = layout[sel.y]
+    if row and row[sel.x] then return end
+    local y = math.min(math.max(1, sel.y or 1), #layout)
+    -- Nearest non-empty row at or above the old position, else below it.
+    local found
+    for yy = y, 1, -1 do if layout[yy] and #layout[yy] > 0 then found = yy; break end end
+    if not found then for yy = y + 1, #layout do if layout[yy] and #layout[yy] > 0 then found = yy; break end end end
+    if not found then self.selected = {x = 1, y = 1}; return end
+    self.selected = {x = math.min(math.max(1, sel.x or 1), #layout[found]), y = found}
 end
 
 -- In-place chrome updates: repaint only the changed widget once it has been painted.
@@ -299,9 +327,13 @@ local function dirty_widget(self, widget)
     end
 end
 function Shell:setCaption(text)
+    if text == "" then text = nil end
+    local had = self.caption_widget ~= nil
     self.caption = text
-    if self.closed then return end
-    if not self.caption_widget then return self:refresh() end
+    if self.closed or not self._viewport then return end
+    -- A caption that appears or disappears changes the header height: rebuild.
+    if had ~= (text ~= nil) then return self:refresh() end
+    if not had then return end
     self.caption_widget:setText(text or "")
     -- A TextWidget keeps no painted position: repaint the header strip (its height is unchanged).
     UIManager:setDirty(self, "ui", Geom:new{x=0, y=0, w=self.width, h=self._top_h})

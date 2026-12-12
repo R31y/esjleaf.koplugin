@@ -492,7 +492,8 @@ function Screens:books(title,page,on_next,options)
     local target=self.extending
     self.extending,self.extending_quiet=nil,nil
     if target and not target.closed then
-        target.on_next,target.caption,target.fetched_at=options.on_next,options.caption,options.fetched_at
+        target.on_next,target.fetched_at=options.on_next,options.fetched_at
+        target:setCaption(options.caption)
         target:updateBooks(books)
         return target
     end
@@ -582,7 +583,7 @@ function Screens:loadDiscovery(view,refresh)
                 self:books(label,{items=source.items},nil,{caption="首页 · "..#source.items.." 本"})
             end}
         end
-        view.caption=home.cache_state=="offline" and "离线" or nil
+        view:setCaption(home.cache_state=="offline" and "离线快照" or nil)
         if view.restore_page then view.page=view.restore_page; view.restore_page=nil end
         view:updateSections(sections)
         return view

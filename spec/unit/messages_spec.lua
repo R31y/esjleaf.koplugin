@@ -7,8 +7,11 @@ return function(t)
         t.eq(Messages.text({code = "AUTH_REQUIRED", message = "登入已失效"}), "登录已失效，请重新登录")
         -- Unknown code with English or markup: generic text.
         t.eq(Messages.text({code = "SOMETHING", message = "HTTP 502 Bad Gateway <html>"}), "操作失败，请重试")
-        -- Unknown code with a plain Chinese message written for people: shown as is.
-        t.eq(Messages.text({code = "SOMETHING", message = "暂无可下载章节"}), "暂无可下载章节")
+        -- Unknown codes never show their message (it may come from the website).
+        t.eq(Messages.text({code = "SOMETHING", message = "網站拒絕"}), "操作失败，请重试")
+        t.eq(Messages.text({code = "COMMENT_REJECTED", message = "伺服器訊息"}), "评论未能发送，网站拒绝了这条评论")
+        -- Plugin notices without a code pass through.
+        t.eq(Messages.text({message = "暂无可下载章节"}), "暂无可下载章节")
         -- Mapped codes that carry a more specific user message keep it (short ASCII words allowed).
         t.eq(Messages.text({code = "STORAGE_WRITE", message = "目录已更新，但部分旧 EPUB 文件未能删除"}),
             "目录已更新，但部分旧 EPUB 文件未能删除")

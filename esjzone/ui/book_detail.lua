@@ -122,6 +122,15 @@ function Detail:setCover(path)
     -- An unchanged token is redrawn only while the slot still shows the jacket.
     if self.closed or (path == self.cover_path and (not path or (self.cover_slot and self.cover_slot:isLoaded()))) then return end
     self.cover_path = path
+    -- Only the fixed-size cover slot changes: swap its image and repaint that rectangle.
+    local slot = self.cover_slot
+    if slot and slot.setCoverPath and slot.dimen and slot.dimen.x then
+        if slot:setCoverPath(path) then
+            self.dithered = self:_showsImages()
+            require("ui/uimanager"):setDirty(self, "ui", slot.dimen, slot:isLoaded())
+        end
+        return
+    end
     self:refreshBody()
 end
 -- Close a stale geometry instead of leaving an inaccessible overlay on rotate.

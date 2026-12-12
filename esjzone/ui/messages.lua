@@ -5,8 +5,20 @@ local M = {}
 
 M.BY_CODE = {
     TIMEOUT = "连接超时，请检查网络后重试",
-    NETWORK_OFFLINE = "当前没有网络，已显示离线内容",
+    NETWORK_OFFLINE = "当前没有网络，请联网后重试",
     AUTH_REQUIRED = "登录已失效，请重新登录",
+    AUTH_REJECTED = "登录失败，请检查账号和密码",
+    INVALID_ACCOUNT = "账号信息无效，请重新登录",
+    COMMENT_REJECTED = "评论未能发送，网站拒绝了这条评论",
+    INCOMPLETE_CHAPTER = "章节内容不完整，请重试",
+    INCOMPLETE_ASSETS = "章节插图不完整，请重试",
+    ASSET_TOO_LARGE = "插图过大，无法离线保存",
+    ASSET_UNSUPPORTED = "包含不支持的插图格式",
+    UNSUPPORTED_ASSET = "包含不支持的插图格式",
+    DEPENDENCY_MISSING = "缺少运行组件，请重新安装插件",
+    UNSUPPORTED = "暂不支持该操作",
+    RENDITION_CONFLICT = "离线文件冲突，请重新下载",
+    PUBLICATION_CONFLICT = "离线文件冲突，请重新下载",
     EXPIRED = "登录已过期，请重新登录",
     RATE_LIMITED = "访问太频繁，请稍后再试",
     CHALLENGE_REQUIRED = "网站要求验证，请稍后再试或在浏览器中完成验证",
@@ -62,9 +74,10 @@ local function plain_chinese(text)
     return text:find("[\228-\233][\128-\191][\128-\191]") ~= nil
 end
 
--- Codes whose own message is written for the user and more specific than the mapping.
+-- Codes whose own message is written by this plugin for the user and is more specific than the
+-- mapping. Messages of any other code may come from the website or a library and are not shown.
 local KEEP_OWN = {INVALID_PATH = true, INVALID_SELECTION = true, NOT_FOUND = true, LIBRARY_CHANGED = true,
-    CATALOG_STALE = true, STORAGE_WRITE = true}
+    CATALOG_STALE = true, STORAGE_WRITE = true, STORAGE_INVALID = true}
 
 function M.text(err)
     if type(err) == "string" then return plain_chinese(err) and err or DEFAULT end
@@ -73,7 +86,8 @@ function M.text(err)
     local own = err.user_message or err.message
     if code and KEEP_OWN[code] and plain_chinese(own) then return own end
     if code and M.BY_CODE[code] then return M.BY_CODE[code] end
-    if plain_chinese(own) then return own end
+    -- Only plugin-authored messages without an error code (UI notices) pass through.
+    if code == nil and plain_chinese(own) then return own end
     return DEFAULT
 end
 

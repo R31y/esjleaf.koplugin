@@ -130,6 +130,59 @@ assert(lib.dithered == true)
 lib:close(); paint()
 print("PASS dithering follows the visible page: images dither, jackets and text never do")
 
+-- 4. Header actions dispatch the current callback: select all, then deselect all, on the real button.
+local managed = {{book_id = "1", title = "书 1", publications = {{entries = {
+    {chapter_key = "/forum/1/1.html", title = "一"}, {chapter_key = "/forum/1/2.html", title = "二"}}}}}}
+local manage = screens:pickDownloads(managed, function() end)
+paint()
+manage.action_buttons.select_all.callback(); paint()
+assert(manage.footer_button.enabled and manage.footer_button.text == "删除 2 章", "select all")
+manage.action_buttons.select_all.callback(); paint()
+assert(not manage.footer_button.enabled and manage.action_buttons.select_all.text == "全选",
+    "the second tap on the mounted header button must deselect all")
+manage:close(); paint()
+print("PASS header action buttons dispatch the current callback (select all, then deselect all)")
+
+-- 5. Focus stays on an existing target when the next page is shorter.
+local frows = {}
+for i = 1, 30 do frows[i] = {text = "行 " .. i, callback = function() end} end
+local fview = Rows:new{title = "焦点", back = true, rows = frows}
+UIManager:show(fview); paint()
+local per = #fview.pages[1]
+local last_rows = #fview.pages[#fview.pages]
+fview.selected = {x = 1, y = #fview.layout - 1}
+for _ = 2, #fview.pages do fview:onNextPage(); paint() end
+assert(last_rows < per, "fixture needs a shorter last page")
+local sel = fview.selected
+assert(fview.layout[sel.y] and fview.layout[sel.y][sel.x], "focus points at a missing target after a page turn")
+assert(pcall(fview.onFocusMove, fview, {0, 1}) and pcall(fview.onFocusMove, fview, {0, -1}), "focus move failed")
+fview:close(); paint()
+print("PASS focus is normalized after a page turn to a shorter page")
+
+-- 6. Cached row heights follow the screen scale: every row's measured height matches its widget.
+local hrows = {}
+for i = 1, 40 do hrows[i] = {text = "历史 " .. i, callback = function() end, remove_callback = function() end} end
+local hview = Rows:new{title = "搜索历史", back = true, rows = hrows}
+UIManager:show(hview); paint()
+local screen = Device.screen
+local orig_scale = screen.scaleBySize
+-- Rows grow while the 18 px margins round to the same value, so the inner width is unchanged
+-- (as when 900x568 is resized to 900x600): only a scale-aware cache key notices.
+screen.scaleBySize = function(s, px)
+    if px == 18 then return orig_scale(s, px) end
+    return math.floor(orig_scale(s, px) * 1.1 + 0.5)
+end
+hview:refresh(); paint()
+local used = 0
+for _, entry in ipairs(hview.pages[hview.page]) do
+    assert(entry.h == entry.widget:getSize().h, "stale cached row height after a scale change")
+    used = used + entry.h
+end
+assert(used <= hview._body_h, "rows overflow into the pager")
+screen.scaleBySize = orig_scale
+hview:close(); paint()
+print("PASS row height caches follow the effective screen scale")
+
 TextWidget.new = orig_text
 UIManager.setDirty = orig_dirty
 print("PASS ui-foundation")
