@@ -243,12 +243,19 @@ function Shell:onShellSwipe(_, ges)
     return false
 end
 function Shell:onShow() UIManager:setDirty(self, "ui"); self:onPageChanged() end
-function Shell:onSetDimensions() self:refresh(); return true end
+-- Repacking can change the page and the visible books: register the cover queue again.
+function Shell:onSetDimensions()
+    self:refresh()
+    if self.queueCovers then self:queueCovers() end
+    return true
+end
 function Shell:onClose() self:close(); return true end
 function Shell:close()
     if self.closed then return end
     self.closed = true; UIManager:close(self)
     if self.on_close then self.on_close() end
+    -- Whatever window is uncovered now (or replaces this one) takes over the cover queue.
+    if Shell.after_close then Shell.after_close(self) end
 end
 function Shell:onCloseWidget()
     if self._freed then return end

@@ -236,7 +236,8 @@ return function(t)
         t.eq(failures(covers,"1"),nil); t.eq(#bus.jobs,0); t.eq(#timers,1); t.eq(timers[1].delay,30)
         covers:resume(); t.eq(#bus.jobs,0,"resume does not cut a rate limit short")
         covers:schedule(books(2),nil,function() end,"a"); t.eq(#bus.jobs,0,"nor does navigation")
-        now=530; timers[1].fn(); t.eq(bus:ids(),"1")
+        now=530; timers[1].fn(); t.eq(#bus.jobs,0,"a timer replaced by resume() does nothing")
+        timers[#timers].fn(); t.eq(bus:ids(),"1")
     end)
     t.test("A full bus with nothing of ours running retries on a timer",function()
         local bus=fake_bus()
@@ -393,5 +394,54 @@ return function(t)
             function(ready) for id in pairs(ready) do shown[id]=true end end,"a")
         bus:complete("1",true)
         t.ok(shown["1"] and shown["5"]); t.eq(bus.submitted,1)
+    end)
+    t.test("A covered view keeps its snapshot and is served again once uncovered",function()
+        local bus=fake_bus()
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1}
+        local covered=false
+        local shown={}
+        covers:schedule(books(2),nil,function(ready) for id in pairs(ready) do shown[id]=true end end,"detail",nil,"detail",
+            function() return covered and 0 or 1 end)
+        covered=true -- e.g. a new root or ReaderUI on top
+        bus:complete("1",true)
+        t.eq(covers._target,nil); t.eq(#bus.jobs,0,"no work behind a fullscreen window")
+        covered=false; covers:wake()
+        t.ok(shown["1"],"the uncovered view repaints the cover stored meanwhile"); t.eq(bus:ids(),"2")
+        -- All views covered: no recursion, nothing runs.
+        covered=true; bus:complete("2",true); covers:wake(); t.eq(covers._target,nil)
+    end)
+    t.test("Timers exist only while covers are wanted and are cancelled on stop and resume",function()
+        local bus=fake_bus()
+        local deadline=0
+        bus.coverRetryUntil=function() return deadline end
+        local now,timers,cancelled=1000,{},{}
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,clock=function() return now end,
+            schedule=function(d,fn) timers[#timers+1]={at=now+d,fn=fn} end,
+            unschedule=function(fn) cancelled[fn]=true end}
+        deadline=1600
+        local stored=Covers.new{store=MemoryStore.new(),bus=fake_bus()}
+        t.eq(stored and #timers,0)
+        covers:schedule({},nil,function() end,"empty")
+        t.eq(#timers,0,"a view without missing covers arms no timer during a rate limit")
+        covers:schedule(books(1),nil,function() end,"a")
+        t.eq(#timers,1); t.eq(timers[1].at,1300)
+        -- Asleep for 590 of the 600 seconds: resume() re-arms for the 10 seconds left.
+        now=1590; covers:resume()
+        t.ok(cancelled[timers[1].fn],"the old timer is unscheduled"); t.eq(timers[2].at,1600)
+        covers:stop(); t.ok(cancelled[timers[2].fn],"stop() unschedules")
+    end)
+    t.test("A refused submission with nothing running retries once on a timer",function()
+        local refuse=true
+        local bus=fake_bus()
+        local submit=bus.submit
+        bus.submit=function(self,op,payload,options,cb)
+            if refuse then cb(nil,{code="WORKER_SPAWN_FAILED",retryable=true}); return nil end
+            return submit(self,op,payload,options,cb)
+        end
+        local timers={}
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,max_in_flight=1,schedule=function(_,fn) timers[#timers+1]=fn end}
+        covers:schedule(books(1),nil,function() end,"a")
+        t.eq(#timers,1); t.eq(failures(covers,"1"),1)
+        refuse=false; timers[1](); t.eq(bus:ids(),"1")
     end)
 end

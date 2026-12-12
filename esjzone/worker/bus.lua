@@ -646,7 +646,8 @@ function Bus:onSuspend()
             return
         end
         if not ok or (self._writer and self._writer:hasPending()) then
-            callbacks = self:_teardownDetached("SUSPENDED", "裝置進入休眠，已暫停操作", true, true)
+            -- Read finished results first (they keep e.g. a cover Retry-After deadline).
+            callbacks = self:_drainAndTeardown(epoch, "SUSPENDED", "裝置進入休眠，已暫停操作", true, true)
             self:_invokeCallbacks(callbacks)
             return
         end
@@ -676,7 +677,7 @@ function Bus:onNetworkDisconnecting()
         local epoch = self._epoch
         local ok, _, tore_down = self:_sendCtl("network_down", {})
         if (not ok or (self._writer and self._writer:hasPending())) and not tore_down and self._epoch == epoch then
-            self:_teardown("NETWORK_OFFLINE", "網路已斷線", true, true)
+            self:_invokeCallbacks(self:_drainAndTeardown(epoch, "NETWORK_OFFLINE", "網路已斷線", true, true))
         end
     end
 end
@@ -687,7 +688,7 @@ function Bus:onNetworkDisconnected()
         local epoch = self._epoch
         local ok, _, tore_down = self:_sendCtl("network_down", {})
         if (not ok or (self._writer and self._writer:hasPending())) and not tore_down and self._epoch == epoch then
-            self:_teardown("NETWORK_OFFLINE", "網路已斷線", true, true)
+            self:_invokeCallbacks(self:_drainAndTeardown(epoch, "NETWORK_OFFLINE", "網路已斷線", true, true))
         end
     end
 end

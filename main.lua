@@ -20,6 +20,20 @@ local function neighbor(entries,from,step)
     end
 end
 local ESJ=WidgetContainer:extend{name="esjzone",is_doc_only=false,version="0.2.0-dev"}
+local shared_covers
+-- One cover scheduler for every screen and host (FileManager, ReaderUI): the window stack decides
+-- which view it serves, so a host switch cannot leave a second scheduler working behind ReaderUI.
+function ESJ:coverService()
+    if not shared_covers then
+        local Covers=require("esjzone.services.covers")
+        shared_covers=Covers.new{store=shared_app.store,bus=shared_bus,http=shared_app.client and shared_app.client.http,
+            schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end,
+            unschedule=function(fn) UIManager:unschedule(fn) end}
+        require("esjzone.ui.kit").setCoverLoader(function(token) return shared_covers:image(token) end)
+        require("esjzone.ui.shell").after_close=function() shared_covers:wakeSoon() end
+    end
+    return shared_covers
+end
 function ESJ:init()
     if not shared_app then
         local test_mode=os.getenv("ESJ_TEST_MODE")=="1"
@@ -607,8 +621,7 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
     end)
 end
 function ESJ:resumeCovers()
-    local covers=self.screens and self.screens.cover_service
-    if covers then covers:resume() end
+    if shared_covers then shared_covers:resume() end
 end
 function ESJ:onNetworkConnected()
     if self.worker_bus then self.worker_bus:onNetworkConnected() end
@@ -649,6 +662,8 @@ function ESJ:onPageUpdate() self:observeReader("PageUpdate"); if self.ui._esj_ho
 function ESJ:onPosUpdate() self:observeReader("PosUpdate"); if self.ui._esj_hooked then self:schedulePreload() end end
 function ESJ:onCloseDocument()
     if self.preload_timer then UIManager:unschedule(self.preload_timer); self.preload_timer=nil end
+    -- A view uncovered by the closing reader continues its cover queue.
+    if shared_covers then shared_covers:wakeSoon() end
     if self.port then self.port:observe(self.ui,"CloseDocument") end
     self:flushPending(false)
 end

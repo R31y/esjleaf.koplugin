@@ -182,6 +182,10 @@ function Screens:savePreferences(prefs,read_error,committed)
     return true
 end
 function Screens:coverService()
+    -- The plugin shares one Covers across screens and hosts (see ESJ:coverService).
+    if not self.cover_service and self.plugin and self.plugin.coverService then
+        self.cover_service=self.plugin:coverService()
+    end
     if not self.cover_service then
         local Covers=require("esjzone.services.covers")
         self.cover_service=Covers.new{store=self.app.store,bus=self.plugin and self.plugin.worker_bus,
@@ -222,8 +226,15 @@ function Screens:loadCovers(books,view,on_done,priorities)
     -- A snapshot lives while its view is open on that page; the topmost open view is served first.
     function() return not view.closed and view.page==page end,
     tostring(view),
+    -- Its window-stack position, or 0 while a fullscreen window (ESJReader view, ReaderUI,
+    -- FileManager) lies above it or it is not shown.
     function()
-        for i,entry in ipairs(UIManager._window_stack or {}) do if entry.widget==view then return i end end
+        local stack=UIManager._window_stack or {}
+        for i=#stack,1,-1 do
+            local widget=stack[i].widget
+            if widget==view then return i end
+            if widget.covers_fullscreen then return 0 end
+        end
         return 0
     end)
 end
@@ -313,8 +324,6 @@ function Screens:libraryView(options)
         if options.state_key and owner==(current and current.account_key) then self:rootState(options.state_key,
             {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at}) end
         if self.library==view then self.library=nil end
-        -- An overlay list (search results, "全部") hands the cover queue back to the view underneath.
-        if not options.nav and not self.exiting and self.cover_service then self.cover_service:wake() end
     end
     view=Library:new(options)
     if options.nav then return self:showRoot(view) end
@@ -685,13 +694,11 @@ function Screens:showDetail(book)
         on_download=function() self:pickChapters(book) end,
         on_comments=function() self:comments(book.title,require("esjzone.adapters.esj.routes").detail(book.book_id)) end,
         on_actions=function() self:detailActions(book) end,
-        -- The view underneath resumes its cover queue.
-        on_close=function() if not self.exiting then covers:wake() end end,
         on_summary=function()
             local TextViewer=require("ui/widget/textviewer")
             self:showWindow(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
         end}
-    self:showWindow(view)
+    if not self:showWindow(view) then return nil end
     -- Also when the stored cover could not be shown (the slot fell back to the jacket).
     if show_covers and (not view.cover_path or not (view.cover_slot and view.cover_slot:isLoaded())) then
         self:loadCovers({book},view,function() view:setCover(covers:token(book)) end)

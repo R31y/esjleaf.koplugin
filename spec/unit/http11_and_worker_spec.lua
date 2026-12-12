@@ -637,4 +637,30 @@ return function(t)
         bus._cover_retry_until = os.time() - 1
         t.eq(bus:_buildConfigPayload().cover_retry_until, nil, "an expired limit is not passed on")
     end)
+    t.test("A forced suspend teardown still reads a finished cover rate limit", function()
+        local Bus = require("esjzone.worker.bus")
+        local PosixIpc = require("esjzone.worker.posix_ipc")
+        local saved = {}
+        for _, k in ipairs({"readNonBlocking", "writeNonBlocking", "close", "killProcessGroup", "waitpidNoHang"}) do saved[k] = PosixIpc[k] end
+        local ok_test, test_err = pcall(function()
+            local bus = Bus.new{staging_dir = ".work", schedule = function() end, unschedule = function() end}
+            bus._pid, bus._read_fd, bus._write_fd = 99999, 10, 11
+            bus._reader, bus._writer = Protocol.newReader(), Protocol.newWriter()
+            bus._epoch = 3
+            local deadline = os.time() + 600
+            local frame = assert(Protocol.encodeFrame({v = 1, kind = "res", epoch = 3, gen = 0, job_id = "j-3-1",
+                payload = {ok = false, error = {code = "RATE_LIMITED", retry_after = 600, cover_retry_until = deadline}}}))
+            local reads = {frame}
+            PosixIpc.readNonBlocking = function() local c = table.remove(reads, 1); if c then return c end; return nil, "EAGAIN" end
+            PosixIpc.writeNonBlocking = function() return nil, "EAGAIN" end -- the suspend control frame cannot be sent
+            PosixIpc.close = function() end
+            PosixIpc.killProcessGroup = function() end
+            PosixIpc.waitpidNoHang = function() return true end
+            bus.isRunning = function(self) return self._pid ~= nil end
+            bus:onSuspend()
+            t.eq(bus:coverRetryUntil(), deadline)
+        end)
+        for k, v in pairs(saved) do PosixIpc[k] = v end
+        if not ok_test then error(test_err) end
+    end)
 end

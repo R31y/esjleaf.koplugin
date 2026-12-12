@@ -191,4 +191,44 @@ assert(slot:setCoverPath(cold:token(books[1]))==true,"an unchanged token reloads
 assert(slot:setCoverPath(cold:token(books[1]))==false,"a loaded cover is not reloaded")
 slot:free()
 print("PASS native cover job + commit + cold SQLite render + slot repaint + EPUB PNG export")
+-- 7. Real window stack: the topmost uncovered view owns the queue; a fullscreen window above
+--    (another ESJReader view, ReaderUI) pauses it; closing any view wakes the one underneath;
+--    a resize registers the queue again.
+local Shell=require("esjzone.ui.shell")
+local jobs,submitted={},0
+local fbus={isPaused=function() return false end,
+    submit=function(_,_,payload,_,cb) submitted=submitted+1; jobs[#jobs+1]={id=payload.book_id,cb=cb}; return "j"..submitted end}
+local lq=Covers.new{store=cold.store,bus=fbus,max_in_flight=1,schedule=function(_,fn) fn() end}
+screens.cover_service=lq
+Shell.after_close=function() lq:wakeSoon() end
+local function shelf(start_id)
+    local list={}
+    for n=start_id,start_id+2 do list[#list+1]={book_id=tostring(n),title="队列 "..n,cover_url="https://covers.invalid/q"..n..".png"} end
+    local v=Library:new{title="队列",books=list,cover_path=function(book) return lq:token(book) end}
+    UIManager:show(v); UIManager:forceRePaint()
+    screens:loadCovers(v:visibleBooks(),v)
+    return v
+end
+local under=shelf(500)
+assert(lq._target and lq._target.owner==tostring(under) and jobs[1].id=="500")
+local over=shelf(600) -- e.g. a root or overlay list opened above
+assert(lq._target.owner==tostring(over),"the view on top owns the queue")
+table.remove(jobs,1).cb(nil,{code="COVER_FETCH_FAILED"})
+assert(jobs[#jobs].id=="600","the covered view's queue does not continue")
+over:close()
+assert(lq._target and lq._target.owner==tostring(under),"closing the top view wakes the one underneath")
+local reader=require("ui/widget/container/widgetcontainer"):new{covers_fullscreen=true,dimen=Device.screen:getSize()}
+UIManager:show(reader)
+local before=submitted
+for _=1,#jobs do table.remove(jobs,1).cb(nil,{code="COVER_FETCH_FAILED"}) end
+assert(lq._target==nil and submitted==before,"nothing runs behind a fullscreen reader")
+UIManager:close(reader); lq:wake()
+assert(lq._target and lq._target.owner==tostring(under),"the shelf continues once the reader closes")
+local queued=0
+local real_queue=under.queueCovers
+under.queueCovers=function(self) queued=queued+1; return real_queue(self) end
+under:onSetDimensions()
+assert(queued==1,"a resize registers the cover queue again")
+lq:stop(); under:close(); Shell.after_close=nil
+print("PASS native cover queue follows the window stack: top view served, fullscreen reader pauses, close wakes, resize requeues")
 UIManager:quit(0)
