@@ -23,6 +23,8 @@ function Screens:showWindow(view)
     end
     self.windows=self.windows or setmetatable({}, {__mode="k"})
     self.windows[view]=true
+    -- Dialogs a view opens itself (page jump) are tracked too, so exit() closes them.
+    if view._menuZones then view.open_window=function(widget) return self:showWindow(widget) end end
     if view._menuZones then
         view.show_menu=function(ges,swipe) return self:showHostMenu(ges,swipe) end
         view:_menuZones()
@@ -106,7 +108,13 @@ function Screens:cachedView(kind,key,operation,render,options)
             if not value then
                 if target then target.advance_pending=nil end
                 if background or options.quiet or (e and e.code=="CANCELLED") then return end
+                -- An explicit refresh of an open view keeps it and reports in its notice strip.
+                if options.on_failure and view and not view.closed then return options.on_failure(e,view) end
                 return self:error(e)
+            end
+            -- A stale-cache refresh that fell back offline keeps the shown data, but says so.
+            if background and value.cache_state=="offline" and options.on_offline and view and not view.closed then
+                return options.on_offline(value,view)
             end
             if background and (value.cache_state=="offline" or (view.books or view.sections)~=visible
                 or view.books and value.items and #view.books>#value.items) then return end
@@ -259,7 +267,7 @@ end
 function Screens:nav(active)
     return {active=active,items={
         {key="shelf",text="书架",callback=function() self:bookList("favorites") end},
-        {key="discover",text="首页",callback=function() self:discovery() end},
+        {key="discover",text="发现",callback=function() self:discovery() end},
         {key="browse",text="分类",callback=function() self:browse() end},
         {key="me",text="我的",callback=function() self:more() end},
     }}
@@ -279,6 +287,7 @@ local SHELF_TABS={{"favorites","收藏"},{"history","记录"},{"local","已下�
 -- Cover grid. Root shelves (favorites/history/local) get the bottom navigation.
 function Screens:libraryView(options)
     local Library=require("esjzone.ui.library")
+    local view
     local state=options.restore_state and options.state_key and self:rootState(options.state_key)
     if state and state.fetched_at and os.time()-state.fetched_at<CACHE_MAX_AGE then
         options.books,options.page,options.on_next,options.total_books=state.books,state.page,state.on_next,state.total_books
@@ -307,9 +316,22 @@ function Screens:libraryView(options)
     else
         options.back=true
     end
-    if options.nav and options.nav.active=="discover" then options.actions=self:rootActions(options.actions) end
+    -- Every root page closes ESJReader from its top-right corner (UX_SPEC §3).
+    if shelf then
+        options.actions=options.actions or {self:searchAction()}
+        if options.on_refresh then
+            options.actions[#options.actions+1]={text="刷新",key="refresh",callback=function()
+                if view and not view.closed then options.on_refresh(view) end end}
+        end
+        options.lead=self:continueLead()
+        options.on_hold=options.on_hold or function(book) self:bookMenu(book,view,tab) end
+    end
+    if options.nav then options.actions=self:rootActions(options.actions) end
     if not shelf then options.caption=options.caption or options.subtitle end
     options.on_select=options.on_select or function(book) self:detail(book) end
+    if options.notice and options.on_refresh and not options.notice.callback then
+        options.notice.callback=function() if view and not view.closed then options.on_refresh(view) end end
+    end
     local seen=self.app.store:getSeenUpdates() or {}
     for _,book in ipairs(options.books or {}) do
         if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false end
@@ -320,20 +342,19 @@ function Screens:libraryView(options)
         book.cover_url=book.cover_url or urls[book.book_id] or nil
         return covers:token(book)
     end
-    options.on_load_covers=function(books,view)
+    options.on_load_covers=function(books,shown)
         -- Finish the visible screen before spending slots on either following
         -- screen. Each tier retains bounded retries so one bad cover cannot stall all.
         local pending,priorities={},{}
         for _,book in ipairs(books) do pending[#pending+1]=book; if book.book_id then priorities[book.book_id]=1 end end
         for offset=1,2 do
-            for i=(view.page+offset-1)*view.page_size+1,math.min((view.page+offset)*view.page_size,#view.books) do
-                local book=view.books[i]
+            for i=(shown.page+offset-1)*shown.page_size+1,math.min((shown.page+offset)*shown.page_size,#shown.books) do
+                local book=shown.books[i]
                 pending[#pending+1]=book; if book.book_id then priorities[book.book_id]=offset+1 end
             end
         end
-        self:loadCovers(pending,view,nil,priorities)
+        self:loadCovers(pending,shown,nil,priorities)
     end
-    local view
     local account=self.app:account()
     local owner=account and account.account_key
     options.on_close=function()
@@ -349,7 +370,7 @@ function Screens:libraryView(options)
 end
 function Screens:home()
     if self.app:account() then return self:bookList("favorites") end
-    return self:libraryView{nav_key="discover",title="首页",books={},
+    return self:libraryView{nav_key="discover",title="发现",books={},
         empty_title="你的下一本故事",
         empty_text="登录 ESJ Zone，浏览推荐、收藏与观看记录。\n已下载的小说可以离线继续阅读。",
         empty_action={text="登录 ESJ Zone",callback=function() self:login() end}}
@@ -368,7 +389,7 @@ function Screens:more()
             K.text(state,{size=14,color=K.MUTED,width=width}),K.vspace(K.px(14)),K.rule(width,{color=K.BLACK})}
     end
     local view
-    view=require("esjzone.ui.rows"):new{title="我的",card=card,nav=self:nav("me"),rows={
+    view=require("esjzone.ui.rows"):new{title="我的",card=card,nav=self:nav("me"),actions=self:rootActions{},rows={
         {section=true,text="阅读"},
         {text="下载任务",callback=function() self:jobs() end},
         {key="sync_progress",text="用本机进度覆盖网站",button=true,callback=function() self.plugin:overwriteLocalProgress() end},
@@ -461,7 +482,9 @@ end
 function Screens:books(title,page,on_next,options)
     options=options or {}
     options.fetched_at=page.fetched_at or os.time()
-    if page.cache_state=="offline" then title=title end
+    -- Offline data is labelled in the notice strip, with its age.
+    local notice=page.cache_state=="offline" and {text=require("esjzone.ui.messages").offline(page.fetched_at)} or nil
+    options.notice=options.notice or notice
     options.title=options.title or title
     options.caption=options.caption or title
     local books,seen={},{}
@@ -495,6 +518,10 @@ function Screens:books(title,page,on_next,options)
         target.on_next,target.fetched_at=options.on_next,options.fetched_at
         -- Shelves are deliberately captionless; only views that show a caption update it.
         if target.caption then target:setCaption(options.caption) end
+        if notice then
+            notice.callback=options.on_refresh and function() options.on_refresh(target) end
+            target:setNotice(notice)
+        end
         target:updateBooks(books)
         return target
     end
@@ -515,11 +542,99 @@ function Screens:bookList(kind,cursor,previous_books,initial_page,refresh)
         end,{tab=kind,title="书架",previous_books=previous_books,initial_page=initial_page,
             state_key=kind,restore_state=not refresh and not cursor,
             actions={self:searchAction()},
+            on_refresh=function(v) self:refreshShelf(kind,v) end,
             empty_title=kind=="favorites" and "还没有收藏" or "还没有观看记录",
-            empty_text="在首页打开作品并加入收藏，就会出现在这里。"})
+            empty_text="在发现页打开作品并加入收藏，就会出现在这里。"})
     end
     return self:cachedView(kind,tostring(cursor),function(c) return c[kind](c,cursor) end,render,
-        {target=target,quiet=quiet,refresh=refresh})
+        {target=target,quiet=quiet,refresh=refresh,on_failure=target and refresh and function(_,v)
+            v:setNotice{text="刷新失败，显示的是之前的内容",callback=function() self:refreshShelf(kind,v) end}
+        end or nil})
+end
+-- Reload the first website page into the open shelf: the view, its page and its first visible
+-- book stay on screen; a failure keeps the old list and says so in the notice strip.
+function Screens:refreshShelf(kind,view)
+    if view.closed then return end
+    view:setNotice(nil)
+    self.extending,self.extending_quiet=view,false
+    return self:bookList(kind,nil,nil,nil,true)
+end
+-- A choice sheet: one row per option, the current one checked and bold. Tracked by showWindow
+-- so exit() closes it.
+function Screens:choose(title,choices)
+    local dialog
+    local buttons={}
+    for _,c in ipairs(choices) do
+        local choice=c
+        buttons[#buttons+1]={{text=(choice.checked and "✓ " or "")..choice.text,font_bold=choice.checked==true,
+            align="left",callback=function()
+                UIManager:close(dialog)
+                if not self.exiting and choice.callback then choice.callback() end
+            end}}
+    end
+    dialog=require("ui/widget/buttondialog"):new{title=title,title_align="center",buttons=buttons}
+    return self:showWindow(dialog)
+end
+-- Book detail for actions that need the catalog: the cached copy, else one fetch.
+function Screens:withDetail(book,fn)
+    local cached=self.app:readCache("detail",book.book_id)
+    if cached and cached.entries then return fn(cached) end
+    self:task(function()
+        local detail,e=self.app:cached("detail",book.book_id,function(c) return c:detail(book.book_id) end)
+        if not detail then return self:error(e) end
+        if not self.exiting then fn(detail) end
+    end)
+end
+-- Long press on a shelf card: only the actions that apply to this book (UX_SPEC §3.1).
+function Screens:bookMenu(book,view,tab)
+    if not book or not book.book_id then return end
+    local store=self.app:accountStore()
+    local progress=store and store:getProgress(book.book_id)
+    local choices={}
+    if progress then choices[#choices+1]={text="继续阅读",callback=function() self:continueLocal(book) end} end
+    choices[#choices+1]={text="查看详情",callback=function()
+        if view and view.on_select then view.on_select(book) else self:detail(book) end end}
+    if tab~="local" then
+        choices[#choices+1]={text="打开目录",callback=function() self:withDetail(book,function(d) self:catalog(d) end) end}
+        choices[#choices+1]={text="下载章节",callback=function() self:withDetail(book,function(d) self:pickChapters(d) end) end}
+    end
+    if book.has_update then
+        choices[#choices+1]={text="标记更新为已读",callback=function()
+            self:markSeen(book)
+            if view and not view.closed then view:updateBooks(view.books) end
+        end}
+    end
+    if tab=="local" and self.manageDownloads then
+        choices[#choices+1]={text="移出下载",callback=function() self:manageDownloads({book}) end}
+    end
+    return self:choose(book.title or "作品",choices)
+end
+-- The most recent local breakpoint that an existing offline EPUB can open (UX_SPEC §3.1):
+-- shown as a card on the first shelf page. Read errors only hide the card.
+function Screens:continueLead()
+    local store=self.app:accountStore()
+    if not store or not store.listProgress then return nil end
+    local list=store:listProgress()
+    if not list then return nil end
+    local Packaging=require("esjzone.domain.packaging")
+    local Epub=require("esjzone.infra.epub")
+    for i=1,math.min(#list,3) do
+        local p=list[i]
+        local pubs=store:listPublications(p.book_id)
+        local pub=pubs and p.chapter_key and Packaging.choosePublication(pubs,p.chapter_key,{
+            preferred_rend_id=p.rend_id,preferred_revision=p.publication_revision,exists=Epub.exists})
+        if pub then
+            local chapter
+            for _,entry in ipairs(pub.entries or {}) do
+                if entry.chapter_key==p.chapter_key then chapter=entry.title; break end
+            end
+            local title=pub.book_title or (pub.title and pub.title:match("^(.-) · ")) or pub.title or tostring(p.book_id)
+            local book={book_id=p.book_id,title=title}
+            return {title="继续阅读 · "..title,subtitle=(chapter and chapter.." · " or "").."本机离线",
+                book_id=p.book_id,callback=function() self:continueLocal(book) end}
+        end
+    end
+    return nil
 end
 local function section_label(title)
     return (title:gsub("熱門推薦","热门推荐"):gsub("上週最熱門","上周最热门"):gsub("翻譯小說","翻译"):gsub("原創","原创")
@@ -528,7 +643,7 @@ end
 function Screens:discovery()
     if not self.app:account() then return self:home() end
     local view
-    view=require("esjzone.ui.feed"):new{title="首页",caption="正在读取…",nav=self:nav("discover"),
+    view=require("esjzone.ui.feed"):new{title="发现",caption="正在读取…",nav=self:nav("discover"),
         restore_page=(self:rootState("home") or {}).page or 1,
         actions=self:rootActions{self:searchAction()},
         cover_path=function(book)

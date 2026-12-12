@@ -117,7 +117,10 @@ print("PASS picker: checkbox and select-all update in place; primary button whit
 -- 3. Only pages that show real cover images dither.
 K.setCoverLoader(function(token) if token == "img" then local bb = BB.new(30, 45, BB.TYPE_BB8); bb:fill(BB.COLOR_BLACK); return bb end end)
 local books = {}
-for i = 1, 24 do books[i] = {book_id = tostring(i), title = "书 " .. i, img = i <= 12} end
+local probe_lib = Library:new{title = "书架", books = {}}
+local lib_page = probe_lib.page_size
+probe_lib:free()
+for i = 1, 2 * lib_page do books[i] = {book_id = tostring(i), title = "书 " .. i, img = i <= lib_page} end
 local lib = Library:new{title = "书架", books = books, cover_path = function(b) return b.img and "img" or nil end}
 UIManager:show(lib); paint()
 assert(lib.dithered == true, "a page with cover images dithers")

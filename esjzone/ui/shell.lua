@@ -120,9 +120,74 @@ function Shell:_header(width)
             LeftContainer:new{dimen=Geom:new{w=inner, h=height}, left},
             RightContainer:new{dimen=Geom:new{w=inner, h=height}, actions}}}
 end
+-- One compact filter row: dropdown selectors on the left, a short note on the right
+-- (UX_SPEC §3.3). Each selector is a 44 px target that opens a choice sheet.
+function Shell:_filterBar(width)
+    local margin, gap = K.px(T.MARGIN), K.px(T.SPACE.s)
+    local inner = width - 2 * margin
+    local h = K.px(T.HIT_MIN)
+    local line, focus = HorizontalGroup:new{align="center"}, {}
+    self.filter_buttons = {}
+    for n, item in ipairs(self.filters) do
+        if n > 1 then line[#line+1] = K.hspace(gap) end
+        local label = K.text(item.text .. " ▾", {size=T.FONT.small, bold=true})
+        local frame = FrameContainer:new{padding=0, padding_left=K.px(10), padding_right=K.px(10), margin=0,
+            bordersize=K.px(1), color=K.BLACK, radius=K.px(4),
+            CenterContainer:new{dimen=Geom:new{w=label:getSize().w, h=h - 2 * K.px(1)}, label}}
+        local button = K.tap(frame, function() if not self.closed and item.callback then item.callback() end end)
+        button.filter_key = item.key
+        if item.key then self.filter_buttons[item.key] = button end
+        line[#line+1] = button; focus[#focus+1] = button
+    end
+    self.filter_note_widget = K.text(self.filter_note or "", {size=T.FONT.meta, color=K.MUTED,
+        width=math.max(K.px(40), inner - line:getSize().w - gap)})
+    self.layout[#self.layout+1] = focus
+    return FrameContainer:new{padding=0, padding_left=margin, padding_bottom=K.px(T.SPACE.xs), margin=0, bordersize=0,
+        OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
+            LeftContainer:new{dimen=Geom:new{w=inner, h=h}, line},
+            RightContainer:new{dimen=Geom:new{w=inner, h=h}, self.filter_note_widget}}}
+end
+function Shell:setFilterNote(text)
+    self.filter_note = text
+    local widget = self.filter_note_widget
+    if self.closed or not widget then return end
+    widget:setText(text or "")
+    UIManager:setDirty(self, "ui", Geom:new{x=0, y=0, w=self.width, h=self._top_h})
+end
+-- A one-line, non-modal status strip (offline snapshot, failed refresh) with an optional action.
+function Shell:_notice(width)
+    local notice = self.notice
+    local margin = K.px(T.MARGIN)
+    local inner = width - 2 * margin
+    local h = K.px(T.HIT_MIN)
+    local action = notice.callback and (notice.action or "重试") .. " ›" or ""
+    local action_widget = K.text(action, {size=T.FONT.small, bold=true})
+    self.notice_widget = K.text(notice.text or "", {size=T.FONT.small,
+        width=inner - action_widget:getSize().w - K.px(T.SPACE.m)})
+    local row = FrameContainer:new{padding=0, padding_left=margin, padding_right=margin, margin=0, bordersize=0,
+        background=K.PAPER, OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
+            LeftContainer:new{dimen=Geom:new{w=inner, h=h}, self.notice_widget},
+            RightContainer:new{dimen=Geom:new{w=inner, h=h}, action_widget}}}
+    if not notice.callback then return row end
+    local tap = K.tap(row, function() if not self.closed and self.notice and self.notice.callback then self.notice.callback() end end)
+    tap.notice = true
+    self.layout[#self.layout+1] = {tap}
+    return tap
+end
+-- nil removes the strip. Appearing or disappearing changes the header height: rebuild.
+function Shell:setNotice(notice)
+    local had = self.notice ~= nil
+    self.notice = notice
+    if self.closed or not self._viewport then return end
+    if had ~= (notice ~= nil) or (notice and not self.notice_widget) then return self:refresh() end
+    if not notice then return end
+    self.notice_widget:setText(notice.text or "")
+    UIManager:setDirty(self, "ui", Geom:new{x=0, y=0, w=self.width, h=self._top_h})
+end
 -- Chips flow into as many lines as needed.
 function Shell:_chips(width)
     local margin, gap = K.px(T.MARGIN), K.px(6)
+    if self.filters then return self:_filterBar(width) end
     if self.inline_chips then return nil end
     local group = VerticalGroup:new{align="left"}
     for _, row in ipairs(self.chip_rows or {}) do
@@ -173,9 +238,52 @@ function Shell:_pager(width)
     self.next_button = self:_button("下一页 ›", side, h, function() self:onNextPage() end,
         {size=T.FONT.small, enabled=self.page < pages or self.on_next ~= nil})
     self.pager_label = K.text(self:_pagerLabel(), {size=T.FONT.small, color=K.MUTED})
-    return HorizontalGroup:new{align="center", self.prev_button,
-        CenterContainer:new{dimen=Geom:new{w=width - 2 * side, h=h}, self.pager_label},
-        self.next_button}
+    -- The page number is a 48 px target that opens a jump dialog (UX_SPEC §3.1).
+    self.pager_jump = K.tap(CenterContainer:new{dimen=Geom:new{w=width - 2 * side, h=h}, self.pager_label},
+        function() if not self.closed then self:_jumpDialog() end end)
+    return HorizontalGroup:new{align="center", self.prev_button, self.pager_jump, self.next_button}
+end
+function Shell:_pagerFocus() return {self.prev_button, self.pager_jump, self.next_button} end
+function Shell:_open(widget)
+    if self.open_window then return self.open_window(widget) end
+    UIManager:show(widget)
+    return widget
+end
+function Shell:_jumpDialog()
+    local pages = self:pageCount()
+    if pages < 2 then return end
+    local InputDialog = require("ui/widget/inputdialog")
+    local dialog
+    dialog = InputDialog:new{title = "跳到第几页（1–" .. pages .. "）", input = "", input_type = "number",
+        buttons = {{
+            {text = "取消", id = "close", callback = function() UIManager:close(dialog) end},
+            {text = "跳转", is_enter_default = true, callback = function()
+                local n = tonumber(dialog:getInputText())
+                UIManager:close(dialog)
+                self:goToPage(n)
+            end},
+        }}}
+    if self:_open(dialog) then dialog:onShowKeyboard() end
+end
+-- Jump within the loaded pages (clamped); returns whether the page changed.
+function Shell:goToPage(n)
+    n = tonumber(n)
+    if self.closed or not n then return false end
+    n = math.max(1, math.min(math.floor(n), self:pageCount()))
+    if n == self.page then return false end
+    self.page = n
+    self:refreshBody(); self:onPageChanged()
+    return true
+end
+-- Update only the pager strip (page label, button states); the body is unchanged.
+function Shell:refreshPager()
+    if self.closed then return end
+    if not self._pager_slot then return self:refreshBody() end
+    local had = self._pager_slot[1] ~= self._pager_blank
+    if had ~= self:_hasPager() then return self:refreshBody() end
+    if not had then return end
+    self:_updatePager(self.width)
+    UIManager:setDirty(self, "ui", Geom:new{x=0, y=self._top_h + self._body_h, w=self.width, h=self._pager_h})
 end
 -- Update the pager in place; returns false when its presence changed (the caller rebuilds it).
 function Shell:_updatePager(width)
@@ -192,7 +300,7 @@ function Shell:_updatePager(width)
     if wanted then
         slot[1] = self:_pager(width)
     else
-        self.prev_button, self.next_button, self.pager_label = nil, nil, nil
+        self.prev_button, self.next_button, self.pager_label, self.pager_jump = nil, nil, nil, nil
         slot[1] = self._pager_blank
     end
     if previous and previous ~= slot[1] and previous ~= self._pager_blank then previous:free() end
@@ -254,6 +362,8 @@ function Shell:rebuild()
     local chips = self:_chips(width)
     if chips then top[#top+1] = chips end
     top[#top+1] = K.rule(width)
+    self.notice_widget = nil
+    if self.notice then top[#top+1] = self:_notice(width) end
     self._chrome_top = copy_list(self.layout)
     self.nav_buttons = nil
     local nav = self:_nav(width) or self:_footer(width)
@@ -270,9 +380,9 @@ function Shell:rebuild()
     self._pager_slot = TopContainer:new{dimen=Geom:new{w=width, h=pager_height}, self._pager_blank}
     if self:_hasPager() then
         self._pager_slot[1] = self:_pager(width)
-        self.layout[#self.layout+1] = {self.prev_button, self.next_button}
+        self.layout[#self.layout+1] = self:_pagerFocus()
     else
-        self.prev_button, self.next_button, self.pager_label = nil, nil, nil
+        self.prev_button, self.next_button, self.pager_label, self.pager_jump = nil, nil, nil, nil
     end
     local page = VerticalGroup:new{align="left", top, self._viewport, self._pager_slot}
     if nav then
@@ -311,7 +421,7 @@ function Shell:refreshBody()
     if old and old ~= body then old:free() end
     self:_updatePager(self.width)
     if self.prev_button and self._pager_slot[1] ~= self._pager_blank then
-        self.layout[#self.layout+1] = {self.prev_button, self.next_button}
+        self.layout[#self.layout+1] = self:_pagerFocus()
     end
     if self._chrome_bottom then self.layout[#self.layout+1] = self._chrome_bottom end
     self.dithered = self:_showsImages()

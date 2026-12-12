@@ -483,7 +483,7 @@ function ESJ:bindScreens()
             end
         end
         for _,book in ipairs(books) do book.meta="已下载 "..book.chapters.." 章"; book.seen=nil end
-        screens:libraryView{tab="local",books=books,
+        screens:libraryView{tab="local",books=books,on_refresh=function() screens:localLibrary() end,
             empty_title="还没有下载小说",empty_text="在作品详情中下载章节，即可在这里离线阅读。",
             on_select=function(book) screens:detail(book,function() screens:downloadedChapters(book) end) end}
     end

@@ -126,4 +126,18 @@ function M.retryable(err)
     return c == "TIMEOUT" or c == "NETWORK_OFFLINE" or c == "RATE_LIMITED" or c == "STORAGE_BUSY" or c == "BUSY"
 end
 
+-- "离线快照 · 更新于 3 小时前": the age of cached data shown while offline.
+function M.age(fetched_at, now)
+    if type(fetched_at) ~= "number" then return nil end
+    local seconds = (now or os.time()) - fetched_at
+    if seconds < 0 then return nil end
+    if seconds < 60 then return "刚刚" end
+    if seconds < 3600 then return math.floor(seconds / 60) .. " 分钟前" end
+    if seconds < 86400 then return math.floor(seconds / 3600) .. " 小时前" end
+    return math.floor(seconds / 86400) .. " 天前"
+end
+function M.offline(fetched_at, now)
+    local age = M.age(fetched_at, now)
+    return age and ("离线快照 · 更新于 " .. age) or "离线快照"
+end
 return M

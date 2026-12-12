@@ -39,15 +39,6 @@ local function closeButton(view)
     assert(button.action_key=="close","close action is not rightmost")
     return button
 end
-local function noCloseButton(view)
-    UIManager:forceRePaint()
-    assert(view.nav and #view.nav.items==4,"root navigation missing")
-    for _,row in ipairs(view.layout or {}) do
-        for _,widget in ipairs(row) do
-            assert(widget.action_key~="close","non-home root has a close action")
-        end
-    end
-end
 local function menuItem()
     local items={}; host:addToMainMenu(items)
     return assert(items.esjzone)
@@ -84,6 +75,9 @@ UIManager:scheduleIn(0.2,function()
         assert(not screens:hasOpenWindows() and item.text_func()=="ESJReader","root close left plugin windows")
         local books={}
         for n=1,13 do books[n]={title="Synthetic book "..n} end
+        local labels={}
+        for _,nav_item in ipairs(screens.library and screens.library.nav.items or screens:nav("shelf").items) do labels[#labels+1]=nav_item.text end
+        assert(table.concat(labels," ")=="书架 发现 分类 我的","root navigation labels differ")
         for _,open in ipairs({
             function() return screens:bookList("favorites") end,
             function() return screens:libraryView{title="分类",nav_key="browse",books=books} end,
@@ -97,8 +91,8 @@ UIManager:scheduleIn(0.2,function()
                 gesture("swipe",x,math.floor(Device.screen:getHeight()/2),"east")
                 assert(root_view.page==1,"east swipe did not return to the first page")
             end
-            noCloseButton(root_view)
-            item.callback()
+            -- Every root page closes ESJReader from its rightmost header action.
+            tap(closeButton(root_view))
             assert(not screens:hasOpenWindows(),"root close left a window")
         end
         host.app.client.account={account_key="synthetic-exit",auth_state="AUTHENTICATED"}
@@ -132,7 +126,7 @@ UIManager:scheduleIn(0.2,function()
         assert(screens:hasOpenWindows() and item.text_func()=="退出 ESJReader","menu entry did not relaunch")
         screens:exit()
         completed=true
-        print("PASS exit: home close only, host menu gestures, activation modes, child/dialog stack, menu toggle")
+        print("PASS exit: close on all four roots (书架 发现 分类 我的), host menu gestures, activation modes, child/dialog stack, menu toggle")
         UIManager:quit(0)
     end,debug.traceback)
     if not success then io.stderr:write(tostring(err).."\n"); UIManager:quit(1) end
