@@ -281,6 +281,19 @@ local function wait_preloaded()
                                                     "reordered catalog boundary turn must refuse a neighbour inside the open spine")
                                                 assert(ReaderUI.instance==vr_re and vr_re.rolling:getLastProgress()==mid_xp,
                                                     "reordered catalog boundary turn must not jump backward")
+                                                -- Cross-file reorder [2,3,1,4]: the immediate neighbour (3) lies outside
+                                                -- vol1, but chapter 1 of vol1 now follows it, so a forward turn would
+                                                -- loop vol1 -> vol2 -> vol1. It must be refused as well.
+                                                local looped={book_id="777",title="Tiered Volume Book",
+                                                    entries={vol_book.entries[2],vol_book.entries[3],vol_book.entries[1],vol_book.entries[4]}}
+                                                assert(store:putCacheEntry(host.app:cacheKey("detail","777"),"detail",looped,os.time()))
+                                                vp_re.screens.info=function(s,msg,...) infos[#infos+1]=msg; return orig_info(s,msg,...) end
+                                                vp_re.screens.read=function(...) reads=reads+1; return orig_nb_read(...) end
+                                                local n2=#infos
+                                                assert(vp_re:openNeighbor(1,true))
+                                                vp_re.screens.info,vp_re.screens.read=orig_info,orig_nb_read
+                                                assert(reads==0 and #infos==n2+1 and infos[#infos]:find("目录已变更",1,true),
+                                                    "cross-file reorder boundary turn must refuse instead of looping")
                                                 print("PASS boundary turns refuse removed-endpoint fallback and reordered in-spine neighbours")
                                                 complete=true
                                                 vr_re:onClose()

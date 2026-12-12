@@ -170,6 +170,22 @@ function ESJ:openNeighbor(step,from_boundary)
         self.screens:info("目录已变更，无法定位当前章节，请从目录选择。")
         return true
     end
+    -- A boundary transition leaves the open spine only if its physical endpoint is still the
+    -- furthest surviving chapter of that spine in the catalog direction; otherwise the catalog was
+    -- reordered (e.g. [1,2]+[3,4] under [1,4,2,3,5]) and sequential turns could loop between files.
+    if from_boundary and context.publication then
+        local position={}
+        for i,e in ipairs(context.book.entries) do
+            if e.chapter_key and not position[e.chapter_key] then position[e.chapter_key]=i end
+        end
+        for _,pe in ipairs(context.publication.entries or {}) do
+            local i=position[pe.chapter_key]
+            if i and ((step>0 and i>from) or (step<0 and i<from)) then
+                self.screens:info("目录已变更，无法按顺序翻章，请从目录选择。")
+                return true
+            end
+        end
+    end
     local entry=neighbor(context.book.entries,from,step)
     if not entry then self.screens:info(step>0 and "已是最后一章" or "已是第一章"); return true end
     -- A boundary transition past the physical first/last chapter cannot jump back inside the
@@ -540,8 +556,15 @@ function ESJ:bindScreens()
                     local target_pub=p
                     rows[#rows+1]={text=p.epub_path:match("[^/]+$"),subtitle=p.epub_path:match("^(.*)/[^/]+$"),
                         callback=job.state=="READY" and guarded(services,function()
+                            -- Only a live, active registration may be opened from a task row.
+                            local cur,fe=services.store:findPublicationByPath(target_pub.epub_path)
+                            if fe then return screens:error(fe) end
+                            if not cur or cur.archived or cur.is_active==false
+                                or not require("esjzone.infra.epub").exists(cur.epub_path) then
+                                return screens:info("该分卷文件已被替换或不可用。")
+                            end
                             if view then view:close() end
-                            local ok,oe=self:readerPort():open(target_pub,{user_initiated=true})
+                            local ok,oe=self:readerPort():open(cur,{user_initiated=true})
                             if not ok then screens:error(oe) end
                         end) or nil}
                 end
