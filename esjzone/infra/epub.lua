@@ -83,6 +83,38 @@ function Epub.atomicWrite(path, bytes)
     return true
 end
 
+-- Remove atomicWrite temp files (`<name>.tmp.<pid>.<seq>`) left by processes that no longer exist
+-- (KOReader kills cancelled subprocesses without cleanup). Only regular files, never symlinks,
+-- never our own PID or an unknown (0) PID; bounded depth. Returns count and bytes removed.
+function Epub.sweepStaleTemps(root, max_depth)
+    local loaded, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not loaded then loaded, lfs = pcall(require, "lfs") end
+    if not loaded or type(root) ~= "string" then return 0, 0 end
+    local me = current_pid()
+    local count, bytes = 0, 0
+    local function walk(dir, depth)
+        if depth > (max_depth or 6) then return end
+        local ok, iter, state = pcall(lfs.dir, dir)
+        if not ok then return end
+        for name in iter, state do
+            if name ~= "." and name ~= ".." then
+                local path = dir .. "/" .. name
+                local attr = lfs.symlinkattributes(path)
+                if attr and attr.mode == "directory" then
+                    walk(path, depth + 1)
+                elseif attr and attr.mode == "file" then
+                    local pid = tonumber(name:match("%.tmp%.(%d+)%.%d+$"))
+                    if pid and pid ~= 0 and pid ~= me and not lfs.attributes("/proc/" .. pid, "mode") then
+                        if os.remove(path) then count = count + 1; bytes = bytes + (attr.size or 0) end
+                    end
+                end
+            end
+        end
+    end
+    if lfs.attributes(root, "mode") == "directory" then walk(root, 0) end
+    return count, bytes
+end
+
 local function valid_name(name)
     return type(name) == "string" and #name < 65536 and not name:find("\\", 1, true)
         and not name:find("%z") and not name:match("^/") and not name:match("^%a:")

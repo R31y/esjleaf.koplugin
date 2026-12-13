@@ -112,6 +112,16 @@ function Covers:_remember(key, meta, bytes)
     end
 end
 
+-- Delete every stored cover. Memory state is reset only after the delete succeeded, so a failed
+-- delete leaves the index matching the database.
+function Covers:clearAll()
+    local ok, e = self.store:clearCoverBlobs()
+    if not ok then return nil, e end
+    self._mem, self._mem_bytes, self._touched, self._corrupt, self._failed = {}, 0, {}, {}, {}
+    self._known = {}
+    return true
+end
+
 function Covers:_forget(key)
     local item = self._mem[key]
     if item then self._mem_bytes = self._mem_bytes - item.size; self._mem[key] = nil end

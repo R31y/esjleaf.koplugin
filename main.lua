@@ -189,7 +189,39 @@ function ESJ:init()
     self:bindScreens()
     -- A reconnect broadcast while no host existed left the shared bus "offline": check once.
     UIManager:nextTick(function() self:reconcileNetwork() end)
+    self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
+end
+-- Gesture/keyboard actions (KOReader Dispatcher). Reader actions act only on ESJ publications and
+-- say so otherwise; they never change KOReader's own menu entries.
+function ESJ:onDispatcherRegisterActions()
+    local ok,Dispatcher=pcall(require,"dispatcher")
+    if not ok or not Dispatcher then return end
+    Dispatcher:registerAction("esjzone_open",{category="none",event="ESJOpen",title="ESJReader：打开",general=true})
+    Dispatcher:registerAction("esjzone_prev_chapter",{category="none",event="ESJPrevChapter",title="ESJReader：上一章",reader=true})
+    Dispatcher:registerAction("esjzone_next_chapter",{category="none",event="ESJNextChapter",title="ESJReader：下一章",reader=true})
+    Dispatcher:registerAction("esjzone_catalog",{category="none",event="ESJCatalog",title="ESJReader：目录",reader=true})
+    Dispatcher:registerAction("esjzone_back_to_detail",{category="none",event="ESJBackToDetail",title="ESJReader：返回作品详情",reader=true})
+    Dispatcher:registerAction("esjzone_chapter_comments",{category="none",event="ESJChapterComments",title="ESJReader：本章评论",reader=true,separator=true})
+end
+function ESJ:_withReading(fn)
+    local context=self.ui and self.ui.document and self:readingContext()
+    if not context then self.screens:notify("当前不是 ESJ 作品"); return true end
+    fn(context)
+    return true
+end
+function ESJ:onESJOpen()
+    if not self.screens:hasOpenWindows() then self:launch() end
+    return true
+end
+function ESJ:onESJPrevChapter() return self:_withReading(function() self:openNeighbor(-1) end) end
+function ESJ:onESJNextChapter() return self:_withReading(function() self:openNeighbor(1) end) end
+function ESJ:onESJCatalog() return self:_withReading(function(context) self.screens:catalog(context.book) end) end
+function ESJ:onESJBackToDetail() return self:_withReading(function() self:backToDetail() end) end
+function ESJ:onESJChapterComments() return self:_withReading(function(context) self:chapterComments(context) end) end
+function ESJ:chapterComments(context)
+    local entry=context.book.entries[self:currentIndex(context) or context.last]
+    if entry and entry.chapter_key then self.screens:comments(entry.title,entry.chapter_key) end
 end
 function ESJ:addToMainMenu(items)
     items.esjzone={text_func=function()
@@ -199,14 +231,14 @@ function ESJ:addToMainMenu(items)
     end}
     if self.ui and self.ui.document and self:readingContext() then
         items.esjzone_reader={text="ESJReader",sorting_hint="main",sub_item_table={
-            {text="返回作品详情",callback=function() self:backToDetail() end},
-            {text="上一章",callback=function() self:openNeighbor(-1) end},
-            {text="下一章",callback=function() self:openNeighbor(1) end},
-            {text="本章评论",callback=function()
-                local context=self:readingContext(); if not context then return end
-                local entry=context.book.entries[self:currentIndex(context) or context.last]
-                if entry then self.screens:comments(entry.title,entry.chapter_key) end
+            {text="返回作品详情",callback=function() self:onESJBackToDetail() end},
+            {text="上一章",callback=function() self:onESJPrevChapter() end},
+            {text="下一章",callback=function() self:onESJNextChapter() end},
+            {text="目录",callback=function() self:onESJCatalog() end},
+            {text="下载章节",callback=function()
+                self:_withReading(function(context) self.screens:downloadMenu(context.book) end)
             end},
+            {text="本章评论",callback=function() self:onESJChapterComments() end},
         }}
     end
 end
@@ -291,7 +323,8 @@ function ESJ:openNeighbor(step,from_boundary)
         end
     end
     local entry=neighbor(context.book.entries,from,step)
-    if not entry then self.screens:info(step>0 and "已是最后一章" or "已是第一章"); return true end
+    -- A non-modal toast: a modal box here would take the next page-turn tap.
+    if not entry then self.screens:notify(step>0 and "已是最后一章" or "已是第一章"); return true end
     -- A boundary transition past the physical first/last chapter cannot jump back inside the
     -- currently open spine (e.g. reordered catalog [A,B,C] -> [A,C,B,D]).
     if from_boundary and context.publication and context.publication.chapter_to_spine
@@ -388,8 +421,6 @@ function ESJ:hookReader()
             return original(reader,diff,...)
         end
     end
-    local item=ui.menu and ui.menu.menu_items and ui.menu.menu_items.filemanager
-    if item then item.callback=function() if ui.menu.onTapCloseMenu then ui.menu:onTapCloseMenu() end; self:backToDetail() end end
 end
 function ESJ:launch()
     self.screens.exiting=false

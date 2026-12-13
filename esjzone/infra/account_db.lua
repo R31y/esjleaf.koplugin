@@ -26,7 +26,7 @@ AccountDB.STORE_METHODS = {
     saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
     applyLibraryRemoval = true, commitJobStep = true,
     getSearchHistory = true, setSearchHistory = true, getCacheEntry = true, putCacheEntry = true,
-    getCachedCatalogRevision = true,
+    getCachedCatalogRevision = true, browseCacheStats = true, clearBrowseCache = true,
 }
 
 local SCHEMA_SQL = [[
@@ -1516,6 +1516,18 @@ function AccountDB:getCache(cache_key)
     local val, de = JsonFast.decode(row[1])
     if de then return nil, de end
     return {value = val, fetched_at = row[2], cached_at = row[2], kind = row[3], book_id = row[4]}
+end
+
+-- Browsing pages only. Book details stay: offline reading resolves its catalog from them and
+-- volume downloads compare their catalog revision with them.
+function AccountDB:browseCacheStats()
+    local row, err = self.db:queryOne(
+        "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM page_cache WHERE kind <> 'detail';", {})
+    if err then return nil, err end
+    return {count = row and row[1] or 0, bytes = row and row[2] or 0}
+end
+function AccountDB:clearBrowseCache()
+    return self.db:run("DELETE FROM page_cache WHERE kind <> 'detail';")
 end
 
 function AccountDB:getCacheEntry(cache_key)

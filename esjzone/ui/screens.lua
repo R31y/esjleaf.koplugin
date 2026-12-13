@@ -187,13 +187,17 @@ function Screens:menu(title,items,options)
     self:showWindow(view)
     return view
 end
-function Screens:input(title,hint,submit,password,initial,english,multiline)
+function Screens:input(title,hint,submit,password,initial,english,multiline,on_cancel)
     local dialog
     dialog=InputDialog:new{
         title=title,input=initial or "",input_hint=hint,text_type=password and "password" or "text",
         allow_newline=multiline==true,
         buttons={{
-            {text="取消",id="close",callback=function() UIManager:close(dialog) end},
+            {text="取消",id="close",callback=function()
+                local value=on_cancel and dialog:getInputText()
+                UIManager:close(dialog)
+                if on_cancel then on_cancel(value) end
+            end},
             {text="确定",is_enter_default=true,callback=function()
                 local value=dialog:getInputText()
                 UIManager:close(dialog)
@@ -472,7 +476,7 @@ function Screens:more()
         {section=true,text="阅读"},
         {text="下载任务",callback=function() self:jobs() end},
         {key="sync_progress",text="用本机进度覆盖网站",button=true,callback=function() self.plugin:overwriteLocalProgress() end},
-        {section=true,text="设置"},
+        {section=true,text="显示"},
         {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
             prefs.covers=prefs.covers==false
             local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"covers")
@@ -492,6 +496,9 @@ function Screens:more()
             if not ok then self:more(); return self:error(e) end
             self:more()
         end},
+        {section=true,text="账号"},
+        {text=account and "账号" or "登录 ESJ Zone",value=account and (account.auth_state=="EXPIRED" and "已过期" or "已登录") or nil,
+            callback=function() if account then self:account() else self:login() end end},
         {text="记住密码",value=prefs.remember_password==false and "关" or "开",callback=function()
             prefs.remember_password=prefs.remember_password==false
             local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"remember_password")
@@ -500,10 +507,73 @@ function Screens:more()
             if not prefs.remember_password then self.app:clearCredentials() end
             self:more()
         end},
-        {text=account and "账号" or "登录 ESJ Zone",callback=function()
-            if account then self:account() else self:login() end end},
+        {section=true,text="存储"},
+        {text="存储与缓存",callback=function() self:storage() end},
     },on_close=function() if self.library==view then self.library=nil end end}
     return self:showRoot(view)
+end
+local function format_bytes(n)
+    n=tonumber(n) or 0
+    if n>=1024*1024 then return string.format("%.1f MiB",n/(1024*1024)) end
+    if n>=1024 then return string.format("%.0f KiB",n/1024) end
+    return n.." B"
+end
+-- Storage by category (UX_SPEC §3.9). Each clear action names what it removes and what it keeps;
+-- unreadable statistics show as such and never as zero.
+function Screens:storage()
+    local view
+    local function rows()
+        local global=self.app.store
+        local store=self.app:accountStore()
+        local g=global.storageStats and global:storageStats()
+        local a=store and store.browseCacheStats and store:browseCacheStats()
+        local pubs=store and store.listPublicationBookIds and store:listPublicationBookIds()
+        local cover_value=g and (g.cover_count.." 张 · "..format_bytes(g.cover_bytes)) or "无法读取"
+        local browse_value
+        if g and (a or not store) then
+            browse_value=((a and a.count or 0)+g.anon_cache_count).." 页 · "..format_bytes((a and a.bytes or 0)+g.anon_cache_bytes)
+        else browse_value="无法读取" end
+        local function refresh() if view and not view.closed then view.rows=rows(); view:invalidateRows(); view:refreshBody() end end
+        local function confirm(text,ok_text,action)
+            self:showWindow(ConfirmBox:new{text=text,ok_text=ok_text,ok_callback=function()
+                local ok,e=action()
+                if not ok then return self:error(e) end
+                refresh()
+            end})
+        end
+        return {
+            {section=true,text="缓存"},
+            {text="封面缓存",value=cover_value,callback=function()
+                confirm("清除全部已保存的封面？\n之后浏览时会重新下载。","清除",function()
+                    return self:coverService():clearAll()
+                end)
+            end},
+            {text="浏览缓存",subtitle="书架、发现、分类与搜索页；作品详情与目录保留，用于离线阅读",value=browse_value,
+                callback=function()
+                    confirm("清除书架、发现、分类与搜索页的缓存？\n作品详情、目录、下载与阅读进度都会保留。","清除",function()
+                        local ok,e=global:clearBrowseCache(); if not ok then return nil,e end
+                        if store then
+                            ok,e=store:clearBrowseCache(); if not ok then return nil,e end
+                        end
+                        self.root_states=nil
+                        return true
+                    end)
+                end},
+            {text="临时文件",subtitle="已中断的下载与写入留下的残余文件",callback=function()
+                local Epub=require("esjzone.infra.epub")
+                -- The data root holds every account's content and publications.
+                local n,bytes=Epub.sweepStaleTemps(self.app.root,8)
+                self:notify(n>0 and ("已清理 "..n.." 个临时文件（"..format_bytes(bytes).."）") or "没有需要清理的临时文件")
+            end},
+            {section=true,text="离线内容"},
+            {text="已下载作品",value=pubs and (#pubs.." 本") or (store and "无法读取" or "未登录"),
+                callback=store and function() if self.localLibrary then self:localLibrary() end end or nil},
+            {text="下载任务",callback=store and function() self:jobs() end or nil},
+        }
+    end
+    view=require("esjzone.ui.rows"):new{title="存储与缓存",back=true,rows=rows()}
+    self:showWindow(view)
+    return view
 end
 function Screens:account()
     local account=self.app:account()
@@ -1599,35 +1669,79 @@ function Screens:comments(title,path)
         self:showComments(title,path,page)
     end)
 end
--- E-ink fonts have no emoji glyphs; drop 4-byte UTF-8 sequences instead of showing boxes.
-local function drop_emoji(text) return (text:gsub("[\240-\244][\128-\191][\128-\191][\128-\191]","")) end
-function Screens:showComments(title,path,page)
+local function comment_author(c) return (c.author and c.author~="") and c.author or "匿名" end
+-- Comments (UX_SPEC §3.8): newest first by default (parsed page order reversed), toggled in place;
+-- a tap shows the full text or replies. Unsupported glyphs are dropped, rare CJK characters kept.
+function Screens:showComments(title,path,page,opts)
+    opts=opts or {}
+    local Util=require("esjzone.domain.util")
+    local items=page.items or {}
+    local newest_first=opts.newest_first~=false
     local view
-    local rows={}
-    for n=#page.items,1,-1 do
-        local current=page.items[n]
-        rows[#rows+1]={text=current.author~="" and current.author or "匿名",bold=true,
-            value=(current.floor~="" and current.floor.."  " or "")..current.time,
-            body=drop_emoji((current.quote and current.quote~="" and ("「"..current.quote.."」\n") or "")..current.text),
-            callback=current.reply_key and function() self:writeComment(title,path,current,view) end or nil}
+    local function build()
+        local rows={}
+        local from,to,step=1,#items,1
+        if newest_first then from,to,step=#items,1,-1 end
+        for n=from,to,step do
+            local current=items[n]
+            local body=Util.stripUnsupportedGlyphs((current.quote and current.quote~="" and ("「"..current.quote.."」\n") or "")
+                ..(current.text or ""))
+            rows[#rows+1]={text=comment_author(current),bold=true,
+                value=((current.floor or "")~="" and current.floor.."  " or "")..(current.time or ""),
+                body=body,callback=function() self:commentActions(title,path,current,body,view) end}
+        end
+        return rows
     end
-    view=require("esjzone.ui.rows"):new{title=title,caption=#page.items.." 条评论",back=true,rows=rows,
+    local function order_text() return newest_first and "最新在前" or "最早在前" end
+    view=require("esjzone.ui.rows"):new{title=title,caption=#items.." 条评论",back=true,rows=build(),
         empty_text="还没有评论",
-        actions={{text="刷新",callback=function() view:close(); self:comments(title,path) end}},
+        actions={{key="order",text=order_text(),alt_text="最早在前",callback=function()
+                newest_first=not newest_first
+                view.rows=build(); view.page=1; view:invalidateRows(); view:refreshBody()
+                view:setActionText("order",order_text())
+            end},
+            {key="refresh",text="刷新",callback=function() view:close(); self:comments(title,path) end}},
         footer={text="写评论",callback=function() self:writeComment(title,path,nil,view) end}}
     self:showWindow(view)
     return view
 end
+function Screens:commentActions(title,path,comment,body,view)
+    local function full()
+        local TextViewer=require("ui/widget/textviewer")
+        self:showWindow(TextViewer:new{title=comment_author(comment)..((comment.floor or "")~="" and (" · "..comment.floor) or ""),
+            text=body})
+    end
+    if not comment.reply_key then return full() end
+    return self:choose(comment_author(comment),{
+        {text="查看全文",callback=full},
+        {text="回复",callback=function() self:writeComment(title,path,comment,view) end},
+    })
+end
+-- Drafts survive cancel and failed sends (per comment thread and reply target) until a send is
+-- confirmed. An uncertain write keeps the draft and is never resent automatically.
 function Screens:writeComment(title,path,reply_to,view)
-    self:input(reply_to and ("回复 "..reply_to.author) or "写评论","",function(text)
-        if text:match("^%s*$") then return end
+    self.comment_drafts=self.comment_drafts or {}
+    local key=tostring(path).."\0"..tostring(reply_to and reply_to.reply_key or "")
+    local function keep(text)
+        if type(text)=="string" and not text:match("^%s*$") then self.comment_drafts[key]=text else self.comment_drafts[key]=nil end
+    end
+    self:input(reply_to and ("回复 "..comment_author(reply_to)) or "写评论","",function(text)
+        keep(text)
+        if not self.comment_drafts[key] then return end
         self:task(function()
             local page,e=self.app:run("发送中…",function(c) return c:postComment(path,text,reply_to and reply_to.reply_key) end)
-            if not page then return self:error(e) end
+            if not page then
+                if e and e.code=="WRITE_UNCERTAIN" then
+                    return self:info("评论可能已经发送。请先刷新评论确认；草稿已保留，确认未发送后再提交。")
+                end
+                return self:error(e)
+            end
+            self.comment_drafts[key]=nil
             if view then view:close() end
             self:showComments(title,path,page)
+            self:notify("评论已发送")
         end)
-    end,false,nil,false,true)
+    end,false,self.comment_drafts[key],false,true,keep)
 end
 -- Multi-select list: items {text, section?}; on_confirm receives the chosen items.
 function Screens:pickDownloads(books,on_confirm)

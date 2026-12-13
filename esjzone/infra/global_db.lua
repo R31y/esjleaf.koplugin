@@ -17,6 +17,7 @@ GlobalDB.STORE_METHODS = {
     getCacheEntry = true, putCacheEntry = true,
     putCoverBlob = true, getCoverBlob = true, listCoverKeys = true, touchCoverBlobs = true,
     evictCoversToBudget = true, deleteCoverBlob = true,
+    storageStats = true, clearCoverBlobs = true, clearBrowseCache = true,
 }
 
 local SCHEMA_SQL = [[
@@ -326,6 +327,10 @@ function GlobalDB:touchCoverBlobs(keys, variant, at)
     end)
 end
 
+function GlobalDB:clearCoverBlobs()
+    return self.db:run("DELETE FROM cover_blobs;")
+end
+
 function GlobalDB:deleteCoverBlob(cover_key, variant)
     return self.db:run("DELETE FROM cover_blobs WHERE cover_key = ? AND variant = ?;",
         tostring(cover_key), tostring(variant or "grid"))
@@ -451,10 +456,17 @@ function GlobalDB:getAnonCache(cache_key)
     return {value = val, cached_at = row[2]}
 end
 
+-- Browsing pages (shelves, discovery, category, search). Book details are kept: offline reading
+-- resolves its catalog from them.
+function GlobalDB:clearBrowseCache()
+    return self.db:run("DELETE FROM anon_page_cache WHERE kind <> 'detail';")
+end
+
 function GlobalDB:storageStats()
     local c_row, e1 = self.db:queryOne("SELECT COUNT(*), COALESCE(SUM(zstd_bytes), 0) FROM cover_blobs;", {})
     if e1 then return nil, e1 end
-    local p_row, e2 = self.db:queryOne("SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM anon_page_cache;", {})
+    local p_row, e2 = self.db:queryOne(
+        "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM anon_page_cache WHERE kind <> 'detail';", {})
     if e2 then return nil, e2 end
     return {
         cover_count = c_row and c_row[1] or 0,
