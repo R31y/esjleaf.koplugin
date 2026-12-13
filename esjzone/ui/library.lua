@@ -200,7 +200,8 @@ function Library:renderBody(width, height)
             local book = visible[(row - 1) * cols + col]
             if book then
                 local path = self.cover_path and self.cover_path(book)
-                local cover=K.cover{path=path, title=book.title, width=cover_w, height=cover_h,
+                local cover=K.cover{path=path, book_id=book.book_id, title=book.title,
+                    author=book.author, category=book.category, width=cover_w, height=cover_h,
                     badge=book.has_update and "更新" or nil}
                 self.cover_widgets[#self.cover_widgets+1]={book=book,widget=cover}
                 local content = VerticalGroup:new{align="center",

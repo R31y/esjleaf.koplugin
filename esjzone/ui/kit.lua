@@ -13,7 +13,6 @@ local LineWidget = require("ui/widget/linewidget")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
-local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
 local Screen = Device.screen
 
@@ -131,20 +130,14 @@ local function cover_widget(o)
     local content = valid_image(o.path, inner_w, inner_h)
     o.loaded = content ~= nil
     if not content then
-        -- The title is printed below the cover already: the jacket shows only its first character.
-        local title = (o.title or ""):gsub("^[%s\r\n]+", "")
-        local initial = title:match("^[%z\1-\127\194-\244][\128-\191]*") or ""
-        local area = Geom:new{w=inner_w, h=inner_h}
-        content = OverlapGroup:new{dimen=area, allow_mirroring=false,
-            FrameContainer:new{width=inner_w, height=inner_h, padding=0, margin=0, bordersize=0,
-                background=K.PAPER, K.vspace(0)},
-            CenterContainer:new{dimen=area, VerticalGroup:new{align="center",
-                K.rule(math.floor(inner_w * 0.3), {color=K.BLACK, h=K.px(2)}),
-                K.vspace(K.px(8)),
-                K.text(initial, {size=o.small and 22 or 30, bold=true, title=true, width=inner_w - K.px(14)}),
-                K.vspace(K.px(8)),
-                K.rule(math.floor(inner_w * 0.3), {color=K.BLACK, h=K.px(2)}),
-            }}}
+        -- Japanese bunkobon typographic jacket: deterministic per book (book_id or title),
+        -- zero offscreen bitmaps and zero dithered refreshes; never repeats the full title.
+        local BunkoJacket = require("esjzone.ui.bunko_jacket")
+        content = BunkoJacket:new{
+            width = inner_w, height = inner_h,
+            book_id = o.book_id, title = o.title, author = o.author, category = o.category,
+            small = o.small,
+        }
     end
     local jacket = FrameContainer:new{width=inner_w + 2, height=inner_h + 2, padding=0, margin=0, bordersize=1,
         color=K.BLACK, background=K.WHITE,

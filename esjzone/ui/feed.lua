@@ -100,7 +100,8 @@ end
 function Feed:_coverRow(unit, m)
     local row, focus = HorizontalGroup:new{align="top"}, {}
     for _, book in ipairs(unit.items) do
-        local cover = K.cover{path=self.cover_path and self.cover_path(book), title=book.title,
+        local cover = K.cover{path=self.cover_path and self.cover_path(book), book_id=book.book_id,
+            title=book.title, author=book.author, category=book.category,
             width=m.cover_w, height=m.cover_h, small=true}
         local content = VerticalGroup:new{align="center", cover, K.vspace(K.px(5)),
             K.box(book.title or "", {width=m.cell_w - K.px(14), size=13, bold=true, lines=2, fixed=true})}

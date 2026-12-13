@@ -61,7 +61,66 @@ do
     assert(find(slot, function(w) return w.text == "勇" end), "jacket lacks the initial")
     assert(not find(slot, function(w) return type(w.text) == "string" and w.text:find("图书馆", 1, true) end),
         "jacket repeats the title printed below the cover")
+    assert(not slot:isLoaded(), "typographic jacket must stay unloaded (zero dithering)")
     slot:free()
+    -- BunkoJacket determinism & variety: same book_id gives identical palette/motif;
+    -- distinct books sharing the same first character produce varied palettes/motifs.
+    local BunkoJacket = require("esjzone.ui.bunko_jacket")
+    local j1 = BunkoJacket:new{width = 180, height = 270, book_id = "1700001", title = "我的测试书一", author = "作者甲", category = "日轻"}
+    local j1b = BunkoJacket:new{width = 180, height = 270, book_id = "1700001", title = "我的测试书一", author = "作者甲", category = "日轻"}
+    assert(j1.palette_index == j1b.palette_index and j1.motif_index == j1b.motif_index, "jacket must be deterministic per book_id")
+    j1:free(); j1b:free()
+    local combos = {}
+    for i = 1, 40 do
+        local j = BunkoJacket:new{width = 180, height = 270, book_id = tostring(1700000 + i), title = "我同首字书" .. i}
+        combos[j.palette_index .. ":" .. j.motif_index] = true
+        j:free()
+    end
+    local n_combos = 0
+    for _ in pairs(combos) do n_combos = n_combos + 1 end
+    assert(n_combos >= 12, "bunko jacket hash should spread across palettes and motifs, got " .. n_combos)
+    -- Pixel-containment sentinel test: every (palette, motif) combination at constrained (24x32),
+    -- medium (120x180) and large (270x395) sizes must never paint a single pixel outside its rect.
+    local BB = require("ffi/blitbuffer")
+    -- Use 0xA5 (not present in any BunkoJacket palette) as the out-of-bounds pixel sentinel.
+    local sentinel = BB.Color8(0xA5)
+    local pad = 16
+    local seeds = {}
+    for cand = 1, 2000 do
+        local j = BunkoJacket:new{width = 120, height = 180, book_id = tostring(cand), title = "勇"}
+        local k = j.palette_index .. ":" .. j.motif_index
+        if not seeds[k] then seeds[k] = tostring(cand) end
+        j:free()
+    end
+    for p_idx = 1, 4 do
+        for m_idx = 1, 6 do
+            local bid = assert(seeds[p_idx .. ":" .. m_idx], "missing seed for " .. p_idx .. ":" .. m_idx)
+            for _, dims in ipairs({{24, 32}, {120, 180}, {270, 395}}) do
+                local jw, jh = dims[1], dims[2]
+                local canvas = BB.new(jw + 2 * pad, jh + 2 * pad, BB.TYPE_BB8)
+                canvas:fill(sentinel)
+                local jacket = BunkoJacket:new{width = jw, height = jh, book_id = bid, title = "勇",
+                    author = "作者\n换行", category = "日轻"}
+                assert(jacket:getSize().w == jw and jacket:getSize().h == jh, "jacket expanded past requested size")
+                jacket:paintTo(canvas, pad, pad)
+                jacket:free()
+                for yy = 0, jh + 2 * pad - 1 do
+                    for xx = 0, jw + 2 * pad - 1 do
+                        if xx < pad or xx >= pad + jw or yy < pad or yy >= pad + jh then
+                            assert(canvas:getPixel(xx, yy) == sentinel,
+                                string.format("jacket %d:%d %dx%d painted outside at (%d,%d)",
+                                    p_idx, m_idx, jw, jh, xx - pad, yy - pad))
+                        end
+                    end
+                end
+                canvas:free()
+            end
+        end
+    end
+    -- Non-numeric book_id must not slice UTF-8 bytes into an invalid № tail.
+    local non_num = BunkoJacket:new{width = 180, height = 270, book_id = "作品", title = "勇"}
+    assert(non_num.meta_widget == nil, "non-numeric book_id must not produce a sliced № tail")
+    non_num:free()
     local lib = Library:new{title = "书架", books = books_list(4)}
     UIManager:show(lib); paint()
     local cell = lib.cells[1]

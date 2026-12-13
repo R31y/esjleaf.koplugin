@@ -162,7 +162,8 @@ function Detail:_summaryBlock(width, avail_h)
     return VerticalGroup:new{align="left", head_row, K.vspace(gap), self.summary_widget}
 end
 function Detail:_coverWidget(cover_w, cover_h)
-    local cover = K.cover{path=self.cover_path, title=self.book.title, width=cover_w, height=cover_h}
+    local cover = K.cover{path=self.cover_path, book_id=self.book.book_id, title=self.book.title,
+        author=self.book.author, category=self.book.category, width=cover_w, height=cover_h}
     self.cover_slot = cover
     self.cover_widget = K.tap(cover, self.on_cover, nil, {focus_border=true})
     return self.cover_widget
