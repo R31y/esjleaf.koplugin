@@ -1002,7 +1002,7 @@ function ESJ:rememberSyncStatus(result,e,id)
     end
 end
 function ESJ:overwriteLocalProgress(book_id,on_done) return self:flushPending(true,true,book_id,on_done) end
--- on_done runs after the sends finished (or failed), never when nothing was sent.
+-- on_done runs after the sends finished (or failed) and when there was nothing to send.
 function ESJ:flushPending(explicit,overwrite_local,book_id,on_done)
     if self.suspended then return end
     if self.sync_flushing then if explicit then self.screens:info("正在同步，请稍候") end; return end
@@ -1030,10 +1030,16 @@ function ESJ:flushPending(explicit,overwrite_local,book_id,on_done)
     local services,e=self:services(); if not services then if explicit then self.screens:error(e) end; return end
     local publication_ids,pe=services.store:listPublicationBookIds()
     if not publication_ids then if explicit then self.screens:error(pe) end; return end
+    -- book_id: one id, or a set {[id]=true} confirmed by the user (nothing outside it is sent).
+    local function allowed(id)
+        if not book_id then return true end
+        if type(book_id)=="table" then return book_id[id]==true end
+        return id==tostring(book_id)
+    end
     local ids,seen={},{}
     local function add(id)
         id=tostring(id)
-        if id:match("^%d+$") and not seen[id] and (not book_id or id==tostring(book_id)) then ids[#ids+1]=id; seen[id]=true end
+        if id:match("^%d+$") and not seen[id] and allowed(id) then ids[#ids+1]=id; seen[id]=true end
     end
     for _,id in ipairs(publication_ids) do add(id) end
     -- Reading records outlive deleted downloads, so enumerate them from the account store.
@@ -1043,7 +1049,7 @@ function ESJ:flushPending(explicit,overwrite_local,book_id,on_done)
         if not names then if explicit then self.screens:error(ke) end; return end
         for _,name in ipairs(names) do add(name) end
     end
-    if book_id then add(book_id) end
+    if book_id and type(book_id)~="table" then add(book_id) end
     table.sort(ids)
     local pending={}
     for _,id in ipairs(ids) do
@@ -1054,6 +1060,7 @@ function ESJ:flushPending(explicit,overwrite_local,book_id,on_done)
     end
     if #pending==0 then
         if explicit then self:rememberSyncStatus({state="idle"}); self.screens:info(overwrite_local and "还没有本机阅读记录" or "没有需要同步的进度") end
+        if on_done then on_done() end
         return
     end
     self.sync_flushing=true

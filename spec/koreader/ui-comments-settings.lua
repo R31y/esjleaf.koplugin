@@ -151,6 +151,18 @@ do
         sizes[d] = shelf.page_size
         shelf:close(); paint()
     end
+    -- A density change keeps the first visible book of a restored shelf on screen.
+    local shelf = assert(screens:libraryView{tab = "local", books = sample, state_key = "density-test", restore_state = true,
+        fetched_at = os.time()}); paint()
+    shelf:goToPage(3); paint()
+    local first = shelf:visibleBooks()[1].book_id
+    shelf:close(); paint()
+    assert(global:setPreferences({grid_density = "compact"}))
+    shelf = assert(screens:libraryView{tab = "local", books = {}, state_key = "density-test", restore_state = true}); paint()
+    local kept = false
+    for _, b in ipairs(shelf:visibleBooks()) do if b.book_id == first then kept = true end end
+    assert(kept, "a density change lost the shelf position")
+    shelf:close(); paint()
     assert(global:setPreferences({grid_density = "standard"}))
     assert(sizes.compact > sizes.standard and sizes.standard > sizes.comfortable,
         string.format("density does not change the grid: %d %d %d", sizes.compact, sizes.standard, sizes.comfortable))
@@ -160,7 +172,8 @@ do
     assert(global:getPreferences().grid_density == "comfortable", "grid density not saved")
     -- Sync page: the overwrite names its scope and runs only after confirmation.
     local overwrites = 0
-    screens.plugin = {overwriteLocalProgress = function() overwrites = overwrites + 1 end, flushPending = function() end}
+    local sent_set
+    screens.plugin = {overwriteLocalProgress = function(_, set) overwrites = overwrites + 1; sent_set = set end, flushPending = function() end}
     -- No local position: nothing to overwrite.
     my_row(screens.library, "阅读进度同步").callback(); paint()
     assert(my_row(top_view(), "用本机进度覆盖网站").callback == nil, "overwrite offered without any local position")
@@ -185,8 +198,15 @@ do
     over.callback(); paint()
     local box = top_view()
     assert(box.text and box.text:find("1 本作品", 1, true) and overwrites == 0, "overwrite ran without confirmation")
+    -- A position saved while the box is open (suspend) changes the scope: nothing is sent, ask again.
+    assert(account:saveProgress({book_id = "43", chapter_key = "/forum/43/1.html", local_seq = 1, updated_at = os.time()}))
     UIManager:close(box); box.ok_callback(); paint()
-    assert(overwrites == 1, "confirmed overwrite did not run")
+    assert(overwrites == 0, "a changed scope was sent without a new confirmation")
+    assert(my_row(sync, "用本机进度覆盖网站").value == "2 本", "the page did not show the new scope")
+    my_row(sync, "用本机进度覆盖网站").callback(); paint()
+    box = top_view()
+    UIManager:close(box); box.ok_callback(); paint()
+    assert(overwrites == 1 and sent_set["41"] and sent_set["43"] and not sent_set["42"], "confirmed overwrite did not send the shown set")
     sync:close(); paint()
     -- Diagnostics: versions shown; the export carries no account data.
     my_row(screens.library, "关于与诊断").callback(); paint()

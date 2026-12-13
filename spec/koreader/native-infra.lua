@@ -214,6 +214,13 @@ for i = 1, 2 do
         string.format("nested/upper-case heading %d: %s vs %s", i, tostring(lp_n.entries[i].volume_title), tostring(dom_n.entries[i].volume_title)))
 end
 assert(dom_n.entries[2].volume_title == "C", "upper-case CLASS heading: " .. tostring(dom_n.entries[2].volume_title))
+-- A p.non wrapping an upper-case <A> link is not a heading, and <A> links are chapters, in both.
+local upper_a = [[<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">
+<P CLASS="non"><A href="/forum/92/1.html">X</A></P><a href="/forum/92/2.html">Y</a></div></body></html>]]
+for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do
+    local u = assert(parse(upper_a, "92"))
+    assert(#u.entries == 2 and u.entries[2].volume_id == nil, "upper-case link: " .. #u.entries .. " " .. tostring(u.entries[2] and u.entries[2].volume_title))
+end
 -- With <details> present, p.non rows are sub-headings inside a volume and are ignored.
 local mixed_html = heading_html:gsub('<div id="chapterList">', '<div id="chapterList"><details><summary>卷</summary><a href="/forum/90/9.html">x</a></details>')
 for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do

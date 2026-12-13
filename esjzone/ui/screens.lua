@@ -376,6 +376,8 @@ function Screens:libraryView(options)
     local state=options.restore_state and options.state_key and self:rootState(options.state_key)
     if state and state.fetched_at and os.time()-state.fetched_at<CACHE_MAX_AGE then
         options.books,options.page,options.on_next,options.total_books=state.books,state.page,state.on_next,state.total_books
+        -- The first visible book, not the page number: a density change repacks the pages.
+        options.anchor=state.anchor
         options.extended=state.extended
         options.fetched_at=state.fetched_at
     end
@@ -450,7 +452,7 @@ function Screens:libraryView(options)
         local current=self.app:account()
         if options.state_key and owner==(current and current.account_key) then self:rootState(options.state_key,
             {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at,
-                extended=view.extended}) end
+                extended=view.extended,anchor=(view:visibleBooks()[1] or {}).book_id}) end
         if self.library==view then self.library=nil end
     end
     view=Library:new(options)
@@ -559,15 +561,16 @@ function Screens:syncCenter()
         local progress=store.listProgressBookIds and store:listProgressBookIds()
         -- The overwrite writes only books with a local reading position (ESJ:flushPending reads
         -- getProgress for each candidate); downloads that were never read are not counted.
-        local scope
-        if progress then
-            local seen,n={},0
-            for _,id in ipairs(progress) do
+        local function eligible(list)
+            local set,n={},0
+            for _,id in ipairs(list or {}) do
                 id=tostring(id)
-                if id:match("^%d+$") and not seen[id] then seen[id]=true; n=n+1 end
+                if id:match("^%d+$") and not set[id] then set[id]=true; n=n+1 end
             end
-            scope=n
+            return set,n
         end
+        local scope_set,scope
+        if progress then scope_set,scope=eligible(progress) end
         local list={
             {section=true,text="状态"},
             {text="待同步",value=outbox and (#outbox.." 本") or "无法读取"},
@@ -580,7 +583,18 @@ function Screens:syncCenter()
                 self:showWindow(ConfirmBox:new{
                     text="把本机 "..scope.." 本作品的阅读位置写到网站？\n网站的「最後觀看」会改为本机的章节，网站上较新的位置会被替换。",
                     ok_text="覆盖网站",ok_callback=function()
-                        if self.plugin and self.plugin.overwriteLocalProgress then self.plugin:overwriteLocalProgress(nil,refresh) end
+                        -- Exactly the confirmed books: if a position appeared or went away meanwhile
+                        -- (e.g. a save on suspend), the page is redrawn and asks again.
+                        local now_account=self.app:account()
+                        local current=(now_account and now_account.account_key)==owner and store:listProgressBookIds()
+                        local now_set,now_n=eligible(current)
+                        local same=current and now_n==scope
+                        if same then for id in pairs(scope_set) do if not now_set[id] then same=false end end end
+                        if not same then
+                            refresh()
+                            return self:notify("阅读记录有变化，请重新确认")
+                        end
+                        if self.plugin and self.plugin.overwriteLocalProgress then self.plugin:overwriteLocalProgress(scope_set,refresh) end
                     end})
             end or nil},
         }

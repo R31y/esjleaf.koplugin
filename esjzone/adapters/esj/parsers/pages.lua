@@ -210,8 +210,16 @@ function P.detailDom(source,id)
         end
     end
     for _,tag in ipairs(root:select(".widget-tags a")) do result.tags[#result.tags+1]=H.text(tag) end
+    -- Anchors in document order with tag names compared case-insensitively (as the LPeg extractor).
+    local function anchors_in(node,out)
+        for _,child in ipairs(node.nodes or {}) do
+            if (child.name or ""):lower()=="a" then out[#out+1]=child end
+            anchors_in(child,out)
+        end
+        return out
+    end
     local seen,emitted={},{}
-    for _,a in ipairs(catalog:select("a")) do
+    for _,a in ipairs(anchors_in(catalog,{})) do
         local href=H.decode(a.attributes.href or ""); local key=Routes.chapterKey(href)
         local name=H.decode(a.attributes["data-title"] or ""):gsub("^%s+",""):gsub("%s+$","")
         if name=="" then name=H.text(a) end
@@ -221,7 +229,7 @@ function P.detailDom(source,id)
                 access_state=key and "unknown" or "external"}
             local ancestor=a.parent
             while ancestor and ancestor~=catalog do
-                if ancestor.name=="details" then entry.volume_id="volume-"..ancestor.index; entry.volume_title=H.text(H.first(ancestor,"summary")); break end
+                if (ancestor.name or ""):lower()=="details" then entry.volume_id="volume-"..ancestor.index; entry.volume_title=H.text(H.first(ancestor,"summary")); break end
                 ancestor=ancestor.parent
             end
             result.entries[#result.entries+1]=entry; seen[key or href]=true
@@ -229,7 +237,13 @@ function P.detailDom(source,id)
         end
     end
     -- Without <details>, text-only <p class="non"> rows are volume headings (same rule as LPeg).
-    if #catalog:select("details")==0 then
+    local function has_details(node)
+        for _,child in ipairs(node.nodes or {}) do
+            if (child.name or ""):lower()=="details" or has_details(child) then return true end
+        end
+        return false
+    end
+    if not has_details(catalog) then
         local headings,count={},0
         local function walk(node)
             for _,child in ipairs(node.nodes or {}) do
@@ -240,7 +254,7 @@ function P.detailDom(source,id)
                     local class=""
                     for k,v in pairs(child.attributes or {}) do if type(k)=="string" and k:lower()=="class" then class=v end end
                     local is_heading=name=="p" and (" "..tostring(class):gsub("%s+"," ").." "):find(" non ",1,true)
-                        and #child:select("a")==0
+                        and #anchors_in(child,{})==0
                     local at=count
                     walk(child)
                     -- Recorded when the element ends, like the LPeg extractor: nested headings keep

@@ -161,6 +161,13 @@ return function(t)
             t.eq(plugin.sync_flushing,nil)
             overwritten={}; plugin:overwriteLocalProgress("300"); drain()
             t.eq(table.concat(overwritten,","),"300","per-book overwrite must not touch other books")
+            -- A confirmed set sends exactly those books, even when another position exists now.
+            overwritten={}; local done=0
+            plugin:overwriteLocalProgress({["100"]=true},function() done=done+1 end); drain()
+            t.eq(table.concat(overwritten,","),"100","a confirmed set must not grow"); t.eq(done,1)
+            -- Nothing to send still reports completion (an open sync page redraws).
+            values["outbox/100"]=nil; values["outbox/300"]=nil
+            plugin:flushPending(true,false,nil,function() done=done+1 end); t.eq(done,2)
             overwritten={}; plugin:overwriteLocalProgress()
             snapshot={account={account_key="account-b",auth_state="AUTHENTICATED"},generation=7}; drain()
             t.eq(#overwritten,0,"queued manual overwrite must stop after account switch")
