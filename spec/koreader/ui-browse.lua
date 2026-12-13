@@ -55,85 +55,92 @@ local function inside(rect, box)
     return rect.x >= box.x and rect.y >= box.y and rect.x + rect.w <= box.x + box.w and rect.y + rect.h <= box.y + box.h
 end
 
--- 1. A jacket shows only the title's first character; focus outlines a card without inverting it.
+-- 1. Text covers in the three selectable styles show the title, stay unloaded (no dithering) and
+--    never paint outside their rectangle; focus outlines a card without inverting it.
 do
-    local slot = K.cover{title = "勇者与夏日图书馆", width = 120, height = 180}
-    assert(find(slot, function(w) return w.text == "勇" end), "jacket lacks the initial")
-    assert(not find(slot, function(w) return type(w.text) == "string" and w.text:find("图书馆", 1, true) end),
-        "jacket repeats the title printed below the cover")
-    assert(not slot:isLoaded(), "typographic jacket must stay unloaded (zero dithering)")
-    slot:free()
-    -- BunkoJacket determinism & variety: same book_id gives identical palette/motif;
-    -- distinct books sharing the same first character produce varied palettes/motifs.
-    local BunkoJacket = require("esjzone.ui.bunko_jacket")
-    local j1 = BunkoJacket:new{width = 180, height = 270, book_id = "1700001", title = "我的测试书一", author = "作者甲", category = "日轻"}
-    local j1b = BunkoJacket:new{width = 180, height = 270, book_id = "1700001", title = "我的测试书一", author = "作者甲", category = "日轻"}
-    assert(j1.palette_index == j1b.palette_index and j1.motif_index == j1b.motif_index, "jacket must be deterministic per book_id")
-    j1:free(); j1b:free()
-    local combos = {}
-    for i = 1, 40 do
-        local j = BunkoJacket:new{width = 180, height = 270, book_id = tostring(1700000 + i), title = "我同首字书" .. i}
-        combos[j.palette_index .. ":" .. j.motif_index] = true
+    local TitleJacket = require("esjzone.ui.title_jacket")
+    local long_title = "我被逐出勇者小队后开始在边境种田顺便经营一家书店"
+    for _, style in ipairs(TitleJacket.STYLES) do
+        K.setJacketStyle(style)
+        local slot = K.cover{book_id = "90001", title = "勇者与夏日图书馆", author = "青柳 澪", category = "日轻",
+            width = K.px(150), height = K.px(220)}
+        if style == "vertical" then
+            assert(find(slot, function(w) return w.text == "勇" end) and find(slot, function(w) return w.text == "馆" end),
+                "vertical cover lacks title characters")
+        else
+            assert(find(slot, function(w) return w.text == "勇者与夏日图书馆" end), style .. " cover lacks the title")
+        end
+        assert(find(slot, function(w) return type(w.text) == "string" and w.text:find("青", 1, true) end), style .. " lacks author")
+        assert(not slot:isLoaded(), "text cover must stay unloaded (zero dithering)")
+        slot:free()
+    end
+    K.setJacketStyle("page")
+    -- The 「更新」 badge sits in the top right corner: no text part starts above it.
+    for _, style in ipairs(TitleJacket.STYLES) do
+        local j = TitleJacket:new{width = K.px(120), height = K.px(180), style = style, book_id = "8",
+            title = long_title, author = "青柳 澪", category = "日轻", top_inset = K.px(24)}
+        for _, part in ipairs(j._parts) do
+            assert(part.y >= K.px(24), style .. " text runs under the update badge")
+        end
         j:free()
     end
-    local n_combos = 0
-    for _ in pairs(combos) do n_combos = n_combos + 1 end
-    assert(n_combos >= 12, "bunko jacket hash should spread across palettes and motifs, got " .. n_combos)
-    -- Include the inner size of a 22×24 slot after its border and shadow.
+    -- On a cover too small for it, the 「更新」 badge is left out instead of covering the title.
+    local tiny = K.cover{book_id = "8", title = "书", badge = "更新", width = K.px(30), height = K.px(40)}
+    assert(tiny[1].badge == nil, "update badge covers a tiny cover")
+    tiny:free()
+    local normal = K.cover{book_id = "8", title = "书", badge = "更新", width = K.px(150), height = K.px(220)}
+    assert(normal[1].badge, "update badge missing on a normal cover")
+    normal:free()
+    -- Latin letters, digits and full-width punctuation in a vertical title are kept, not dropped.
+    local mixed = TitleJacket:new{width = K.px(150), height = K.px(220), style = "vertical", book_id = "9", title = "Re：从零W1⸺"}
+    local drawn = {}
+    for _, part in ipairs(mixed._parts) do drawn[#drawn + 1] = part.widget.text end
+    assert(table.concat(drawn) == "Re：从零W1⸺", "vertical title dropped characters: " .. table.concat(drawn))
+    mixed:free()
+    local a1 = TitleJacket:new{width = 180, height = 270, book_id = "1700001", title = "书"}
+    local a2 = TitleJacket:new{width = 180, height = 270, book_id = "1700001", title = "另一本"}
+    assert(a1.bg == a2.bg, "paper tone must follow the book id")
+    a1:free(); a2:free()
     local BB = require("ffi/blitbuffer")
-    -- Use 0xA5 (not present in any BunkoJacket palette) as the out-of-bounds pixel sentinel.
-    local sentinel = BB.Color8(0xA5)
+    local sentinel = BB.Color8(0xA5) -- not a jacket colour
     local pad = 16
-    local seeds, remaining = {}, 24
-    for cand = 1, 2000 do
-        local j = BunkoJacket:new{width = 120, height = 180, book_id = tostring(cand), title = "勇"}
-        local k = j.palette_index .. ":" .. j.motif_index
-        if not seeds[k] then seeds[k], remaining = tostring(cand), remaining - 1 end
-        j:free()
-        if remaining == 0 then break end
-    end
-    for p_idx = 1, 4 do
-        for m_idx = 1, 6 do
-            local bid = assert(seeds[p_idx .. ":" .. m_idx], "missing seed for " .. p_idx .. ":" .. m_idx)
-            for _, dims in ipairs({{17, 19}, {19, 27}, {24, 32}, {120, 180}, {270, 395}}) do
+    for _, style in ipairs(TitleJacket.STYLES) do
+        for _, dims in ipairs({{17, 19}, {24, 32}, {44, 60}, {60, 90}, {120, 180}, {220, 320}, {270, 395}, {480, 720}}) do
+            for _, meta in ipairs({{}, {author = string.rep("很长的作者名\r\n", 12), category = "日轻 · 很长的分类名称"},
+                {author = "青柳 澪", category = "日轻", top_inset = K.px(24)}}) do
                 local jw, jh = dims[1], dims[2]
                 local canvas = BB.new(jw + 2 * pad, jh + 2 * pad, BB.TYPE_BB8)
                 canvas:fill(sentinel)
-                local jacket = BunkoJacket:new{width = jw, height = jh, book_id = bid, title = "勇",
-                    author = "作者\n换行", category = "日轻"}
-                assert(jacket:getSize().w == jw and jacket:getSize().h == jh, "jacket expanded past requested size")
-                jacket:paintTo(canvas, pad, pad)
-                jacket:free()
+                local j = TitleJacket:new{width = jw, height = jh, style = style, book_id = "7", title = long_title,
+                    author = meta.author, category = meta.category, top_inset = meta.top_inset}
+                assert(j:getSize().w == jw and j:getSize().h == jh, "cover expanded past requested size")
+                j:paintTo(canvas, pad, pad)
                 for yy = 0, jh + 2 * pad - 1 do
                     for xx = 0, jw + 2 * pad - 1 do
                         if xx < pad or xx >= pad + jw or yy < pad or yy >= pad + jh then
-                            assert(canvas:getPixel(xx, yy) == sentinel,
-                                string.format("jacket %d:%d %dx%d painted outside at (%d,%d)",
-                                    p_idx, m_idx, jw, jh, xx - pad, yy - pad))
+                            assert(canvas:getPixel(xx, yy):getColor8().a == 0xA5,
+                                string.format("%s %dx%d painted outside at (%d,%d)", style, jw, jh, xx - pad, yy - pad))
                         end
                     end
                 end
+                -- From the smallest lettered size (40×56) the title is drawn; paintTo skips parts that would
+                -- cross the edge, so the part must also lie inside the cover.
+                local titled = false
+                for _, part in ipairs(j._parts) do
+                    local ps = part.widget:getSize()
+                    local t = part.widget.text
+                    if (t == long_title or t == "我") and part.x >= 0 and part.y >= 0
+                        and part.x + ps.w <= jw and part.y + ps.h <= jh then titled = true end
+                end
+                assert(jw < 40 or jh < 56 or titled, string.format("%s %dx%d %s shows no title", style, jw, jh,
+                    meta.top_inset and "with badge" or meta.author and "with credits" or "plain"))
+                for _, part in ipairs(j._parts) do
+                    assert(not tostring(part.widget.text):find("[\r\n]"), "multi-line author or category")
+                end
+                j:free()
                 canvas:free()
             end
         end
-    end
-    local narrow = BunkoJacket:new{width = K.px(100), height = K.px(150), book_id = seeds["3:3"], title = "我"}
-    local wide = BunkoJacket:new{width = K.px(150), height = K.px(150), book_id = seeds["3:3"], title = "我"}
-    assert(narrow.initial_widget:getSize().h < wide.initial_widget:getSize().h, "seal does not scale with width")
-    narrow:free(); wide:free()
-    for _, key in ipairs({"2:2", "3:3"}) do
-        local j = BunkoJacket:new{width = 480, height = 720, book_id = seeds[key], title = "勇",
-            category = "日轻", author = string.rep("很长的作者名\r\n", 20)}
-        local meta = assert(j.meta_widget)
-        assert(not meta.text:find("[\r\n]"), "multi-line jacket credit")
-        local inset = math.floor(j._body_w * 0.06) + j._lw
-        assert(meta:getSize().w <= j._body_w - 2 * inset, "jacket credit overlaps inset frame")
-        j:free()
-    end
-    for _, id in ipairs({"作品", " 1234 "}) do
-        local j = BunkoJacket:new{width = 480, height = 720, book_id = id, title = "勇"}
-        assert(j.meta_widget == nil, "only decimal IDs should produce a catalog number")
-        j:free()
     end
     local lib = Library:new{title = "书架", books = books_list(4)}
     UIManager:show(lib); paint()
@@ -144,7 +151,7 @@ do
     assert(cell:getSize().w == size.w and cell:getSize().h == size.h, "focus changes the card size")
     cell:onUnfocus()
     lib:close(); paint()
-    print("PASS jacket shows the initial only; cover cards take an outline focus without inversion")
+    print("PASS text covers (书名页/竖排/左下对齐) show the title inside the cover and clear of the update badge; cover cards take an outline focus without inversion")
 end
 
 -- 2. The continue card sits on page 1 only, keeps the page size, and opens the book.

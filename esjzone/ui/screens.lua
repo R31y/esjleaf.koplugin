@@ -242,12 +242,17 @@ local function replaceContents(target,source)
     for k in pairs(target) do target[k]=nil end
     for k,v in pairs(require("esjzone.domain.util").copy(source)) do target[k]=v end
 end
--- With `key`, only that setting is written, so a settings page left open (e.g. under the reader)
--- cannot write back values another page changed meanwhile.
+-- With `key` (one key or a list written in one transaction), only those settings are written, so a
+-- settings page left open (e.g. under the reader) cannot write back values another page changed.
 function Screens:savePreferences(prefs,read_error,committed,key)
     local ok,e
+    local subset=prefs
+    if type(key)=="table" then
+        subset={}
+        for _,k in ipairs(key) do subset[k]=prefs[k] end
+    elseif key then subset={[key]=prefs[key]} end
     if read_error then e=read_error
-    else ok,e=self.app.store:setPreferences(key and {[key]=prefs[key]} or prefs) end
+    else ok,e=self.app.store:setPreferences(subset) end
     if committed then
         if ok then replaceContents(committed,prefs) else replaceContents(prefs,committed) end
     end
@@ -259,14 +264,18 @@ function Screens:coverService()
     if not self.cover_service and self.plugin and self.plugin.coverService then
         self.cover_service=self.plugin:coverService()
         -- Rendering reads the in-memory switch; it starts from the saved preference.
-        if self:preferences().covers==false then self.cover_service:setEnabled(false) end
+        local prefs=self:preferences()
+        if prefs.covers==false then self.cover_service:setEnabled(false) end
+        require("esjzone.ui.kit").setJacketStyle(prefs.cover_style)
     end
     if not self.cover_service then
         local Covers=require("esjzone.services.covers")
         self.cover_service=Covers.new{store=self.app.store,bus=self.plugin and self.plugin.worker_bus,
             http=self.app.client and self.app.client.http,
             schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end}
-        if self:preferences().covers==false then self.cover_service:setEnabled(false) end
+        local prefs=self:preferences()
+        if prefs.covers==false then self.cover_service:setEnabled(false) end
+        require("esjzone.ui.kit").setJacketStyle(prefs.cover_style)
         -- Cover slots render stored covers through this loader (a fresh BB8 per widget).
         require("esjzone.ui.kit").setCoverLoader(function(token) return self.cover_service:image(token) end)
     end
@@ -472,6 +481,30 @@ function Screens:home()
         empty_action={text="登录 ESJ Zone",callback=function() self:login() end}}
 end
 local DENSITY_LABEL={compact="紧凑",standard="标准",comfortable="舒适"}
+-- 「封面」: no website images, or website images with one of three text covers for books without one.
+local COVER_CHOICES={{key="none",text="无封面",hint="不下载网站封面，所有书都用文字封面"},
+    {key="page",text="书名页",hint="居中书名、短线、作者"},
+    {key="vertical",text="竖排",hint="书名右起竖排"},
+    {key="corner",text="左下对齐",hint="分类在上，书名与作者在左下"}}
+local function cover_choice(prefs)
+    if prefs.covers==false then return "none" end
+    for _,c in ipairs(COVER_CHOICES) do if c.key==prefs.cover_style then return c.key end end
+    return "page"
+end
+-- Rebuild open views that show covers so a changed cover setting is visible without leaving them.
+function Screens:refreshOpenCovers(except)
+    local covers=self:coverService()
+    for _,entry in ipairs(UIManager._window_stack or {}) do
+        local w=entry.widget
+        if w~=except and self.windows and self.windows[w] and not w.closed and w.queueCovers and w.refreshBody then
+            -- A detail page keeps the token it was opened with; recompute it for the new switch.
+            if w.book and w.setCover then
+                w.cover_path=covers:isEnabled() and covers:token(w.book) or nil
+            end
+            w:refreshBody()
+        end
+    end
+end
 function Screens:more()
     local prefs,prefs_err=self:preferences()
     local prefs_committed=require("esjzone.domain.util").copy(prefs)
@@ -521,12 +554,36 @@ function Screens:more()
         {text="下载任务",callback=function() self:jobs() end},
         {text="存储与缓存",callback=function() self:storage() end},
         {section=true,text="外观与诊断"},
-        {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
-            set_pref("covers",prefs.covers==false,function()
-                local enabled=prefs.covers~=false
-                self:coverService():setEnabled(enabled)
-                if enabled then self:requeueOpenCovers() end
-            end)
+        {text="封面",value=(function()
+            local key=cover_choice(prefs)
+            for _,c in ipairs(COVER_CHOICES) do if c.key==key then return c.text end end
+        end)(),callback=function()
+            local current=cover_choice(prefs)
+            local choices={}
+            for _,c in ipairs(COVER_CHOICES) do
+                choices[#choices+1]={text=c.text.."（"..c.hint.."）",checked=c.key==current,callback=function()
+                    if c.key==current then return end
+                    -- K: the kit module (upvalue)
+                    local function apply()
+                        local enabled=prefs.covers~=false
+                        self:coverService():setEnabled(enabled)
+                        K.setJacketStyle(prefs.cover_style)
+                        self:refreshOpenCovers()
+                        if enabled then self:requeueOpenCovers() end
+                    end
+                    if c.key=="none" then
+                        set_pref("covers",false,apply)
+                    else
+                        -- Style and switch in one transaction: a failed save changes neither.
+                        prefs.cover_style,prefs.covers=c.key,true
+                        local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,{"cover_style","covers"})
+                        if ok then apply() end
+                        self:more()
+                        if not ok then return self:error(e) end
+                    end
+                end}
+            end
+            self:choose("封面",choices)
         end},
         {text="书架网格",value=DENSITY_LABEL[density],callback=function()
             local choices={}

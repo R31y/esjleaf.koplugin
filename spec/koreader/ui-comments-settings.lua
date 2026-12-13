@@ -212,6 +212,38 @@ do
     my_row(screens.library, "书架网格").callback(); paint()
     top_view().buttons[3][1].callback(); paint()
     assert(global:getPreferences().grid_density == "comfortable", "grid density not saved")
+    -- 封面 is one choice of four: 无封面 / 书名页 / 竖排 / 左下对齐. A style turns website covers on and
+    -- sets the text cover; 无封面 turns website covers off and keeps the last style.
+    local Kit = require("esjzone.ui.kit")
+    assert(my_row(screens.library, "封面").value == "书名页", "default cover choice")
+    my_row(screens.library, "封面").callback(); paint()
+    local labels = {}
+    for _, l in ipairs(texts(top_view())) do labels[#labels+1] = (l:gsub("（.*", "")) end
+    assert(table.concat(labels, ",") == "无封面,✓ 书名页,竖排,左下对齐", "cover sheet: " .. table.concat(labels, ","))
+    top_view().buttons[3][1].callback(); paint()
+    local p = global:getPreferences()
+    assert(p.cover_style == "vertical" and p.covers ~= false and Kit.jacketStyle() == "vertical"
+        and screens:coverService():isEnabled() and my_row(screens.library, "封面").value == "竖排", "竖排 not applied")
+    my_row(screens.library, "封面").callback(); paint()
+    top_view().buttons[1][1].callback(); paint()
+    p = global:getPreferences()
+    assert(p.covers == false and p.cover_style == "vertical" and not screens:coverService():isEnabled()
+        and my_row(screens.library, "封面").value == "无封面", "无封面 not applied")
+    my_row(screens.library, "封面").callback(); paint()
+    top_view().buttons[2][1].callback(); paint()
+    p = global:getPreferences()
+    assert(p.covers == true and p.cover_style == "page" and Kit.jacketStyle() == "page" and screens:coverService():isEnabled(),
+        "书名页 did not turn covers back on")
+    -- An open detail page drops the website cover it was opened with when covers are switched off.
+    local fake = {book = {book_id = "77"}, cover_path = "esjcover:stale", queueCovers = function() end,
+        setCover = function() end, refreshBody = function(v) v.refreshed = true end}
+    screens.windows[fake] = true
+    UIManager._window_stack[#UIManager._window_stack + 1] = {widget = fake}
+    screens:coverService():setEnabled(false)
+    screens:refreshOpenCovers()
+    table.remove(UIManager._window_stack); screens.windows[fake] = nil
+    screens:coverService():setEnabled(true)
+    assert(fake.cover_path == nil and fake.refreshed, "detail page kept its website cover after 无封面")
     -- Sync page: the overwrite names its scope and runs only after confirmation.
     local overwrites = 0
     local sent_set

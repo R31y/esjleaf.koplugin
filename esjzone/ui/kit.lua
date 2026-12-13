@@ -117,6 +117,10 @@ end
 -- BB8 that the ImageWidget owns and frees. Without an image, a typographic jacket is drawn.
 local cover_loader
 function K.setCoverLoader(fn) cover_loader = fn end
+-- Style of the typographic cover drawn for books without an image (「我的 → 封面」).
+local jacket_style = "page"
+function K.setJacketStyle(style) jacket_style = style or "page" end
+function K.jacketStyle() return jacket_style end
 local function valid_image(token, w, h)
     if type(token) ~= "string" or token == "" or not cover_loader then return nil end
     local ok, bb = pcall(cover_loader, token)
@@ -129,14 +133,17 @@ local function cover_widget(o)
     local inner_w, inner_h = w - depth - 2, h - depth - 2
     local content = valid_image(o.path, inner_w, inner_h)
     o.loaded = content ~= nil
+    -- The 「更新」 badge sits in the top right corner. On a cover too small to keep most of itself
+    -- visible next to it, the badge is left out rather than hiding the cover.
+    local badge = o.badge and K.badge(o.badge)
+    if badge and (badge:getSize().w > inner_w * 0.6 or badge:getSize().h > inner_h * 0.3) then
+        badge:free(); badge = nil
+    end
     if not content then
-        -- Japanese bunkobon typographic jacket: deterministic per book (book_id or title),
-        -- zero offscreen bitmaps and zero dithered refreshes; never repeats the full title.
-        local BunkoJacket = require("esjzone.ui.bunko_jacket")
-        content = BunkoJacket:new{
-            width = inner_w, height = inner_h,
+        -- Text covers start below the badge.
+        content = require("esjzone.ui.title_jacket"):new{
+            width = inner_w, height = inner_h, style = jacket_style, top_inset = badge and badge:getSize().h or 0,
             book_id = o.book_id, title = o.title, author = o.author, category = o.category,
-            small = o.small,
         }
     end
     local jacket = FrameContainer:new{width=inner_w + 2, height=inner_h + 2, padding=0, margin=0, bordersize=1,
@@ -145,10 +152,10 @@ local function cover_widget(o)
     local shadow = FrameContainer:new{width=inner_w + 2, height=inner_h + 2, padding=0, margin=0, bordersize=0,
         background=K.SHADOW, overlap_offset={depth, depth}, K.vspace(0)}
     local group = OverlapGroup:new{dimen=Geom:new{w=w, h=h}, allow_mirroring=false, shadow, jacket}
-    if o.badge then
-        local badge = K.badge(o.badge)
+    if badge then
         badge.overlap_offset = {inner_w + 2 - badge:getSize().w, 0}
         group[#group+1] = badge
+        group.badge = badge
     end
     return group
 end
