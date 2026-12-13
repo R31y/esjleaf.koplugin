@@ -359,6 +359,7 @@ end
 -- Update only the pager strip (page label, button states); the body is unchanged.
 function Shell:refreshPager()
     if self.closed then return end
+    if self._pager_h == 0 and self:_hasPager() then return self:refresh() end
     if not self._pager_slot then return self:refreshBody() end
     local had = self._pager_slot[1] ~= self._pager_blank
     if had ~= self:_hasPager() then return self:refreshBody() end
@@ -457,11 +458,19 @@ function Shell:rebuild()
     local pager_height = self.no_pager and 0 or K.px(T.HIT)
     local top_h = top:getSize().h
     local nav_h = nav and nav:getSize().h or 0
-    local body_height = math.max(K.px(120), height - top_h - nav_h - pager_height - strip_h)
+    local full_body_h = math.max(K.px(120), height - top_h - nav_h - strip_h)
+    -- Static single-page screens (no on_next) ask their subclass's lightweight needsPager()
+    -- before rendering once, so rebuild() and refreshBody() use the exact same height without
+    -- double-building widgets or double-decoding covers.
+    if not self.no_pager and self.on_next == nil and pager_height > 0
+        and self.needsPager and not self:needsPager(width, full_body_h) then
+        pager_height = 0
+    end
+    local body_height = math.max(K.px(120), full_body_h - pager_height)
     self._top_h, self._body_h, self._strip_h, self._pager_h = top_h, body_height, strip_h, pager_height
     local body = self:renderBody(width, body_height)
     self.page = math.max(1, math.min(self.page, self:pageCount()))
-    self._viewport = Viewport:new{dimen=Geom:new{w=width, h=body_height}, body}
+    self._viewport = Viewport:new{dimen=Geom:new{w=width, h=self._body_h}, body}
     self._pager_blank = K.vspace(pager_height)
     self._pager_slot = TopContainer:new{dimen=Geom:new{w=width, h=pager_height}, self._pager_blank}
     if self._chrome_strip then self.layout[#self.layout+1] = self._chrome_strip end
@@ -500,6 +509,13 @@ function Shell:refreshBody()
     if not self._viewport or self.width ~= Screen:getWidth() or self.height ~= Screen:getHeight() then
         return self:refresh()
     end
+    -- If an eligible view's pager requirement changed (grew past 1 page or shrank back to 1),
+    -- rebuild once so the pager strip appears or collapses cleanly in both directions.
+    if not self.no_pager and self.on_next == nil and self.needsPager then
+        local full_h = self._body_h + (self._pager_h or 0)
+        local want_pager = self:needsPager(self.width, full_h)
+        if want_pager ~= ((self._pager_h or 0) > 0) then return self:refresh() end
+    end
     self.body_generation = (self.body_generation or 0) + 1
     local old = self._viewport[1]
     self.layout = copy_list(self._chrome_top)
@@ -508,6 +524,8 @@ function Shell:refreshBody()
     self._viewport[1] = body
     self._viewport._painted = nil
     if old and old ~= body then old:free() end
+    -- A single-page view that collapsed its pager must rebuild once if content grows past 1 page.
+    if self._pager_h == 0 and self:_hasPager() then return self:refresh() end
     self:_updatePager(self.width)
     if self._chrome_strip then self.layout[#self.layout+1] = self._chrome_strip end
     if self.prev_button and self._pager_slot[1] ~= self._pager_blank then

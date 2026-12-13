@@ -66,9 +66,57 @@ return function(t)
             local function le16(n) return string.char(n%256,math.floor(n/256)%256) end
             return "RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\157\1\42"..le16(w)..le16(h).."payload"
         end
-        local w,h=ImageProbe.check(webp(2480,3508),"image/webp"); t.eq(w,2480); t.eq(h,3508)
-        local _,_,big=ImageProbe.check(webp(3100,3100),"image/webp"); t.eq(big,"COVER_TOO_LARGE","9 Mi pixel decode bound")
+        local w,h=ImageProbe.check(webp(2900,4215),"image/webp"); t.eq(w,2900); t.eq(h,4215)
+        local pw,ph=ImageProbe.check(png(3500,3500),"image/png"); t.eq(pw,3500); t.eq(ph,3500)
+        -- Trailing garbage after PNG IEND (e.g. i.ibb.co) is ignored by standard decoders,
+        -- while nonzero-length IEND, missing IEND, or truncated chunks are rejected.
+        local tw,th=ImageProbe.check(png(1728,2304).."\0\0\0\12trailing-meta","image/png"); t.eq(tw,1728); t.eq(th,2304)
+        local function raw_chunk(kind,data) return word(#data)..kind..data.."\0\0\0\0" end
+        local bad_iend="\137PNG\13\10\26\10"..raw_chunk("IHDR",word(10)..word(10).."\8\2\0\0\0")..raw_chunk("IEND","x")
+        local _,_,c_bi=ImageProbe.check(bad_iend,"image/png"); t.eq(c_bi,"COVER_FORMAT","nonzero IEND rejected")
+        local no_iend="\137PNG\13\10\26\10"..raw_chunk("IHDR",word(10)..word(10).."\8\2\0\0\0")..raw_chunk("IDAT","abc")
+        local _,_,c_ni=ImageProbe.check(no_iend,"image/png"); t.eq(c_ni,"COVER_FORMAT","missing IEND rejected")
+        local trunc_png=no_iend.."\0\0\0\10IDAT"
+        local _,_,c_tr=ImageProbe.check(trunc_png,"image/png"); t.eq(c_tr,"COVER_FORMAT","truncated chunk rejected")
+        local _,_,big=ImageProbe.check(webp(4200,4200),"image/webp"); t.eq(big,"COVER_TOO_LARGE","16 Mi pixel decode bound")
         local _,_,code=ImageProbe.check(webp(8193,10),"image/webp"); t.eq(code,"COVER_TOO_LARGE")
+    end)
+    t.test("CoverJob falls back from hdslb.com @*.avif to .webp while keeping original cover_key",function()
+        local CoverJob=require("esjzone.worker.cover_job")
+        local seen={}
+        local orig_encode=CoverCodec.encode
+        CoverCodec.encode=function()
+            return {w=100,h=150,bb_type=1,stride=100,decoded_bytes=15000,bytes="fake-zstd"}
+        end
+        local http={fetchAsset=function(_,url)
+            seen[#seen+1]=url
+            if url:match("%.avif$") then return nil,{code="INVALID_ASSET",message="unsupported"} end
+            return {body="fake-webp",mime="image/webp"}
+        end}
+        local orig="https://i1.hdslb.com/bfs/new_dyn/abc.png@1192w_1788h.avif"
+        local staged_path
+        local ok_run,res,err=pcall(CoverJob.run,http,{book_id="99",url=orig},function(b)
+            staged_path=staged(b); return staged_path
+        end)
+        CoverCodec.encode=orig_encode
+        if staged_path then os.remove(staged_path) end
+        t.ok(ok_run,res)
+        t.eq(err,nil)
+        t.eq(#seen,2)
+        t.eq(seen[1],orig)
+        t.eq(seen[2],"https://i1.hdslb.com/bfs/new_dyn/abc.png@1192w_1788h.webp")
+        t.eq(res.cover_url,orig,"receipt keeps original cover_url")
+        t.eq(res.cover_key,CoverCodec.key(orig),"receipt keeps original cover_key")
+        -- Query/fragment @*.avif must NOT trigger the hdslb path fallback.
+        for _,neg in ipairs({
+            "https://i1.hdslb.com/image?token=@x.avif",
+            "https://i1.hdslb.com/image#@x.avif",
+        }) do
+            seen={}
+            local r2,e2=CoverJob.run(http,{book_id="100",url=neg},function() return "/tmp/x" end)
+            t.eq(r2,nil); t.eq(e2 and e2.code,"INVALID_ASSET")
+            t.eq(#seen,1,"query/fragment must not rewrite: "..neg)
+        end
     end)
     t.test("Cover keys need a public HTTPS URL; books without one have no token",function()
         local covers=Covers.new{store=MemoryStore.new()}

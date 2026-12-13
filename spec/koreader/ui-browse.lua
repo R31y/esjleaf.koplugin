@@ -92,6 +92,12 @@ do
     for _, c in ipairs(lib.cells) do
         assert(inside(c.dimen, vp), "a card leaves the viewport on the continue page")
         assert(c.dimen.y >= lib.lead_widget.dimen.y + lib.lead_widget.dimen.h, "a card overlaps the continue card")
+        -- Inner content must fit inside the top-aligned container without painting past its cell.
+        local container = c.child
+        assert(container and container.align == "top", "cell container must center horizontally (align=top)")
+        local content_h = container[1]:getSize().h
+        assert(content_h <= container.dimen.h,
+            string.format("card content (%d) overflows cell inner height (%d)", content_h, container.dimen.h))
     end
     tap(lib.lead_widget)
     assert(opened == 1, "continue card did not open the book")

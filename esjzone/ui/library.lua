@@ -1,5 +1,6 @@
 -- Cover grid page. Rendering never performs a network request.
 local CenterContainer = require("ui/widget/container/centercontainer")
+local TopContainer = require("ui/widget/container/topcontainer")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
@@ -106,9 +107,10 @@ function Library:_grid(height)
     -- Density also changes the column count, so it is visible when the rows that fit tie.
     local cols = T.gridColumns(Screen) + (self.density == "compact" and 1 or self.density == "comfortable" and -1 or 0)
     cols = math.max(2, cols)
-    local caption_h = self.hide_meta and K.px(42) or K.px(58)
-    -- Grid density preference: the smallest cover a row may hold.
-    local min_cover = self.density == "compact" and 80 or self.density == "comfortable" and 124 or 96
+    local caption_h = self.hide_meta and K.px(42) or K.px(56)
+    -- Grid density preference: standard favours large readable covers (2 rows on Paperwhite),
+    -- compact fits an extra row/column, comfortable enlarges further with one fewer column.
+    local min_cover = self.density == "compact" and 100 or self.density == "comfortable" and 210 or 170
     local min_cell = caption_h + K.px(10) + K.px(min_cover)
     local rows = math.max(2, math.min(4, math.floor((height - K.px(8)) / min_cell)))
     self.cols, self.rows, self.page_size = cols, rows, cols * rows
@@ -141,7 +143,7 @@ function Library:renderBody(width, height)
     self.cells = {}
     self.cover_widgets = {}
     self.lead_widget = nil
-    local cols, rows, caption_h = self:_grid(height)
+    local cols, rows = self:_grid(height)
     -- Reopened lists (local shelf refresh) start on the page of the book that was shown first.
     if self.anchor then
         local page = self:_pageOf(self.anchor)
@@ -161,10 +163,35 @@ function Library:renderBody(width, height)
     local border = K.FOCUS_BORDER()
     local cell_w = math.floor((width - 2 * margin) / cols)
     local cell_h = math.floor((grid_h - K.px(8)) / rows)
-    local cover_h = math.max(K.px(60), math.min(cell_h - caption_h - K.px(10) - 2 * border,
-        math.floor((cell_w - K.px(14)) * 1.45)))
-    local cover_w = math.floor(cover_h / 1.45)
+    local inner_w = cell_w - 2 * border
+    local inner_h = cell_h - 2 * border
     local text_w = cell_w - K.px(8) - 2 * border
+    -- Measure actual worst-case 2-line title + meta heights so top-aligned cells never paint
+    -- captions past their bottom edge on short landscape screens.
+    local title_lines = 2
+    local title_sample = K.box("标\n题", {width=text_w, size=13, bold=true, lines=2, align="center", fixed=false})
+    local title_h = title_sample:getSize().h; title_sample:free()
+    local meta_h = 0
+    if not self.hide_meta then
+        local ms = K.text("最新 第 1 话", {width=text_w, size=11, color=K.MUTED})
+        meta_h = ms:getSize().h; ms:free()
+    end
+    local show_meta = not self.hide_meta
+    local top_pad, gap_title, gap_meta = K.px(4), K.px(6), show_meta and K.px(2) or 0
+    local needed_text = top_pad + gap_title + title_h + gap_meta + meta_h
+    if show_meta and inner_h - needed_text < K.px(48) then
+        show_meta, gap_meta = false, 0
+        needed_text = top_pad + gap_title + title_h
+    end
+    -- Under extreme short landscape + Large DPI, drop to a 1-line title so cover + text still fit inner_h.
+    if inner_h - needed_text < K.px(32) then
+        local t1 = K.box("标", {width=text_w, size=13, bold=true, lines=1, align="center", fixed=false})
+        title_lines, title_h = 1, t1:getSize().h; t1:free()
+        needed_text = top_pad + gap_title + title_h
+    end
+    local avail_cover_h = math.max(K.px(24), math.min(inner_h - needed_text, math.max(K.px(32), inner_h - needed_text)))
+    local cover_h = math.min(avail_cover_h, math.floor((cell_w - K.px(14)) * 1.45))
+    local cover_w = math.max(K.px(22), math.floor(cover_h / 1.45))
     local grid = VerticalGroup:new{align="left"}
     if lead then grid[#grid+1] = lead end
     for row = 1, rows do
@@ -176,12 +203,17 @@ function Library:renderBody(width, height)
                 local cover=K.cover{path=path, title=book.title, width=cover_w, height=cover_h,
                     badge=book.has_update and "更新" or nil}
                 self.cover_widgets[#self.cover_widgets+1]={book=book,widget=cover}
-                local content = VerticalGroup:new{align="center",cover,
-                    K.vspace(K.px(7)),
-                    K.box(book.title or "未命名作品", {width=text_w, size=13, bold=true, lines=2, fixed=true}),
-                    not self.hide_meta and K.text(meta_line(book), {width=text_w, size=11, color=K.MUTED}) or nil,
+                local content = VerticalGroup:new{align="center",
+                    K.vspace(top_pad),
+                    cover,
+                    K.vspace(gap_title),
+                    K.box(book.title or "未命名作品", {width=text_w, size=13, bold=true, lines=title_lines, align="center", fixed=false}),
+                    show_meta and K.vspace(gap_meta) or nil,
+                    show_meta and K.text(meta_line(book), {width=text_w, size=11, color=K.MUTED}) or nil,
                 }
-                local cell = K.tap(CenterContainer:new{dimen=Geom:new{w=cell_w - 2 * border, h=cell_h - 2 * border}, content},
+                -- Top-align and center horizontally inside each cell so covers on the same row
+                -- share a horizontal baseline without clipping captions past cell_h.
+                local cell = K.tap(TopContainer:new{dimen=Geom:new{w=inner_w, h=inner_h}, align="top", content},
                     function() if not self.closed and self.on_select then self.on_select(book) end end,
                     function() if not self.closed then (self.on_hold or self.on_select or function() end)(book) end end,
                     {focus_border=true})

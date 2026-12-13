@@ -225,6 +225,12 @@ function Rows:_paginate(inner, height)
     if #current > 0 then self.pages[#self.pages+1] = current end
 end
 
+-- Lightweight check before Shell:rebuild reserves pager space (reuses _paginate cache).
+function Rows:needsPager(width, full_height)
+    self:_paginate(width - 2 * K.px(18), full_height)
+    return #(self.pages or {}) > 1
+end
+
 function Rows:renderBody(width, height)
     local margin = K.px(18)
     local inner = width - 2 * margin

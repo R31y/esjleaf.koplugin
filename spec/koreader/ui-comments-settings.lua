@@ -73,6 +73,20 @@ do
         {author = "乙", floor = "#2", time = "1 小时前", text = "生僻字" .. ext_b .. "保留", reply_key = "r2"},
     }}
     local view = assert(screens:showComments("第 1 章", "/forum/1/1.html", page)); paint()
+    assert(view._pager_h == 0, "single-page comments should collapse the empty pager strip")
+    -- Consistent two-pass geometry: rebuild() and refreshBody() use the exact same _body_h.
+    local bh_before, pc_before = view._body_h, view:pageCount()
+    view:refreshBody(); paint()
+    assert(view._body_h == bh_before and view._pager_h == 0 and view:pageCount() == pc_before,
+        "refreshBody changed collapsed single-page geometry")
+    -- If rows later grow past 1 page, refreshBody() rebuilds once to restore the pager.
+    local saved_rows = view.rows
+    local many = {}
+    for i = 1, 40 do many[i] = {text = "长评 " .. i, body = "第 " .. i .. " 条评论正文"} end
+    view.rows = many; view:invalidateRows(); view:refreshBody(); paint()
+    assert(view:pageCount() > 1 and view._pager_h > 0, "growing past 1 page did not restore pager")
+    view.rows = saved_rows; view:invalidateRows(); view:refreshBody(); paint()
+    assert(view:pageCount() == 1 and view._pager_h == 0, "shrinking back to 1 page via refreshBody did not collapse pager")
     assert(view.rows[1].text == "乙" and view.rows[2].text == "甲", "comments are not newest first")
     assert(view.rows[1].body == "生僻字" .. ext_b .. "保留", "a rare CJK character was dropped")
     assert(view.rows[2].body == "最早的评论", "emoji or variation selector kept: " .. view.rows[2].body)

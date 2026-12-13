@@ -42,6 +42,13 @@ function CoverJob.run(http, payload, stage, pacing, now, lookup_http)
     local cover_key, ke = CoverCodec.key(url)
     if not cover_key then return nil, ke end
     local asset, err = http:fetchAsset(url, {max_bytes = 16 * 1024 * 1024, allow_webp = true})
+    -- KOReader has no AVIF decoder; Bilibili's hdslb.com CDN serves WebP for the same path @-transform.
+    if not asset and type(err) == "table" and err.code == "INVALID_ASSET"
+        and url:match("^https://[%w%.%-]*%.hdslb%.com/[^%?#@]+@[^/%?#]+%.avif$") then
+        local webp_url = url:gsub("%.avif$", ".webp")
+        local alt, aerr = http:fetchAsset(webp_url, {max_bytes = 16 * 1024 * 1024, allow_webp = true})
+        if alt then asset, err = alt, nil else err = aerr end
+    end
     if not asset then return nil, err end
     local encoded, ee = CoverCodec.encode(asset.body, asset.mime, {max_w = payload.max_w, max_h = payload.max_h})
     asset = nil -- luacheck: ignore 311 (release the source bytes before staging)

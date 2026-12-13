@@ -67,10 +67,14 @@ function Http:_send(options)
             end
             self.last_request=clock()
         end
+        local req_allow_gzip = self.allow_gzip
+        if options.allow_gzip ~= nil then req_allow_gzip = options.allow_gzip == true end
         return Http11.request{
             url=options.url,method=options.method,headers=options.headers,body=options.body,
             cafile=self.cafile,connect_ip=options.connect_ip,
-            keep_alive=self.keep_alive,allow_gzip=self.allow_gzip,
+            keep_alive=self.keep_alive,
+            allow_gzip=req_allow_gzip,
+            allow_raw_unknown_encoding=options.allow_raw_unknown_encoding==true,
             pool=self.pool,lane=options.lane or "anon",
             max_bytes=self.max_bytes,timeout=REQUEST_TIMEOUT,
             clock=clock,
@@ -266,7 +270,7 @@ function Http:fetchAsset(url,opts)
         local asset_headers={["User-Agent"]=self.user_agent,["Accept-Encoding"]="identity"}
         if not self.keep_alive then asset_headers.Connection="close" end
         local r,e=self:_send{url="https://"..host..path,method="GET",connect_ip=addresses[1].addr,
-            lane="asset",headers=asset_headers}
+            lane="asset",headers=asset_headers,allow_gzip=false,allow_raw_unknown_encoding=true}
         self.max_bytes=old_max
         if not r then return nil,e end
         if r.status==301 or r.status==302 or r.status==303 or r.status==307 or r.status==308 then
