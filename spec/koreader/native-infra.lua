@@ -176,6 +176,42 @@ end
 assert(lp_detail.catalog_revision == dom_detail.catalog_revision,
     "catalog_revision mismatch: " .. tostring(lp_detail.catalog_revision) .. " vs " .. tostring(dom_detail.catalog_revision))
 
+-- Catalogs without <details> mark volumes with text-only <p class="non"> rows (real site shape:
+-- headings with nested <strong>/<span>, anchors wrapping <p>). A p.non that wraps a link, a p.non
+-- inside a link and chapters before the first heading stay outside any volume; both parsers agree.
+local heading_html = [[
+<html><body><div class="book-detail"><h2>分段作品</h2></div>
+<div id="chapterList">
+  <a href="/forum/90/1.html"><p>楔子</p></a>
+  <p class="non"><strong><span>第一部</span> 王國篇</strong></p>
+  <a href="/forum/90/2.html"><p>第1話</p></a><br>
+  <a href="/forum/90/3.html"><p class="non">第2話</p></a>
+  <p class="non"><a href="/forum/90/4.html">第3話</a></p>
+  <p class="non">  </p>
+  <p class="non">第二部 &amp; 終章</p>
+  <a href="/forum/90/5.html"><p>第4話</p></a>
+</div></body></html>
+]]
+local expect = {{nil, nil}, {"heading-1", "第一部 王國篇"}, {"heading-1", "第一部 王國篇"},
+    {"heading-1", "第一部 王國篇"}, {"heading-2", "第二部 & 終章"}}
+local lp_h = assert(LpegExtract.detail(heading_html, "90"))
+local dom_h = assert(Pages.detailDom(heading_html, "90"))
+assert(#lp_h.entries == 5 and #dom_h.entries == 5, "heading fixture entry count")
+for i, want in ipairs(expect) do
+    for _, got in ipairs({lp_h.entries[i], dom_h.entries[i]}) do
+        assert(got.volume_id == want[1] and got.volume_title == want[2],
+            string.format("heading volume %d: %s / %s", i, tostring(got.volume_id), tostring(got.volume_title)))
+    end
+end
+-- With <details> present, p.non rows are sub-headings inside a volume and are ignored.
+local mixed_html = heading_html:gsub('<div id="chapterList">', '<div id="chapterList"><details><summary>卷</summary><a href="/forum/90/9.html">x</a></details>')
+for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do
+    local mixed = assert(parse(mixed_html, "90"))
+    for _, e in ipairs(mixed.entries) do
+        assert(e.volume_id == nil or not e.volume_id:find("^heading"), "p.non used as volume despite <details>")
+    end
+end
+
 -- catalog_revision must distinguish catalogs whose Adler-32 + length collide: replacing "204" with
 -- "123" changes three bytes by +1/-2/+1, so the old H.digest is identical while the parsed
 -- selection drops from two chapters to one (duplicate link deduplicated).

@@ -210,7 +210,7 @@ function P.detailDom(source,id)
         end
     end
     for _,tag in ipairs(root:select(".widget-tags a")) do result.tags[#result.tags+1]=H.text(tag) end
-    local seen={}
+    local seen,emitted={},{}
     for _,a in ipairs(catalog:select("a")) do
         local href=H.decode(a.attributes.href or ""); local key=Routes.chapterKey(href)
         local name=H.decode(a.attributes["data-title"] or ""):gsub("^%s+",""):gsub("%s+$","")
@@ -225,7 +225,28 @@ function P.detailDom(source,id)
                 ancestor=ancestor.parent
             end
             result.entries[#result.entries+1]=entry; seen[key or href]=true
+            emitted[a]=true
         end
+    end
+    -- Without <details>, text-only <p class="non"> rows are volume headings (same rule as LPeg).
+    if #catalog:select("details")==0 then
+        local headings,count={},0
+        local function walk(node)
+            for _,child in ipairs(node.nodes or {}) do
+                if child.name=="a" then
+                    if emitted[child] then count=count+1 end
+                else
+                    local cls=" "..((child.attributes and child.attributes.class) or ""):gsub("%s+"," ").." "
+                    if child.name=="p" and cls:find(" non ",1,true) and #child:select("a")==0 then
+                        local text=H.text(child)
+                        if text~="" then headings[#headings+1]={title=text,at=count} end
+                    end
+                    walk(child)
+                end
+            end
+        end
+        walk(catalog)
+        LpegExtract.applyHeadingVolumes(result.entries,headings)
     end
     local fav=H.first(root,".btn-favorite") or H.first(root,"#favorite") or H.first(root,"#add_favorite")
     if fav then
