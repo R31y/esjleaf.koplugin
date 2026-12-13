@@ -29,10 +29,10 @@ local App=require("esjzone.services.application")
 local app=App.new{root=evidence.."/esjzone",client=client,worker={run=function(_,fn,options)
     quiet[#quiet+1]=options and options.quiet==true; return fn()
 end}}
-assert(app.store:put("ui/preferences",{covers=false,preload=3}))
+assert(app.store:setPreferences({covers=false,preload=3}))
 local store=assert(app:accountStore())
 local keys={favorites="nil",list="11nil",home="home",detail="1"}
-for kind,args in pairs(keys) do assert(store:put(app:cacheKey(kind,args),{value=fixtures[kind],fetched_at=os.time()-3600})) end
+for kind,args in pairs(keys) do assert(store:putCacheEntry(app:cacheKey(kind,args),kind,fixtures[kind],os.time()-3600)) end
 local screens=require("esjzone.ui.screens").new{app=app}
 screens.task=function(_,fn,done) fn(); if done then done(true) end end
 local complete=false
@@ -66,7 +66,7 @@ later(0.1,function()
     assert(requests.search==2,"search must remain live")
     screens:detail(books[1],nil,true); top():onClose()
     assert(requests.detail==1,"explicit book refresh did not fetch")
-    assert(store:put(app:cacheKey("favorites","nil"),{value=fixtures.favorites,fetched_at=os.time()-13*3600}))
+    assert(store:putCacheEntry(app:cacheKey("favorites","nil"),"favorites",fixtures.favorites,os.time()-13*3600))
     screens:bookList("favorites")
     assert(not requests.favorites,"stale cache must paint before network")
     later(0.35,function()

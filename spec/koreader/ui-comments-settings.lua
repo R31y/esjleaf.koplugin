@@ -1,0 +1,288 @@
+-- Stage 5.4 native suite: comments (glyph filter keeps rare CJK, order toggle in place, full text
+-- and reply sheet, drafts survive cancel/failure/uncertain writes), grouped 我的 page, storage
+-- categories (cover cache, browse cache keeps details, dead-PID temp sweep), and reader
+-- integration (Dispatcher actions, KOReader's file-manager menu entry left untouched, non-modal
+-- first/last-chapter notice). Real KOReader widgets and real SQLite stores, no network.
+-- luacheck: globals G_defaults G_reader_settings
+require("setupkoenv")
+local root = assert(os.getenv("ESJ_SOURCE_DIR"))
+local evidence = assert(os.getenv("ESJ_EVIDENCE_DIR"))
+package.path = root .. "/?.lua;" .. package.path
+G_defaults = require("luadefaults"):open()
+G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lua")
+G_reader_settings:saveSetting("extra_plugin_paths", {evidence .. "/plugins"})
+G_reader_settings:saveSetting("language", "zh_CN")
+require("gettext").changeLang("zh_CN")
+local Device = require("device")
+require("document/canvascontext"):init(Device)
+require("ui/bidi").setup("zh_CN")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local Screens = require("esjzone.ui.screens")
+local App = require("esjzone.services.application")
+local Epub = require("esjzone.infra.epub")
+
+local function paint() UIManager:forceRePaint() end
+-- Topmost window that is not a toast (toasts never take input).
+local function top_view()
+    for i = #UIManager._window_stack, 1, -1 do
+        local w = UIManager._window_stack[i].widget
+        if not w.toast then return w end
+    end
+end
+local function confirm_ok()
+    local box = top_view()
+    assert(box.ok_callback, "no confirmation box")
+    UIManager:close(box); box.ok_callback(); paint()
+end
+local function texts(sheet) local out = {}; for _, row in ipairs(sheet.buttons) do out[#out+1] = row[1].text end; return out end
+UIManager:show(WidgetContainer:new{dimen = Device.screen:getSize():copy()}); paint()
+
+local data_root = evidence .. "/data"
+local global = App.globalStore(data_root)
+local account = App.accountStoreFor(data_root, "acct-ui54")
+local posted, post_result = {}, nil
+local client = {
+    capabilities = {},
+    comments = function() return {items = {}} end,
+    postComment = function(_, path, text, reply_key)
+        posted[#posted+1] = {path = path, text = text, reply_key = reply_key}
+        return post_result()
+    end,
+}
+local app = {store = global, client = client, root = data_root,
+    worker = {run = function(_, fn) return fn() end}}
+function app:account() return {account_key = "acct-ui54", auth_state = "AUTHENTICATED"} end
+function app:accountStore() return account end
+function app:run(_, fn) return fn(client) end
+function app:cacheKey(kind, id) return "cache/" .. kind .. "/" .. tostring(id) end
+local screens = Screens.new{app = app}
+screens.loadCovers = function() end
+function screens:task(fn, done) local ok, e = pcall(fn); if done then done(ok) end; assert(ok, e) end
+local notices = {}
+local orig_notify = screens.notify
+screens.notify = function(s, text, ...) notices[#notices+1] = text; return orig_notify(s, text, ...) end
+
+-- 1. Comments: newest first, glyph filter keeps CJK Extension B, order toggles in place,
+--    tap opens full text (no reply key) or a sheet with 查看全文 / 回复.
+do
+    local ext_b = "\240\160\128\139" -- U+2000B (CJK Extension B)
+    local emoji = "\240\159\152\128" -- U+1F600
+    local page = {items = {
+        {author = "甲", floor = "#1", time = "1 天前", text = "最早的评论" .. emoji .. "\239\184\143"},
+        {author = "乙", floor = "#2", time = "1 小时前", text = "生僻字" .. ext_b .. "保留", reply_key = "r2"},
+    }}
+    local view = assert(screens:showComments("第 1 章", "/forum/1/1.html", page)); paint()
+    assert(view.rows[1].text == "乙" and view.rows[2].text == "甲", "comments are not newest first")
+    assert(view.rows[1].body == "生僻字" .. ext_b .. "保留", "a rare CJK character was dropped")
+    assert(view.rows[2].body == "最早的评论", "emoji or variation selector kept: " .. view.rows[2].body)
+    local chrome = view.render_generation
+    view.action_buttons.order.callback(); paint()
+    assert(view.rows[1].text == "甲" and view.render_generation == chrome, "order toggle rebuilt the shell")
+    assert(view.action_buttons.order.text == "最早在前", "order button label not updated in place")
+    view.rows[1].callback(); paint()
+    assert(top_view().text == "最早的评论", "a comment without reply key did not open its full text")
+    UIManager:close(top_view()); paint()
+    view.rows[2].callback(); paint()
+    local sheet = top_view()
+    assert(table.concat(texts(sheet), ",") == "查看全文,回复", "comment sheet: " .. table.concat(texts(sheet), ","))
+    UIManager:close(sheet); paint()
+
+    -- 2. Drafts: cancel keeps the text; an uncertain write keeps it and is not resent; success clears it.
+    screens:writeComment("第 1 章", "/forum/1/1.html", nil, view); paint()
+    local dialog = top_view()
+    dialog:setInputText("我的长评论")
+    dialog.button_table:getButtonById("close").callback(); paint()
+    screens:writeComment("第 1 章", "/forum/1/1.html", nil, view); paint()
+    dialog = top_view()
+    assert(dialog:getInputText() == "我的长评论", "cancel lost the draft")
+    post_result = function() return nil, {code = "WRITE_UNCERTAIN", message = "uncertain"} end
+    dialog.buttons[1][2].callback(); paint()
+    assert(#posted == 1 and top_view().text and top_view().text:find("草稿已保留", 1, true), "uncertain write message")
+    UIManager:close(top_view()); paint()
+    screens:writeComment("第 1 章", "/forum/1/1.html", nil, view); paint()
+    dialog = top_view()
+    assert(dialog:getInputText() == "我的长评论", "an uncertain write lost the draft")
+    assert(#posted == 1, "an uncertain write was resent without the user")
+    post_result = function() return {items = {{author = "我", floor = "#3", time = "刚刚", text = "我的长评论"}}} end
+    dialog.buttons[1][2].callback(); paint()
+    assert(#posted == 2 and view.closed and top_view().rows[1].text == "我", "successful send did not show the new list")
+    assert(notices[#notices] == "评论已发送", "no sent notice")
+    local fresh = top_view()
+    screens:writeComment("第 1 章", "/forum/1/1.html", nil, fresh); paint()
+    assert(top_view():getInputText() == "", "a sent draft was offered again")
+    UIManager:close(top_view()); fresh:close(); paint()
+    -- Reply drafts are separate from the thread draft.
+    screens:writeComment("第 1 章", "/forum/1/1.html", {author = "乙", reply_key = "r2"}, nil); paint()
+    top_view():setInputText("回复草稿"); top_view().button_table:getButtonById("close").callback(); paint()
+    screens:writeComment("第 1 章", "/forum/1/1.html", nil, nil); paint()
+    assert(top_view():getInputText() == "", "a reply draft leaked into the thread draft")
+    top_view():setInputText("甲的草稿"); top_view().button_table:getButtonById("close").callback(); paint()
+    local own_account = app.account
+    app.account = function() return {account_key = "acct-other", auth_state = "AUTHENTICATED"} end
+    screens:writeComment("第 1 章", "/forum/1/1.html", nil, nil); paint()
+    assert(top_view():getInputText() == "", "a draft leaked to another account")
+    UIManager:close(top_view()); paint()
+    app.account = own_account
+    print("PASS comments: newest first, CJK Ext-B kept, emoji dropped, order in place, full text/reply, drafts")
+end
+
+-- 3. 我的 is grouped; storage page clears covers and browse pages but keeps book details.
+do
+    local view = assert(screens:more()); paint()
+    local sections = {}
+    for _, row in ipairs(view.rows) do if row.section then sections[#sections+1] = row.text end end
+    assert(table.concat(sections, ",") == "阅读,显示,账号,存储", "我的 sections: " .. table.concat(sections, ","))
+    assert(view.rows[3].text == "用本机进度覆盖网站", "the reading group changed order")
+    screens:exit(); paint(); screens.exiting = false
+
+    assert(global:putCoverBlob({cover_key = "k1", variant = "grid", w = 10, h = 15, bb_type = 1, stride = 10,
+        decoded_bytes = 150}, "zstd-bytes"))
+    assert(account:putCacheEntry(app:cacheKey("favorites", "nil"), "favorites", {items = {}}, os.time()))
+    assert(account:putCacheEntry(app:cacheKey("detail", "7"), "detail", {book_id = "7", entries = {}}, os.time()))
+    assert(global:putCacheEntry("anon/home", "home", {sections = {}}, os.time()))
+    assert(global:putCacheEntry("anon/detail/8", "detail", {book_id = "8"}, os.time()))
+    local covers = screens:coverService()
+    assert(covers:token({book_id = "x", cover_url = "https://example.invalid/a.png"}) == nil)
+    local store_view = assert(screens:storage()); paint()
+    local function row(text) for _, r in ipairs(store_view.rows) do if r.text == text then return r end end end
+    assert(row("封面缓存").value:find("^1 张"), "cover stats: " .. row("封面缓存").value)
+    assert(row("浏览缓存").value:find("^2 页"), "browse stats: " .. row("浏览缓存").value)
+    row("封面缓存").callback(); paint(); confirm_ok()
+    assert(global:storageStats().cover_count == 0, "cover cache not cleared")
+    assert(row("封面缓存").value:find("^0 张"), "storage page not refreshed in place")
+    row("浏览缓存").callback(); paint(); confirm_ok()
+    assert(account:browseCacheStats().count == 0 and global:storageStats().anon_cache_count == 0, "browse cache kept")
+    assert(account:getCacheEntry(app:cacheKey("detail", "7")) and global:getCacheEntry("anon/detail/8"),
+        "clearing the browse cache removed book details")
+
+    -- Dead-PID temp files go; our own PID, unknown PID 0, other names and symlinks stay.
+    local dir = data_root .. "/accounts/acct-ui54/content/books/9/c1"
+    assert(Epub.mkdir(dir))
+    local pid = require("esjzone.worker.posix_ipc").getpid()
+    local function put(name) local f = assert(io.open(dir .. "/" .. name, "wb")); f:write("x"); f:close() end
+    put("a.xhtml.tmp.999999.1"); put("b.xhtml.tmp." .. pid .. ".1"); put("c.xhtml.tmp.0.1"); put("d.xhtml")
+    os.execute(string.format("ln -s %q %q", dir .. "/d.xhtml", dir .. "/e.xhtml.tmp.999998.1"))
+    row("临时文件").callback(); paint()
+    assert(notices[#notices] == "已清理 1 个临时文件（1 B）", "sweep notice: " .. tostring(notices[#notices]))
+    for _, keep in ipairs({"b.xhtml.tmp." .. pid .. ".1", "c.xhtml.tmp.0.1", "d.xhtml", "e.xhtml.tmp.999998.1"}) do
+        assert(require("libs/libkoreader-lfs").symlinkattributes(dir .. "/" .. keep), "sweep removed " .. keep)
+    end
+    store_view:close(); paint()
+    print("PASS 我的 grouped; storage clears covers and browse pages, keeps details, sweeps dead-PID temps only")
+end
+
+-- 3b. No cached shelf page and a failed load (cleared cache offline, expired login): the shelf
+--     root still opens with a retry notice and navigation, and a retry fills it in place.
+do
+    for _, code in ipairs({"NETWORK_OFFLINE", "AUTH_REQUIRED"}) do
+        local result = {nil, {code = code}}
+        local app2 = {store = global, client = client, root = data_root, worker = app.worker}
+        function app2:account() return {account_key = "acct-ui54", auth_state = "AUTHENTICATED"} end
+        function app2:accountStore() return account end
+        function app2:readCache() return nil end
+        function app2:cached() return result[1], result[2] end
+        local s2 = Screens.new{app = app2}
+        s2.loadCovers = function() end
+        function s2:task(fn, done) local ok, e = pcall(fn); if done then done(ok) end; assert(ok, e) end
+        s2:home(); paint()
+        local shelf = s2.library
+        assert(shelf and not shelf.closed and shelf.nav and #shelf.nav.items == 4, code .. ": no navigable shelf root")
+        assert(shelf.notice and shelf.notice.callback and shelf.empty_title == "暂时无法加载书架", code .. ": no retry notice")
+        result = {{items = {{book_id = "r1", title = "恢复后的收藏"}}, fetched_at = os.time()}}
+        shelf.notice.callback(); paint()
+        assert(s2.library == shelf and #shelf.books == 1 and shelf.notice == nil, code .. ": retry did not fill the shelf")
+        -- A retry that succeeds with an empty shelf shows the normal empty text, not the failure.
+        shelf:setNotice{text = "x", callback = function() s2:refreshShelf("favorites", shelf) end}
+        shelf.empty_title = "暂时无法加载书架"
+        result = {{items = {}, fetched_at = os.time()}}
+        shelf.notice.callback(); paint()
+        assert(#shelf.books == 0 and shelf.empty_title == "还没有收藏", code .. ": empty retry kept the failure text: "
+            .. tostring(shelf.empty_title))
+        s2:exit(); paint()
+    end
+    print("PASS a shelf without cache opens offline / with an expired login and recovers on retry")
+end
+
+-- 4. Reader integration through the real plugin: Dispatcher actions, file-manager entry untouched,
+--    non-ESJ documents get a notice, first/last chapter is a non-modal toast.
+do
+    local Dispatcher = require("dispatcher")
+    local registered = {}
+    local orig_register = Dispatcher.registerAction
+    Dispatcher.registerAction = function(d, name, value) registered[name] = value; return orig_register(d, name, value) end
+    local PluginLoader = require("pluginloader")
+    local plugin
+    for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjzone" then plugin = item end end
+    local fm_callback = function() end
+    local closed_docs = 0
+    local ui = {menu = {registerToMainMenu = function() end, menu_items = {filemanager = {callback = fm_callback}}},
+        document = {file = evidence .. "/other.epub"}, onClose = function() closed_docs = closed_docs + 1 end}
+    local ok_p, host = PluginLoader:createPluginInstance(assert(plugin), {ui = ui})
+    assert(ok_p, host)
+    Dispatcher.registerAction = orig_register
+    for _, name in ipairs({"esjzone_open", "esjzone_prev_chapter", "esjzone_next_chapter", "esjzone_catalog",
+        "esjzone_back_to_detail", "esjzone_chapter_comments", "esjzone_download", "esjzone_back_to_shelf"}) do
+        assert(registered[name] and host["on" .. registered[name].event], "action or handler missing: " .. name)
+    end
+    host:hookReader()
+    assert(ui.menu.menu_items.filemanager.callback == fm_callback, "the plugin replaced KOReader's file-manager entry")
+    local toasts = {}
+    host.screens.notify = function(_, text) toasts[#toasts+1] = text end
+    host.readingContext = function() return nil end
+    assert(host:onESJNextChapter() == true and toasts[#toasts] == "当前不是 ESJ 作品", "non-ESJ document notice")
+    assert(host:onESJBackToShelf() == true and closed_docs == 0 and toasts[#toasts] == "当前不是 ESJ 作品",
+        "返回书架 closed a document that is not an ESJ publication")
+    -- A reader opening from the FileManager retires that FileManager host's ESJ windows; a reader
+    -- host keeps its own (closing its document handles those).
+    local ok_fm, fm_host = PluginLoader:createPluginInstance(plugin, {ui = {menu = {registerToMainMenu = function() end}}})
+    assert(ok_fm, fm_host)
+    fm_host.screens:showWindow(require("esjzone.ui.rows"):new{title = "书架", rows = {{text = "a"}}}); paint()
+    host.screens:showWindow(require("esjzone.ui.rows"):new{title = "目录", rows = {{text = "b"}}}); paint()
+    fm_host:onShowingReader(); host:onShowingReader(); paint()
+    assert(not fm_host.screens:hasOpenWindows(), "the FileManager host's windows stayed under the reader")
+    assert(host.screens:hasOpenWindows(), "a reader reload closed the reader host's windows")
+    host.screens:dismissOverlays(); paint()
+    -- Last chapter of the catalog: a toast, never an InfoMessage.
+    local entries = {{kind = "chapter", chapter_key = "/forum/5/1.html", title = "一"}}
+    host.readingContext = function() return {book = {book_id = "5", entries = entries},
+        publication = {entries = entries}, first = 1, last = 1} end
+    host.currentIndex = function() return 1 end
+    local infos = 0
+    host.screens.info = function() infos = infos + 1 end
+    assert(host:openNeighbor(1) == true and toasts[#toasts] == "已是最后一章" and infos == 0, "last chapter notice")
+    assert(host:openNeighbor(-1) == true and toasts[#toasts] == "已是第一章" and infos == 0, "first chapter notice")
+    host.screens:exit(); paint()
+    -- × over the reader, then a reader action: the catalog opens and marks the chapter on screen,
+    -- not the saved breakpoint that lags behind it.
+    -- More than 20 chapters, so "from the current chapter" presets would be offered if allowed.
+    local live = {}
+    for i = 1, 25 do live[i] = {kind = "chapter", chapter_key = "/forum/5/" .. i .. ".html", title = "第 " .. i .. " 章"} end
+    live[2].title = "二"
+    host.readingContext = function() return {book = {book_id = "5", title = "五", entries = live},
+        publication = {entries = live}, first = 1, last = 25} end
+    host.screens.localProgress = function() return live[1] end
+    host.currentIndex = function() return 2 end
+    assert(host.screens.exiting, "fixture: × must lock the Screens")
+    host:onESJCatalog(); paint()
+    local cat = top_view()
+    assert(cat.rows and host.screens:hasOpenWindows(), "a reader action after × did not open the catalog")
+    local marked
+    for _, r in ipairs(cat.rows) do if r.value == "读到这里" then marked = r.text end end
+    assert(marked == "二", "catalog marked the saved breakpoint, not the chapter on screen: " .. tostring(marked))
+    -- Closing the document (a switch to another EPUB) closes this host's windows.
+    host:onCloseDocument(); paint()
+    assert(not host.screens:hasOpenWindows(), "closing the document left the reader catalog open")
+    -- Unverifiable position in a multi-chapter EPUB: no "from current" presets; comments refuse.
+    host.currentIndex = function() return nil end
+    host:onESJDownload(); paint()
+    local sheet = top_view()
+    for _, label in ipairs(texts(sheet)) do assert(not label:find("当前章", 1, true), "unverified position offered " .. label) end
+    UIManager:close(sheet); paint()
+    host:onESJChapterComments()
+    assert(toasts[#toasts] == "无法确定当前章节，请从目录选择", "comments used an unverified chapter")
+    host.screens:exit(); paint()
+    print("PASS reader: Dispatcher actions, file-manager entry untouched, non-modal first/last notices")
+end
+
+print("PASS ui-comments-settings")

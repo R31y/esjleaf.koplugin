@@ -1,42 +1,27 @@
 -- Deterministic EPUB 3 writer. ZIP entries are streamed and stored (no shell tools).
+local Zlib = require("esjzone.infra.zlib_stream")
 local Epub = {}
 local floor, char = math.floor, string.char
-local ok_bit, bit = pcall(require, "bit")
-local function bxor(a, b)
-    if ok_bit then return bit.bxor(a, b) % 4294967296 end
-    local value, power = 0, 1
-    for _ = 1, 32 do
-        if a % 2 ~= b % 2 then value = value + power end
-        a, b, power = floor(a / 2), floor(b / 2), power * 2
-    end
-    return value
-end
-local crc_table = {}
-for i = 0, 255 do
-    local c = i
-    for _ = 1, 8 do c = c % 2 == 1 and bxor(floor(c / 2), 3988292384) or floor(c / 2) end
-    crc_table[i] = c
-end
-local function crc_update(crc, bytes)
-    for i = 1, #bytes do
-        crc = bxor(floor(crc / 256), crc_table[bxor(crc % 256, bytes:byte(i))])
-    end
-    return crc
-end
 function Epub.digest(bytes)
-    return string.format("%08x-%x", bxor(crc_update(4294967295, bytes), 4294967295), #bytes)
+    return string.format("%08x-%x", Zlib.crc32(0, bytes), #bytes)
+end
+-- Decode exact byte size from an Epub.digest / Epub.fileDigest string (hexadecimal length suffix).
+function Epub.digestSize(revision)
+    if type(revision) ~= "string" then return nil end
+    local hex = revision:match("^%x%x%x%x%x%x%x%x%-(%x+)$")
+    return hex and tonumber(hex, 16) or nil
 end
 function Epub.fileDigest(path)
     local file = io.open(path, "rb")
     if not file then return nil end
-    local crc, size = 4294967295, 0
+    local crc, size = 0, 0
     while true do
         local bytes = file:read(65536)
         if not bytes then break end
-        crc, size = crc_update(crc, bytes), size + #bytes
+        crc, size = Zlib.crc32(crc, bytes), size + #bytes
     end
     file:close()
-    return string.format("%08x-%x", bxor(crc, 4294967295), size)
+    return string.format("%08x-%x", crc, size)
 end
 local function u16(n) return char(n % 256, floor(n / 256) % 256) end
 local function u32(n) return u16(n % 65536) .. u16(floor(n / 65536)) end
@@ -69,20 +54,68 @@ function Epub.mkdir(path)
     end
     return true
 end
+local atomic_seq = 0
+local function current_pid()
+    local ok_ipc, PosixIpc = pcall(require, "esjzone.worker.posix_ipc")
+    if ok_ipc and type(PosixIpc.getpid) == "function" then return PosixIpc.getpid() end
+    return 0
+end
 function Epub.atomicWrite(path, bytes)
-    local f = io.open(path .. ".tmp", "wb")
+    atomic_seq = atomic_seq + 1
+    local tmp = string.format("%s.tmp.%d.%d", path, current_pid(), atomic_seq)
+    local f = io.open(tmp, "wb")
     if not f then return err("DISK_FULL", "Cannot create content file") end
     local wrote = f:write(bytes)
     local closed = f:close()
-    if not wrote or not closed then os.remove(path .. ".tmp"); return err("DISK_FULL", "Cannot write content file") end
+    if not wrote or not closed then os.remove(tmp); return err("DISK_FULL", "Cannot write content file") end
     -- Versioned content files are never replaced.
     if exists(path) then
-        os.remove(path .. ".tmp")
+        os.remove(tmp)
         if Epub.fileDigest(path) ~= Epub.digest(bytes) then return err("CACHE_CORRUPT", "Existing content checksum does not match") end
         return true
     end
-    if not os.rename(path .. ".tmp", path) then os.remove(path .. ".tmp"); return err("DISK_FULL", "Cannot commit content file") end
+    if not os.rename(tmp, path) then
+        os.remove(tmp)
+        -- A concurrent writer may have committed identical immutable content first.
+        if exists(path) and Epub.fileDigest(path) == Epub.digest(bytes) then return true end
+        return err("DISK_FULL", "Cannot commit content file")
+    end
     return true
+end
+
+-- Remove atomicWrite temp files (`<name>.tmp.<pid>.<seq>`) left by processes that no longer exist
+-- (KOReader kills cancelled subprocesses without cleanup). Only regular files, never symlinks,
+-- never our own PID or an unknown (0) PID; bounded depth. Returns count and bytes removed.
+function Epub.sweepStaleTemps(root, max_depth)
+    local loaded, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not loaded then loaded, lfs = pcall(require, "lfs") end
+    if not loaded or type(root) ~= "string" then return 0, 0 end
+    local me = current_pid()
+    local count, bytes = 0, 0
+    local function walk(dir, depth)
+        if depth > (max_depth or 6) then return end
+        local ok, iter, state = pcall(lfs.dir, dir)
+        if not ok then return end
+        for name in iter, state do
+            if name ~= "." and name ~= ".." then
+                local path = dir .. "/" .. name
+                local attr = lfs.symlinkattributes(path)
+                if attr and attr.mode == "directory" then
+                    walk(path, depth + 1)
+                elseif attr and attr.mode == "file" then
+                    local pid = tonumber(name:match("%.tmp%.(%d+)%.%d+$"))
+                    if pid and pid ~= 0 and pid ~= me and not lfs.attributes("/proc/" .. pid, "mode") then
+                        if os.remove(path) then count = count + 1; bytes = bytes + (attr.size or 0) end
+                    end
+                end
+            end
+        end
+    end
+    -- Liveness must be decidable: without /proc nothing is deleted.
+    if lfs.attributes("/proc/self", "mode") ~= "directory" then return 0, 0 end
+    local root_attr = lfs.symlinkattributes(root)
+    if root_attr and root_attr.mode == "directory" then walk(root, 0) end
+    return count, bytes
 end
 
 local function valid_name(name)
@@ -103,17 +136,21 @@ local function write_zip(path, entries)
         offset = offset + #bytes
         if offset > 4294967295 then error("zip64", 0) end
     end
-    local function chunks(entry, consume)
+    local function chunks(entry, consume, verify)
         if entry.before then consume(entry.before) end
         if entry.path then
             local file = io.open(entry.path, "rb")
             if not file then error("missing", 0) end
+            local fcrc, fsize = 0, 0
             while true do
                 local bytes = file:read(65536)
                 if not bytes then break end
+                if verify then fcrc, fsize = Zlib.crc32(fcrc, bytes), fsize + #bytes end
                 consume(bytes)
             end
             file:close()
+            -- A cached file must still be the verified revision (same format as Epub.fileDigest).
+            if verify and string.format("%08x-%x", fcrc, fsize) ~= entry.expect then error("changed", 0) end
         else consume(entry.data or "") end
         if entry.after then consume(entry.after) end
     end
@@ -122,20 +159,19 @@ local function write_zip(path, entries)
         for _, entry in ipairs(entries) do
             if not valid_name(entry.name) or used[entry.name] then error("entry", 0) end
             used[entry.name] = true
-            local crc, size = 4294967295, 0
-            chunks(entry, function(bytes) crc = crc_update(crc, bytes); size = size + #bytes end)
-            crc = bxor(crc, 4294967295)
+            local crc, size = 0, 0
+            chunks(entry, function(bytes) crc = Zlib.crc32(crc, bytes); size = size + #bytes end, entry.expect ~= nil)
             if size > 4294967295 then error("zip64", 0) end
             local start = offset
             -- UTF-8 flag, STORE, fixed DOS date 1980-01-01 for reproducibility.
             write("PK\3\4" .. u16(20) .. u16(2048) .. u16(0) .. u16(0) .. u16(33)
                 .. u32(crc) .. u32(size) .. u32(size) .. u16(#entry.name) .. u16(0) .. entry.name)
-            local copied_crc, copied_size = 4294967295, 0
+            local copied_crc, copied_size = 0, 0
             chunks(entry, function(bytes)
-                copied_crc, copied_size = crc_update(copied_crc, bytes), copied_size + #bytes
+                copied_crc, copied_size = Zlib.crc32(copied_crc, bytes), copied_size + #bytes
                 write(bytes)
             end)
-            if copied_size ~= size or bxor(copied_crc, 4294967295) ~= crc then error("changed", 0) end
+            if copied_size ~= size or copied_crc ~= crc then error("changed", 0) end
             directory[#directory + 1] = "PK\1\2" .. u16(20) .. u16(20) .. u16(2048) .. u16(0)
                 .. u16(0) .. u16(33) .. u32(crc) .. u32(size) .. u32(size)
                 .. u16(#entry.name) .. u16(0) .. u16(0) .. u16(0) .. u16(0)
@@ -155,6 +191,10 @@ local function write_zip(path, entries)
     return true
 end
 
+-- A content revision in Epub.fileDigest format, which the ZIP writer can re-check while copying.
+local function expected(revision)
+    if type(revision) == "string" and revision:match("^%x%x%x%x%x%x%x%x%-%x+$") then return revision end
+end
 function Epub.build(options)
     if type(options) ~= "table" or type(options.path) ~= "string"
         or type(options.chapters) ~= "table" or #options.chapters == 0 then
@@ -162,10 +202,13 @@ function Epub.build(options)
     end
     if exists(options.path) then return err("PUBLICATION_EXISTS", "Existing EPUB is immutable") end
     local id = "urn:esjzone:" .. tostring(options.book_id or "unknown") .. ":" .. tostring(options.revision or "1")
+    -- Include a deterministic revision marker in the first 1 KiB of the EPUB (after mimetype and
+    -- container.xml) so KOReader's util.partialMD5() hash-mode sidecars never collide across updates.
+    local css_rev = tostring(options.revision or "1"):gsub("[^%w_.:-]", "_")
     local entries = {
         {name="mimetype", data="application/epub+zip"},
         {name="META-INF/container.xml", data='<?xml version="1.0" encoding="UTF-8"?>\n<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'},
-        {name="OEBPS/style.css",data="body { line-height: 1.5; } img { max-width: 100%; max-height: 68vh; width: auto; height: auto; } pre { white-space: pre-wrap; } rt { font-size: 0.6em; } .esj-summary { font-weight: bold; margin: 1em 0 0.3em; border-bottom: 1px solid #000; } .esj-details { margin-bottom: 1em; }"},
+        {name="OEBPS/style.css",data="/* esj-rev:" .. css_rev .. " */\nbody { line-height: 1.5; } img { max-width: 100%; max-height: 68vh; width: auto; height: auto; } pre { white-space: pre-wrap; } rt { font-size: 0.6em; } .esj-summary { font-weight: bold; margin: 1em 0 0.3em; border-bottom: 1px solid #000; } .esj-details { margin-bottom: 1em; }"},
     }
     local manifest, spine, nav, ncx, chapter_to_href, chapter_to_spine, published = {}, {}, {}, {}, {}, {}, {}
     local prefix = '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -180,7 +223,7 @@ function Epub.build(options)
                 .. xml(title) .. '</title><link rel="stylesheet" type="text/css" href="style.css"/></head><body><section id="esj-chapter-'
                 .. i .. '"><h1>' .. xml(title) .. '</h1>'
         entries[#entries + 1] = {name="OEBPS/" .. href, data=chapter.xhtml, path=chapter.path,
-            before=before, after='</section></body></html>'}
+            before=before, after='</section></body></html>', expect=chapter.path and expected(chapter.content_revision)}
         manifest[#manifest + 1] = '<item id="c' .. i .. '" href="' .. href .. '" media-type="application/xhtml+xml"/>'
         spine[#spine + 1] = '<itemref idref="c' .. i .. '"/>'
         nav[#nav + 1] = '<li><a href="' .. href .. '#esj-chapter-' .. i .. '">' .. xml(title) .. '</a></li>'
@@ -195,7 +238,8 @@ function Epub.build(options)
         if not valid_name(asset.name) or asset_ids[asset.name] or not asset.media_type
             or not asset.path and not asset.data then return err("INVALID_ASSET", "Invalid EPUB asset") end
         asset_ids[asset.name] = true
-        entries[#entries + 1] = {name="OEBPS/" .. asset.name, path=asset.path, data=asset.data}
+        entries[#entries + 1] = {name="OEBPS/" .. asset.name, path=asset.path, data=asset.data,
+            expect=asset.path and expected(asset.content_revision)}
         manifest[#manifest + 1] = '<item id="a' .. i .. '" href="' .. xml(asset.name) .. '" media-type="' .. xml(asset.media_type) .. '"/>'
     end
     local cover_meta = ""

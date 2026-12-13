@@ -34,7 +34,8 @@ python tools/live_probe.py --output .work/live-probe.json
 | L1 | SHA256向量、URL编码、Cookie隔离、DOM解析、内容净化、同步状态机 | PASS，2026-10-27 WSL LuaJIT；具体运行结果见集成报告 |
 | 工具 | live_probe Python 编译与非交互拒绝 | PASS；无凭据请求未执行 |
 | L5 匿名/PC HTTP栈 | 固定KOReader请求 /my/login HTTP200，verify=peer、TLS1.2与DNS SAN；wrong.host.badssl.com 拒绝 TLS_VERIFY_FAILED | PASS，2026-10-27；无凭据，无章节访问，不能代表 Kindle |
-| L5 | 本会话真实登录与收藏/历史 | BLOCKED，缺少安全输入的新会话凭据 |
+| L5 匿名/PC 传输层 | 插件 HTTP/1.1 连接池对 `/my/login`、`/my/login`、`/` 三次 GET：均 200 且 HTML 完整，第 2、3 次复用连接；网站返回 gzip，线上 4,104 / 4,102 / 3,878 字节，解码后 12,863 / 12,863 / 13,329 字节（约 3.1–3.4 倍）；同日复跑 TLS 正负检查 PASS | PASS，2026-12-13；无凭据，不能代表 Kindle |
+| L5 | 插件 `Client` 只读登录核验：登录（个人页确认身份，账号键格式正确）、收藏第 1 页 11 本、观看记录第 1 页 27 本、首页 7 个分区、收藏中第 1 本作品详情（1,176 章、0 个卷标题、0 个站外章、有封面地址与目录指纹、收藏状态为已收藏），全部 PASS；8 次请求 1 次建连、7 次复用；未访问章节、未写入，凭据未落盘 | PASS，2026-12-13；PC KOReader 运行时，不能代表 Kindle |
 | L5 | E02认证GET写回、E05下载副作用、E09另一浏览器读回 | BLOCKED，缺少账号与专用A/B/C测试作品 |
 | L5 | E03/E04/E06/E07/E08/E10 | NOT_RUN，不能引用mock作为实测 |
 | L6 | Kindle TLS、阅读双向同步与休眠 | NOT_RUN，未取得设备 |
@@ -47,3 +48,11 @@ python tools/live_probe.py --output .work/live-probe.json
 cd /mnt/e/aigent/esjzone.koplugin
 python3 tools/live_probe.py --tls-runtime /opt/esjzone-dev/koreader-v2026.07.1/lib/koreader --output .work/tls-probe.json
 ```
+
+插件传输层的 HTTP/1.1 Keep-Alive 与 gzip 也可以匿名检查，不需要账号：通过插件自己的 `Http`（`keep_alive=true`、`allow_gzip=true`）对公开页面依次发 3 个 GET，按真实站点的 1.05 秒间隔发送。
+
+```bash
+python3 tools/live_probe.py --transport-runtime /opt/esjzone-dev/koreader-v2026.07.1/lib/koreader --output .work/transport-probe.json
+```
+
+判定：`transport=PASS` 要求 3 个请求都返回 200 且是完整 HTML，第 2、3 个请求复用同一条连接（`reused=true`）。`compression_negotiated` 单独报告网站是否返回了压缩内容（传输层会消化 `Content-Encoding`，因此以线上字节数小于解码后字节数为证据）；网站不压缩时它为 `false`，不影响 `transport` 的结论。`--test-origin` 只接受 `http://127.0.0.1:端口`，用于本地回环自测。

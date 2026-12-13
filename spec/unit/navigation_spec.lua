@@ -42,7 +42,7 @@ return function(t)
     t.test("Repeated end-of-book input waits for the active chapter request to finish",function()
         with_plugin(function(ESJ,timers)
             local calls,finish=0,nil
-            local p=setmetatable({screens={read=function(_,_,_,_,options) calls=calls+1; finish=options.on_complete end}},{__index=ESJ})
+            local p=setmetatable({screens={reactivate=function() end,read=function(_,_,_,_,options) calls=calls+1; finish=options.on_complete end}},{__index=ESJ})
             p.readingContext=function() return {book={entries={{kind="chapter"},{kind="chapter"}}},last=1} end
             t.ok(p:openNeighbor(1,true)); t.ok(p:openNeighbor(1,true)); t.eq(calls,1)
             t.eq(#timers,0); finish()
@@ -70,6 +70,24 @@ return function(t)
             end)
         end
     end)
+    t.test("Preload stops at an expired login but continues past a chapter-specific failure",function()
+        for _,code in ipairs({"AUTH_REQUIRED","PASSWORD_REQUIRED"}) do
+            with_plugin(function(ESJ,timers)
+                local entries,runs={},0
+                for i=1,9 do entries[i]={kind="chapter",chapter_key=tostring(i)} end
+                local reading={ready=function() end,prepare=function() return nil end,commit=function() return true end}
+                local p=setmetatable({ui={document={}},app={run=function() runs=runs+1; return nil,{code=code} end},
+                    screens={preferences=function() return {preload=3} end,
+                        task=function(_,fn,done) fn(); if done then done() end end}},{__index=ESJ})
+                p.readingContext=function() return {book={entries=entries},first=5,last=5} end
+                p.services=function() return {reading=reading,context={}} end
+                p.guardContext=function() return true end
+                p.syncService=function() end
+                p:schedulePreload(); table.remove(timers,1)()
+                t.eq(runs,code=="AUTH_REQUIRED" and 1 or 6,code)
+            end)
+        end
+    end)
     t.test("Backward page turns cross chapters only at the first page or top of scroll",function()
         with_plugin(function(ESJ)
             local turns,switches=0,0
@@ -93,7 +111,7 @@ return function(t)
     t.test("Backward chapter boundary requests the previous end instead of its saved position",function()
         with_plugin(function(ESJ)
             local options
-            local p=setmetatable({screens={read=function(_,_,_,_,value) options=value end}}, {__index=ESJ})
+            local p=setmetatable({screens={reactivate=function() end,read=function(_,_,_,_,value) options=value end}}, {__index=ESJ})
             p.readingContext=function() return {book={entries={{kind="chapter"},{kind="chapter"}}},first=2} end
             p.currentIndex=function() return 2 end
             p:openNeighbor(-1,true); t.eq(options.start_at_end,true)

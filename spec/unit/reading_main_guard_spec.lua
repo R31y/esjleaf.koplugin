@@ -60,6 +60,23 @@ return function(t)
                 ["outbox/100"]={chapter_key="/forum/1/2.html",status="pending"},
             }
             local store={get=function(_,key,default) local v=values[key]; if v==nil then return default end; return v end}
+            store.keys=function(_,prefix)
+                local ids={}
+                for key in pairs(values) do
+                    if key:sub(1,#prefix)==prefix then ids[#ids+1]=key:sub(#prefix+1) end
+                end
+                table.sort(ids); return ids
+            end
+            -- Typed reads over the same fixture map (outbox/<id>, progress/<id>).
+            store.getOutbox=function(_,id) return values["outbox/"..id] end
+            store.getProgress=function(_,id) return values["progress/"..id] end
+            store.listOutboxBookIds=function(self) return self:keys("outbox/") end
+            store.listProgressBookIds=function(self) return self:keys("progress/") end
+            store.listPublicationBookIds=function()
+                local ids={}
+                for _,pub in ipairs(values["publications/index"] or {}) do ids[#ids+1]=pub.book_id end
+                return ids
+            end
             local requested,observations,worker_calls,events,notices={},0,0,{},0
             local after_request
             local sync={observe=function() observations=observations+1; return true end,
@@ -71,7 +88,7 @@ return function(t)
                     if after_request then after_request() end
                     return value,e
                 end}
-            local plugin=setmetatable({app=app,ui={},screens={task=function(_,fn,done) fn(); if done then done(true) end end,error=function() notices=notices+1 end,info=function() end},
+            local plugin=setmetatable({app=app,ui={},screens={dismissOverlays=function() end,task=function(_,fn,done) fn(); if done then done(true) end end,error=function() notices=notices+1 end,info=function() end},
                 port={observe=function(_,_,event) events[#events+1]=event end}}, {__index=ESJ})
             plugin.syncService=function() return sync end
             plugin.services=function()
@@ -136,12 +153,6 @@ return function(t)
             values["outbox/100"]=nil; values["outbox/200"]=nil
             values["progress/100"]={book_id="100",chapter_key="/forum/1/2.html",local_seq=7}
             values["progress/300"]={book_id="300",chapter_key="/forum/3/4.html",local_seq=8}
-            store.root="account-root"
-            store.fs={attributes=function() return "directory" end,dir=function(path)
-                local entries=path:match("/progress$") and {"100.json","100.json.bak","300.json.bak","300.json.tmp"} or {}
-                local i=0
-                return function() i=i+1; return entries[i] end
-            end}
             app.sync_failures={["100"]={account_key="account-a",generation=6,retry_at=os.time()+3600}}
             plugin:overwriteLocalProgress(); plugin:overwriteLocalProgress()
             t.eq(#timers,1,"repeated taps must not queue duplicate batches"); drain()

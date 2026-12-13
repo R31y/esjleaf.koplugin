@@ -73,8 +73,8 @@ return function(t)
         app.client.state.account={account_key="a"}
         app.accountStore=function(self)
             local data=stores[self:account().account_key]
-            return {get=function(_,key) return data[key] and Util.copy(data[key]) end,
-                put=function(_,key,value) data[key]=Util.copy(value); return true end}
+            return {getCacheEntry=function(_,key) return data[key] and Util.copy(data[key]) end,
+                putCacheEntry=function(_,key,_,value,fetched_at) data[key]={value=Util.copy(value),fetched_at=fetched_at}; return true end}
         end
         local calls=0
         t.ok(app:cached("favorites","nil",function() calls=calls+1; return {items={{book_id="42"}}} end))
@@ -86,5 +86,24 @@ return function(t)
             app.client.state.account={account_key="a"}; return {items={{book_id="private"}}}
         end)
         t.eq(e.code,"CANCELLED"); t.eq(next(stores.b),nil)
+    end)
+    t.test("Switching accounts closes the previous account store at once",function()
+        local app=fixture()
+        -- Like a forked task: the operation's client changes never leak into the parent directly.
+        app.worker={run=function(_,fn)
+            local saved=Util.copy(app.client.state)
+            local result=fn()
+            app.client.state=saved
+            return result
+        end,cancel=function() end}
+        local closed={}
+        app.account_store_factory=function(_,key) return {root=key,close=function() closed[#closed+1]=key end} end
+        app.client.state.account={account_key="acct-a"}
+        t.ok(app:accountStore())
+        t.ok(app:run("test",function(c) c.state.account={account_key="acct-b"}; return true end))
+        t.eq(closed[1],"acct-a")
+        t.ok(app:accountStore()); t.eq(#closed,1)
+        t.ok(app:run("test",function() return true end)); t.eq(#closed,1)
+        t.ok(app:logout()); t.eq(closed[2],"acct-b")
     end)
 end

@@ -14,11 +14,7 @@ return function(t)
     local function history(chapter)
         return '<div class="sidebar"><a href="/detail/999.html">不可誤收</a></div><div class="table-responsive"><table><tr><td class="product-title"><a href="/detail/42.html">合成作品</a></td><td class="book-ep"><a href="/forum/99/'..chapter..'.html">合成章節</a></td></tr></table></div>'
     end
-    local function memory()
-        local data={}
-        return {get=function(_,k,d) if data[k]==nil then return d end; return data[k] end,
-            put=function(_,k,v) data[k]=v; return true end,remove=function(_,k) data[k]=nil; return true end}
-    end
+    local MemoryStore=require("spec.helpers.memory_store")
     t.test("Unicode search and route boundaries",function()
         t.eq(Routes.search("中文 #&",{},2),"/tags-01/%E4%B8%AD%E6%96%87%20%23%26/2.html")
         t.eq(Routes.bookID("https://evil.invalid/detail/42.html"),nil)
@@ -136,6 +132,21 @@ return function(t)
         local snap=client:snapshot(); t.eq(snap.password,nil); t.eq(snap.remember,true)
         t.ok(client:logout()); t.eq(#client.http.jar:snapshot(),0); t.eq(client.account,nil)
     end)
+    t.test("DataSource session login normalizes remember to a strict boolean",function()
+        local EsjDataSource=require("esjzone.adapters.esj.data_source")
+        for _,case in ipairs({{opts={remember=true},want=true},{opts={remember=false},want=false},{opts=true,want=true},{opts=nil,want=false}}) do
+            local login_body
+            local http=Http.new{transport=function(o)
+                if o.url:match("/my/profile.html$") then return {status=200,body=profile,headers={}} end
+                if o.url:match("/inc/mem_login.php$") then login_body=o.body; return {status=200,body='{"status":200}',headers={["set-cookie"]="auth=fake; Secure; Path=/"}} end
+                return {status=200,body=o.body and "<JinJing>synthetic-token</JinJing>" or "login",headers={}}
+            end}
+            local ds=EsjDataSource.new{client=Client.new{http=http}}
+            assert(ds.session:login("fake@example.invalid","synthetic-secret",case.opts))
+            t.eq(login_body:find("remember_me=on",1,true)~=nil,case.want)
+            t.eq(ds.session:snapshot().remember,case.want)
+        end
+    end)
     t.test("Chapter fetches stay blocked until the side effect is accepted",function()
         local called=false; local client=Client.new{http=Http.new{transport=function() called=true end}}
         client.capabilities.chapter_fetch_side_effect="unknown"
@@ -144,17 +155,17 @@ return function(t)
         _,e=client:visitChapter{source_url="/forum/99/7.html"}; t.eq(e.code,"SYNC_UNVERIFIED"); t.ok(not called)
     end)
     t.test("Sync stores intent first and verifies website before clear",function()
-        local store=memory(); local current="/forum/99/1.html"; local writes=0
+        local store=MemoryStore.new(); local current="/forum/99/1.html"; local writes=0
         local client={history=function() return {items={{book_id="42",chapter_key=current,fingerprint=current}}} end,
             visitChapter=function(_,entry) writes=writes+1; current=entry.chapter_key; return true end}
         local sync=Sync.new{store=store,client=client,account_key="synthetic",generation=1}
         t.ok(sync:recordBase("42",{book_id="42",chapter_key=current}))
         t.ok(sync:observe{book_id="42",chapter_key="/forum/99/2.html",local_seq=7,xpointer="/body/p.2"})
-        t.eq(store:get("progress/42").local_seq,7); t.eq(store:get("outbox/42").local_seq,7)
-        local result=assert(sync:syncBook("42")); t.eq(result.state,"synced"); t.eq(writes,1); t.eq(store:get("outbox/42"),nil)
+        t.eq(store:getProgress("42").local_seq,7); t.eq(store:getOutbox("42").local_seq,7)
+        local result=assert(sync:syncBook("42")); t.eq(result.state,"synced"); t.eq(writes,1); t.eq(store:getOutbox("42"),nil)
     end)
     t.test("Local reading wins over advanced website progress and never chooses the furthest chapter",function()
-        local store=memory(); local current="/forum/99/1.html"; local writes=0
+        local store=MemoryStore.new(); local current="/forum/99/1.html"; local writes=0
         local client={history=function() return {items={{book_id="42",chapter_key=current,fingerprint=current}}} end,
             visitChapter=function(_,entry) writes=writes+1; current=entry.chapter_key; return true end}
         local sync=Sync.new{store=store,client=client,account_key="synthetic",generation=1}
@@ -166,40 +177,47 @@ return function(t)
         sync:observe{book_id="42",chapter_key="/forum/99/2.html"}
         client.history=function() return {items={}} end
         t.eq(assert(sync:syncBook("42")).state,"pending_confirmation")
-        t.ok(store:get("progress/42")); t.ok(store:get("outbox/42"))
+        t.ok(store:getProgress("42")); t.ok(store:getOutbox("42"))
     end)
     t.test("Explicit overwrite resends confirmed local progress without changing its exact position",function()
-        local store=memory(); local current="/forum/99/3.html"
+        local store=MemoryStore.new(); local current="/forum/99/3.html"
         local client={history=function() return {items={{book_id="42",chapter_key=current,fingerprint=current}}} end,
             visitChapter=function(_,entry) current=entry.chapter_key; return true end}
         local sync=Sync.new{store=store,client=client,account_key="synthetic"}
         local position={book_id="42",chapter_key="/forum/99/2.html",local_seq=7,xpointer="exact-position",updated_at=123}
-        store:put("progress/42",position)
+        store:saveProgress(position)
+        local function unchanged()
+            local saved=store:getProgress("42")
+            return saved.xpointer==position.xpointer and saved.local_seq==position.local_seq
+                and saved.updated_at==position.updated_at and saved.chapter_key==position.chapter_key
+        end
         t.eq(assert(sync:syncBook("42")).state,"idle"); t.eq(current,"/forum/99/3.html")
         t.eq(assert(sync:resolveLocal("42")).state,"synced"); t.eq(current,"/forum/99/2.html")
-        t.eq(store:get("outbox/42"),nil); t.eq(store:get("progress/42"),position)
+        t.eq(store:getOutbox("42"),nil); t.ok(unchanged())
         t.eq(position.local_seq,7); t.eq(position.xpointer,"exact-position"); t.eq(position.updated_at,123)
         current="/forum/99/3.html"
         client.visitChapter=function() return true end
         t.eq(assert(sync:resolveLocal("42")).state,"pending_confirmation")
-        t.eq(store:get("outbox/42").chapter_key,position.chapter_key)
-        t.eq(store:get("progress/42"),position)
+        t.eq(store:getOutbox("42").chapter_key,position.chapter_key)
+        t.ok(unchanged())
     end)
     t.test("Explicit overwrite refuses missing or foreign records and preserves newer pending reading",function()
-        local store=memory()
+        local store=MemoryStore.new()
         local sync=Sync.new{store=store,client={},account_key="synthetic"}
         local _,e=sync:queueLocal("42"); t.eq(e.code,"NO_LOCAL_PROGRESS")
-        store:put("progress/42",{book_id="42",chapter_key="/forum/99/2.html",local_seq=7})
-        local pending={account_key="other",chapter_key="/forum/99/3.html",local_seq=8}
-        store:put("outbox/42",pending)
-        _,e=sync:queueLocal("42"); t.eq(e.code,"ACCOUNT_CHANGED"); t.eq(store:get("outbox/42"),pending)
-        pending.account_key="synthetic"
-        t.ok(sync:queueLocal("42")); t.eq(store:get("outbox/42"),pending)
-        store:put("progress/42",{book_id="77",chapter_key="/forum/99/2.html"})
+        store:saveProgress{book_id="42",chapter_key="/forum/99/2.html",local_seq=7}
+        local pending={book_id="42",event_id="e",account_key="other",chapter_key="/forum/99/3.html",local_seq=8}
+        store:saveOutbox(pending)
+        _,e=sync:queueLocal("42"); t.eq(e.code,"ACCOUNT_CHANGED")
+        t.eq(store:getOutbox("42").account_key,"other"); t.eq(store:getOutbox("42").local_seq,8)
+        pending.account_key="synthetic"; store:saveOutbox(pending)
+        t.ok(sync:queueLocal("42"))
+        t.eq(store:getOutbox("42").local_seq,8); t.eq(store:getOutbox("42").chapter_key,"/forum/99/3.html")
+        store:saveProgress{book_id="42",chapter_key="not-a-chapter"}
         _,e=sync:queueLocal("42"); t.eq(e.code,"INVALID_PROGRESS")
     end)
     t.test("Unknown write response is read back before success",function()
-        local store=memory(); local current="/forum/99/1.html"
+        local store=MemoryStore.new(); local current="/forum/99/1.html"
         local client={history=function() return {items={{book_id="42",chapter_key=current,fingerprint=current}}} end,
             visitChapter=function(_,entry) current=entry.chapter_key; return nil,{code="TIMEOUT"} end}
         local sync=Sync.new{store=store,client=client,account_key="synthetic",generation=1}
@@ -207,16 +225,16 @@ return function(t)
         t.eq(assert(sync:syncBook("42")).state,"synced")
     end)
     t.test("Missing sync baseline still uploads actual local progress and confirms it",function()
-        local store=memory(); local current="/forum/99/3.html"
+        local store=MemoryStore.new(); local current="/forum/99/3.html"
         local client={history=function() return {items={{book_id="42",chapter_key=current,fingerprint=current}}} end,
             visitChapter=function(_,entry) current=entry.chapter_key; return true end}
         local sync=Sync.new{store=store,client=client,account_key="synthetic"}
         sync:observe{book_id="42",chapter_key="/forum/99/2.html",xpointer="local-exact"}
         t.eq(assert(sync:syncBook("42")).state,"synced"); t.eq(current,"/forum/99/2.html")
-        t.eq(store:get("progress/42").xpointer,"local-exact"); t.eq(store:get("outbox/42"),nil)
+        t.eq(store:getProgress("42").xpointer,"local-exact"); t.eq(store:getOutbox("42"),nil)
     end)
     t.test("A replaced local intent cannot upload the older chapter after a history read",function()
-        local store=memory(); local writes=0
+        local store=MemoryStore.new(); local writes=0
         local sync
         local client={history=function()
             sync:observe{book_id="42",chapter_key="/forum/99/3.html",local_seq=2}
@@ -225,17 +243,17 @@ return function(t)
         sync=Sync.new{store=store,client=client,account_key="synthetic"}
         sync:observe{book_id="42",chapter_key="/forum/99/2.html",local_seq=1}
         t.eq(assert(sync:syncBook("42")).state,"pending"); t.eq(writes,0)
-        t.eq(store:get("outbox/42").chapter_key,"/forum/99/3.html")
+        t.eq(store:getOutbox("42").chapter_key,"/forum/99/3.html")
     end)
     t.test("Same-account session renewal resumes confirmed pending progress",function()
-        local store=memory(); local client={history=function() return {items={{book_id="42",chapter_key="/forum/99/2.html",fingerprint="/forum/99/2.html"}}} end}
+        local store=MemoryStore.new(); local client={history=function() return {items={{book_id="42",chapter_key="/forum/99/2.html",fingerprint="/forum/99/2.html"}}} end}
         local first=Sync.new{store=store,client=client,account_key="synthetic",generation=1}
         first:observe{book_id="42",chapter_key="/forum/99/2.html"}
         local second=Sync.new{store=store,client=client,account_key="synthetic",generation=2}
-        t.eq(assert(second:syncBook("42")).state,"synced"); t.eq(store:get("outbox/42"),nil)
+        t.eq(assert(second:syncBook("42")).state,"synced"); t.eq(store:getOutbox("42"),nil)
     end)
     t.test("Same-account renewal preserves failed reads and reconciles website differences using local reading",function()
-        local store=memory(); local reads,writes=0,0
+        local store=MemoryStore.new(); local reads,writes=0,0
         local current="/forum/99/3.html"
         local client={history=function() reads=reads+1; return nil,{code="TIMEOUT"} end,
             visitChapter=function(_,entry) writes=writes+1; current=entry.chapter_key; return true end}
@@ -244,21 +262,21 @@ return function(t)
         first:observe{book_id="42",chapter_key="/forum/99/2.html"}
         local second=Sync.new{store=store,client=client,account_key="synthetic",generation=2}
         local _,e=second:syncBook("42"); t.eq(e.code,"TIMEOUT")
-        t.eq(store:get("outbox/42").session_generation,1)
+        t.eq(store:getOutbox("42").session_generation,1)
         client.history=function() reads=reads+1; return {items={{book_id="42",chapter_key=current,fingerprint=current}}} end
         t.eq(assert(second:syncBook("42")).state,"synced"); t.eq(writes,1)
-        t.eq(store:get("outbox/42"),nil)
-        t.eq(store:get("sync-base/42").chapter_key,"/forum/99/2.html")
+        t.eq(store:getOutbox("42"),nil)
+        t.eq(store:getSyncBase("42").chapter_key,"/forum/99/2.html")
         second:observe{book_id="42",chapter_key="/forum/99/1.html"}
         local other=Sync.new{store=store,client=client,account_key="other",generation=3}
         _,e=other:syncBook("42"); t.eq(e.code,"ACCOUNT_CHANGED"); t.eq(reads,3); t.eq(writes,1)
     end)
     t.test("Corrupt outbox is never mistaken for absent pending state",function()
         local removed=false
-        local store={get=function(_,key,default)
-            if key=="outbox/42" then return nil,{code="STORAGE_CORRUPT"} end
-            return default
-        end,put=function() return true end,remove=function() removed=true; return true end}
+        local store=MemoryStore.new()
+        store.getOutbox=function() return nil,{code="STORAGE_CORRUPT"} end
+        store.confirmSync=function() removed=true; return true end
+        store.saveSyncBase=function() removed=true; return true end
         local remote={book_id="42",chapter_key="/forum/99/2.html",fingerprint="/forum/99/2.html"}
         local sync=Sync.new{store=store,account_key="fake",client={history=function() return {items={remote}} end}}
         local _,e=sync:syncBook("42"); t.eq(e.code,"STORAGE_CORRUPT")
@@ -269,7 +287,7 @@ return function(t)
         local client={snapshot=function() return {account={account_key="account-b"},generation=2} end,
             history=function() reads=reads+1; return {items={}} end,
             visitChapter=function() writes=writes+1; return true end}
-        local store=memory()
+        local store=MemoryStore.new()
         local sync=Sync.new{store=store,client=client,account_key="account-a",generation=1}
         local _,e=sync:syncBook("42"); t.eq(e.code,"ACCOUNT_CHANGED")
         _,e=sync:recordBase("42",{book_id="42",chapter_key="/forum/99/1.html"}); t.eq(e.code,"ACCOUNT_CHANGED")
@@ -280,12 +298,12 @@ return function(t)
         local requests=0
         local client={snapshot=function() return {account={account_key="account-a",auth_state="EXPIRED"},generation=1} end,
             history=function() requests=requests+1; return {items={}} end}
-        local store=memory()
+        local store=MemoryStore.new()
         local sync=Sync.new{store=store,client=client,account_key="account-a",generation=1}
         t.ok(sync:observe{book_id="42",chapter_key="/forum/99/2.html",local_seq=9})
-        t.eq(store:get("outbox/42").local_seq,9)
+        t.eq(store:getOutbox("42").local_seq,9)
         local _,e=sync:syncBook("42"); t.eq(e.code,"AUTH_REQUIRED"); t.eq(requests,0)
-        t.eq(store:get("progress/42").chapter_key,"/forum/99/2.html")
+        t.eq(store:getProgress("42").chapter_key,"/forum/99/2.html")
     end)
     t.test("Home ranks, heading cleanup, bootpag cursors and favorite labels parse",function()
         local home=[[<div class="widget-title"><h3>最新更新（原創）</h3><a href="/list-21/">查看更多</a></div>
@@ -356,5 +374,31 @@ return function(t)
         local client=Client.new{http=http}; client.account={display_name="合成用户",account_key="acct-x"}
         local _,e=client:postComment("/forum/99/7.html","一次")
         t.eq(e.code,"WRITE_UNCERTAIN"); t.eq(posts,1)
+    end)
+    t.test("A rejected automatic renewal reports AUTH_REQUIRED, not a cancellation",function()
+        local App=require("esjzone.services.application")
+        local logins=0
+        local http=Http.new{transport=function(o)
+            if o.url:match("/inc/mem_login.php$") then logins=logins+1; return {status=200,body='{"status":400}',headers={}} end
+            return {status=200,body=o.body and "<JinJing>synthetic-token</JinJing>" or "login",headers={}}
+        end}
+        local client=Client.new{http=http}
+        client.account={account_key="acct-a",auth_state="AUTHENTICATED"}
+        client.generation=7
+        local kv={}
+        local session_store={get=function(_,k,d) return kv[k] or d end,put=function(_,k,v) kv[k]=v; return true end,
+            remove=function(_,k) kv[k]=nil; return true end}
+        local app=App.new{root=".work/app-renew",store=session_store,client=client,
+            worker={run=function(_,fn) return fn() end,cancel=function() end}}
+        local store=MemoryStore.new()
+        app.accountStore=function() return store end
+        app.credentials=function() return {email="a@x.invalid",password="changed-elsewhere",account_key="acct-a"} end
+        local value,e=app:cached("favorites","nil",function(c) c:_expire(); return nil,{code="AUTH_REQUIRED",message="expired"} end)
+        t.eq(value,nil); t.eq(logins,1); t.eq(e and e.code,"AUTH_REQUIRED")
+        t.eq(client.account and client.account.account_key,"acct-a")
+        -- The persisted session keeps the account and generation, marked expired with no cookies.
+        local saved=kv["sessions/current"]
+        t.ok(saved and saved.account and saved.account.account_key=="acct-a","session not persisted")
+        t.eq(saved.generation,7); t.eq(saved.account.auth_state,"EXPIRED"); t.eq(next(saved.jar or {}),nil)
     end)
 end

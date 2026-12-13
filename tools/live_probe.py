@@ -248,9 +248,15 @@ def main():
     parser.add_argument("--output", type=Path, default=Path(".work/live-probe.json"))
     parser.add_argument("--read-only", action="store_true", help="Only login and read history; never visit chapters")
     parser.add_argument("--tls-runtime", type=Path, help="Anonymous TLS-only test with this fixed KOReader runtime; no interactive credentials")
+    parser.add_argument("--transport-runtime", type=Path,
+                        help="Anonymous HTTP/1.1 Keep-Alive + gzip test of the plugin transport with this fixed KOReader runtime")
+    parser.add_argument("--test-origin", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
-        result = tls_probe(args) if args.tls_runtime else run(args)
+        if args.transport_runtime:
+            result = transport_probe(args)
+        else:
+            result = tls_probe(args) if args.tls_runtime else run(args)
     except (Exception, KeyboardInterrupt) as exc:
         # Never emit exception text, request URL, response, traceback or headers.
         result = {"status": "BLOCKED", "error_type": type(exc).__name__,
@@ -262,7 +268,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0 if result.get("login") == "PASS" or result.get("tls") == "PASS" else 1
+    return 0 if result.get("login") == "PASS" or result.get("tls") == "PASS" or result.get("transport") == "PASS" else 1
 
 
 def tls_probe(args):
@@ -295,6 +301,67 @@ print("ESJ_TLS_RESULT="..require("esjzone.infra.codec").encode({
         if len(lines) != 1:
             raise ProbeError("LUA_RUNTIME_TLS_PROBE_FAILED")
         result = json.loads(lines[0])
+        result["date"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return result
+
+
+TRANSPORT_SCRIPT = '''require("setupkoenv")
+package.path=os.getenv("ESJ_SOURCE_DIR").."/?.lua;"..package.path
+G_reader_settings=require("luasettings"):open(os.getenv("ESJ_PROBE_TEMP").."/settings.lua")
+local origin=os.getenv("ESJ_PROBE_ORIGIN")
+local test_mode=origin~="https://www.esjzone.cc"
+local Http=require("esjzone.infra.http")
+local http=Http.new{origin=origin,test_mode=test_mode,keep_alive=true,allow_gzip=true,min_interval=test_mode and 0 or 1.05}
+local requests={}
+for i,path in ipairs({"/my/login","/my/login","/"}) do
+    local res,e=http:_send{url=origin..path,method="GET",headers={["User-Agent"]=http.user_agent},lane="anon"}
+    local body=res and res.body or ""
+    requests[i]={status=res and res.status or nil,error=e and e.code or nil,reused=res and res.reused==true or false,
+        -- The transport consumes Content-Encoding; fewer wire bytes than decoded bytes is the evidence.
+        compressed=res~=nil and (res.wire_bytes or 0)>0 and (res.wire_bytes or 0)<(res.decoded_bytes or 0),
+        wire_bytes=res and res.wire_bytes or 0,decoded_bytes=res and res.decoded_bytes or 0,
+        complete_html=body:lower():find("</html>",1,true)~=nil}
+end
+http:closeConnections()
+local ok=true
+for i,r in ipairs(requests) do
+    if r.status~=200 or not r.complete_html then ok=false end
+    if i>1 and not r.reused then ok=false end
+end
+local gzip_seen=false
+for _,r in ipairs(requests) do if r.compressed then gzip_seen=true end end
+print("ESJ_TRANSPORT_RESULT="..require("esjzone.infra.codec").encode({
+ transport=ok and "PASS" or "BLOCKED",keep_alive_reuse=ok,compression_negotiated=gzip_seen,
+ requests=requests,credentials_sent=false,device="PC KOReader Emulator stack; not Kindle"}))
+'''
+
+
+def transport_probe(args):
+    """Three anonymous public GETs through the plugin's own HTTP/1.1 pool with gzip allowed."""
+    runtime = args.transport_runtime.resolve()
+    binary = runtime / "luajit"
+    if not binary.is_file() or not (runtime / "reader.lua").is_file():
+        raise ProbeError("KOREADER_RUNTIME_REQUIRED")
+    origin = ORIGIN
+    if args.test_origin:
+        if not re.fullmatch(r"http://127\.0\.0\.1:\d+", args.test_origin):
+            raise ProbeError("TEST_ORIGIN_MUST_BE_LOOPBACK")
+        origin = args.test_origin
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="esj-transport-", dir=args.output.parent.resolve()) as temp:
+        script = Path(temp) / "probe.lua"
+        script.write_text(TRANSPORT_SCRIPT, encoding="utf-8")
+        env = os.environ.copy()
+        env.update({"SDL_VIDEODRIVER": "dummy", "ESJ_SOURCE_DIR": str(Path(__file__).resolve().parent.parent),
+                    "ESJ_PROBE_TEMP": temp, "ESJ_PROBE_ORIGIN": origin})
+        completed = subprocess.run([str(binary), str(script)], cwd=runtime, env=env, timeout=120,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        lines = [line[len("ESJ_TRANSPORT_RESULT="):] for line in completed.stdout.splitlines()
+                 if line.startswith("ESJ_TRANSPORT_RESULT=")]
+        if len(lines) != 1:
+            raise ProbeError("LUA_RUNTIME_TRANSPORT_PROBE_FAILED")
+        result = json.loads(lines[0])
+        result["origin"] = "loopback-test" if args.test_origin else ORIGIN
         result["date"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         return result
 

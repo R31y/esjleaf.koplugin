@@ -5,16 +5,118 @@ local InputDialog=require("ui/widget/inputdialog")
 local InfoMessage=require("ui/widget/infomessage")
 local ConfirmBox=require("ui/widget/confirmbox")
 local Trapper=require("ui/trapper")
-local Codec=require("esjzone.infra.codec")
 local Screens={}; Screens.__index=Screens
 local CACHE_MAX_AGE=12*60*60
 function Screens.new(opts) return setmetatable(opts,Screens) end
+function Screens:showHostMenu(ges,swipe)
+    local menu=self.plugin and self.plugin.ui and self.plugin.ui.menu
+    if not menu or not menu.onShowMenu then return false end
+    if swipe and (menu.activation_menu=="tap" or ges.direction~="south")
+        or not swipe and menu.activation_menu=="swipe" then return false end
+    menu:onShowMenu(menu._getTabIndexFromLocation and menu:_getTabIndexFromLocation(ges))
+    return true
+end
+function Screens:showWindow(view)
+    if self.exiting then
+        if view.free then view:free() end
+        return nil
+    end
+    self.windows=self.windows or setmetatable({}, {__mode="k"})
+    self.windows[view]=true
+    -- Dialogs a view opens itself (page jump) are tracked too, so exit() closes them.
+    if view._menuZones then view.open_window=function(widget) return self:showWindow(widget) end end
+    if view._menuZones then
+        view.show_menu=function(ges,swipe) return self:showHostMenu(ges,swipe) end
+        view:_menuZones()
+    end
+    if view.setProgressStrip and not view.no_progress_strip then
+        local strip=self:progressStrip()
+        if (strip~=nil)~=(view.progress_strip~=nil)
+            or (strip and view.progress_strip and strip.text~=view.progress_strip.text) then
+            view:setProgressStrip(strip)
+        end
+    end
+    UIManager:show(view)
+    return view
+end
+-- Non-modal toast at the top of the screen: auto-dismisses and never swallows page turns.
+function Screens:notify(text,timeout)
+    if self.exiting or type(text)~="string" or text=="" then return nil end
+    local ok_n,Notification=pcall(require,"ui/widget/notification")
+    if not ok_n or not Notification then return self:info(text) end
+    local toast=Notification:new{text=text,timeout=timeout or 3,toast=true}
+    UIManager:show(toast)
+    return toast
+end
+-- Current background download strip for any open Shell (nil when idle).
+function Screens:progressStrip(summary)
+    local sum=summary
+    if sum==nil and self.plugin and self.plugin.downloadSummary then
+        sum=self.plugin:downloadSummary()
+    end
+    if not sum or not sum.text then return nil end
+    return {text=sum.text,action="查看",callback=function()
+        if not self.exiting and self.jobs then self:jobs() end
+    end}
+end
+-- Update the non-modal ProgressStrip on every open ESJ window (in-place text repaint).
+function Screens:syncProgressStrip(summary)
+    if not self.windows then return end
+    local strip=self:progressStrip(summary)
+    for _,entry in ipairs(UIManager._window_stack or {}) do
+        local view=entry.widget
+        if self.windows[view] and not view.closed and view.setProgressStrip and not view.no_progress_strip then
+            view:setProgressStrip(strip)
+        end
+    end
+end
+function Screens:hasOpenWindows()
+    for _, entry in ipairs(UIManager._window_stack or {}) do
+        if self.windows and self.windows[entry.widget] then return true end
+    end
+    return false
+end
+-- Close all open ESJReader windows owned by this Screens instance without locking `exiting`,
+-- e.g. when revealing the underlying ReaderUI for an in-place chapter jump.
+function Screens:dismissOverlays()
+    self.extending,self.extending_quiet=nil,nil
+    local open={}
+    for i=#(UIManager._window_stack or {}),1,-1 do
+        local view=UIManager._window_stack[i].widget
+        if self.windows and self.windows[view] then open[#open+1]=view end
+    end
+    for _,view in ipairs(open) do
+        if view.close then view:close() else UIManager:close(view) end
+        self.windows[view]=nil
+    end
+    self.library=nil
+end
+-- A fresh, explicit user action (launch, a reader menu entry or gesture) reopens this Screens after
+-- exit(); callbacks still pending from the exited session check `exiting` before they run.
+function Screens:reactivate()
+    self.exiting=false
+end
+function Screens:exit()
+    if self.exiting then return end
+    self.exiting=true
+    -- The shared cover queue is not stopped: other hosts' views may stay open. Closing these
+    -- windows retires their snapshots.
+    self:dismissOverlays()
+end
+function Screens:closeAction()
+    return {text="×",key="close",size=24,callback=function() self:exit() end}
+end
+function Screens:rootActions(actions)
+    local result={}
+    for _,action in ipairs(actions or {}) do result[#result+1]=action end
+    result[#result+1]=self:closeAction()
+    return result
+end
 function Screens:info(text)
-    UIManager:show(InfoMessage:new{text=text})
+    self:showWindow(InfoMessage:new{text=text})
 end
 function Screens:error(err)
-    err=err or {code="UNKNOWN",message="操作失败"}
-    self:info(err.message or err.user_message or "操作失败")
+    self:info(require("esjzone.ui.messages").text(err or {code="UNKNOWN"}))
 end
 function Screens:task(fn,on_done)
     Trapper:wrap(function()
@@ -36,6 +138,7 @@ function Screens:cachedView(kind,key,operation,render,options)
     local expected_account=self.app:account()
     expected_account=expected_account and expected_account.account_key
     local function load(background)
+        if self.exiting then return end
         local account=self.app:account()
         if expected_account~=(account and account.account_key) then return end
         if view and view.closed or self.library~=expected_root then return end
@@ -44,14 +147,30 @@ function Screens:cachedView(kind,key,operation,render,options)
         end
         self:task(function()
             local value,e=self.app:cached(kind,key,operation,{quiet=background or options.quiet})
-            if view and view.closed or self.library~=expected_root then return end
+            if self.exiting or view and view.closed or self.library~=expected_root then return end
             if not value then
                 if target then target.advance_pending=nil end
                 if background or options.quiet or (e and e.code=="CANCELLED") then return end
+                -- An explicit refresh of an open view keeps it and reports in its notice strip.
+                if options.on_failure and view and not view.closed then return options.on_failure(e,view) end
+                -- A first open without any cached page still needs a navigable root (offline,
+                -- expired login): the caller builds one instead of a lone error box.
+                if not view and options.on_initial_failure then return options.on_initial_failure(e) end
                 return self:error(e)
             end
-            if background and (value.cache_state=="offline" or (view.books or view.sections)~=visible
-                or view.books and value.items and #view.books>#value.items) then return end
+            -- A stale-cache refresh that fell back offline keeps the shown data, but says so.
+            if background and value.cache_state=="offline" and options.on_offline and view and not view.closed then
+                return options.on_offline(value,view)
+            end
+            if background and value.cache_state=="offline" then return end
+            -- A list that changed since the request (an append, a prefetch) or that holds
+            -- appended website pages is not replaced by one page; it only takes the fresh
+            -- records it lists, so none stays stale on screen.
+            if background and view.books and value.items
+                and (view.books~=visible or view.extended and not options.continuation) then
+                return self:reconcileBooks(view,value.items)
+            end
+            if background and (view.books or view.sections)~=visible then return end
             if background and options.retain_view then return end
             view=render(value,view)
         end)
@@ -73,16 +192,20 @@ function Screens:menu(title,items,options)
     options=options or {}
     local view=require("esjzone.ui.rows"):new{title=title,caption=options.caption,back=true,rows=items,
         empty_text=options.empty_text}
-    UIManager:show(view)
+    self:showWindow(view)
     return view
 end
-function Screens:input(title,hint,submit,password,initial,english,multiline)
+function Screens:input(title,hint,submit,password,initial,english,multiline,on_cancel)
     local dialog
     dialog=InputDialog:new{
         title=title,input=initial or "",input_hint=hint,text_type=password and "password" or "text",
         allow_newline=multiline==true,
         buttons={{
-            {text="取消",id="close",callback=function() UIManager:close(dialog) end},
+            {text="取消",id="close",callback=function()
+                local value=on_cancel and dialog:getInputText()
+                UIManager:close(dialog)
+                if on_cancel then on_cancel(value) end
+            end},
             {text="确定",is_enter_default=true,callback=function()
                 local value=dialog:getInputText()
                 UIManager:close(dialog)
@@ -90,7 +213,8 @@ function Screens:input(title,hint,submit,password,initial,english,multiline)
             end},
         }},
     }
-    UIManager:show(dialog); dialog:onShowKeyboard()
+    if not self:showWindow(dialog) then return nil end
+    dialog:onShowKeyboard()
     if english or password then
         local keyboard=dialog._input_widget and dialog._input_widget.keyboard
         if keyboard then
@@ -107,147 +231,151 @@ function Screens:input(title,hint,submit,password,initial,english,multiline)
     end
     return dialog
 end
+-- Read-modify-write callers must not save after a failed read: that would reset every setting.
 function Screens:preferences()
-    return self.app.store:get("ui/preferences",{}) or {}
+    local prefs,e=self.app.store:getPreferences()
+    return prefs or {},e
+end
+-- `committed` is the last persisted state: a failed save restores `prefs` from it, so an earlier
+-- failed toggle is never persisted later by an unrelated successful one.
+local function replaceContents(target,source)
+    for k in pairs(target) do target[k]=nil end
+    for k,v in pairs(require("esjzone.domain.util").copy(source)) do target[k]=v end
+end
+-- With `key`, only that setting is written, so a settings page left open (e.g. under the reader)
+-- cannot write back values another page changed meanwhile.
+function Screens:savePreferences(prefs,read_error,committed,key)
+    local ok,e
+    if read_error then e=read_error
+    else ok,e=self.app.store:setPreferences(key and {[key]=prefs[key]} or prefs) end
+    if committed then
+        if ok then replaceContents(committed,prefs) else replaceContents(prefs,committed) end
+    end
+    if not ok then return nil,e end
+    return true
 end
 function Screens:coverService()
+    -- The plugin shares one Covers across screens and hosts (see ESJ:coverService).
+    if not self.cover_service and self.plugin and self.plugin.coverService then
+        self.cover_service=self.plugin:coverService()
+        -- Rendering reads the in-memory switch; it starts from the saved preference.
+        if self:preferences().covers==false then self.cover_service:setEnabled(false) end
+    end
     if not self.cover_service then
-        self.cover_service=require("esjzone.services.covers").new{root=self.app.root.."/cache/covers",http=self.app.client.http}
+        local Covers=require("esjzone.services.covers")
+        self.cover_service=Covers.new{store=self.app.store,bus=self.plugin and self.plugin.worker_bus,
+            http=self.app.client and self.app.client.http,
+            schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end}
+        if self:preferences().covers==false then self.cover_service:setEnabled(false) end
+        -- Cover slots render stored covers through this loader (a fresh BB8 per widget).
+        require("esjzone.ui.kit").setCoverLoader(function(token) return self.cover_service:image(token) end)
     end
     return self.cover_service
 end
+-- Second value is false when the cache could not be read, so callers never write it back.
 function Screens:coverURLs()
-    return self.app.store:get("cache/cover-urls",{}) or {}
+    local urls=self:coverService():urls()
+    return urls or {},urls~=nil
 end
 -- Remember cover URLs seen on any listing so shelves rarely need a detail lookup.
 function Screens:rememberCovers(books)
-    local urls,changed=self:coverURLs(),false
+    local changed=nil
     for _,book in ipairs(books or {}) do
-        if book.book_id and book.cover_url and urls[book.book_id]~=book.cover_url then urls[book.book_id]=book.cover_url; changed=true end
+        if book.book_id and type(book.cover_url)=="string" and book.cover_url~="" then
+            changed=changed or {}; changed[book.book_id]=book.cover_url
+        end
     end
-    if changed then self.app.store:put("cache/cover-urls",urls) end
+    if changed then self:coverService():rememberUrls(changed) end
 end
--- Each cover runs in its own subprocess (default 16 at once) so they download in
--- parallel; finished covers are shown together on the next 0.3 s poll. Children
--- only report the resolved URL; the parent is the single writer of the URL cache.
+-- The resident worker fetches, decodes and compresses missing covers (visible tier first); each
+-- finished cover repaints only its own slot. Nothing polls: completion arrives with worker results.
 function Screens:loadCovers(books,view,on_done,priorities)
     if self:preferences().covers==false or view.closed then return end
-    local ffiutil=require("ffi/util")
-    local covers,urls=self:coverService(),self:coverURLs()
-    self.cover_failed=self.cover_failed or {}
-    self.cover_jobs=self.cover_jobs or {}
-    if self.cover_target and (self.cover_target.view~=view or self.cover_target.page~=view.page) then self.cover_failed={} end
-    priorities=priorities or {}
-    self.cover_target={books=books,view=view,page=view.page,on_done=on_done,priorities=priorities}
-    local limit=tonumber(self:preferences().cover_concurrency) or 16
-    local running=0
-    for _ in pairs(self.cover_jobs) do running=running+1 end
-    local client=self.app.client
-    local active_priority,needed=nil,{}
-    for _,book in ipairs(books) do
-        local id=book.book_id
-        book.cover_url=book.cover_url or urls[id] or nil
-        if id then
-            needed[id]=(self.cover_failed[id] or 0)<3 and
-                (book.cover_url and not covers:peek(book) or not book.cover_url and urls[id]==nil)
-            if needed[id] or self.cover_jobs[id] then
-                active_priority=math.min(active_priority or math.huge,priorities[id] or 1)
-            end
+    local covers=self:coverService()
+    local page=view.page
+    local target=tostring(view)..":"..tostring(page)
+    covers:schedule(books,priorities,function(ready)
+        if on_done then on_done()
+        elseif view.refreshCovers then view:refreshCovers(ready)
+        else view:refresh() end
+    end,target,
+    -- A snapshot lives while its view is open on that page; the topmost open view is served first.
+    function() return not view.closed and view.page==page end,
+    tostring(view),
+    -- Its window-stack position, or 0 while a fullscreen window (ESJReader view, ReaderUI,
+    -- FileManager) lies above it or it is not shown.
+    function()
+        local stack=UIManager._window_stack or {}
+        for i=#stack,1,-1 do
+            local widget=stack[i].widget
+            if widget==view then return i end
+            if widget.covers_fullscreen then return 0 end
         end
-    end
-    for _,book in ipairs(books) do
-        local id=book.book_id
-        if running<limit and id and needed[id] and not self.cover_jobs[id] and (priorities[id] or 1)==active_priority then
-            local known=book.cover_url
-            local pid,fd=ffiutil.runInSubProcess(function(_,write_fd)
-                local url,status=known,nil
-                if not url then
-                    local detail=client:detail(id)
-                    url=detail and detail.cover_url
-                    if not detail then status="!" end
-                end
-                local receipt
-                if url then
-                    local cover={book_id=id,cover_url=url}
-                    covers:fetch{cover}
-                    receipt=covers:verification(cover)
-                end
-                ffiutil.writeToFD(write_fd,Codec.encode{url=status or url or "",verified=receipt},true)
-            end,true)
-            if pid then self.cover_jobs[id]={pid=pid,fd=fd}; running=running+1 end
-        end
-    end
-    if running>0 and not self.cover_poll then
-        self.cover_poll=function() self:pollCovers() end
-        UIManager:scheduleIn(0.3,self.cover_poll)
-    end
+        return 0
+    end)
 end
-function Screens:pollCovers()
-    local ffiutil=require("ffi/util")
-    local covers,urls,changed=self:coverService(),nil,false
-    local ready={}
-    for id,job in pairs(self.cover_jobs) do
-        if ffiutil.isSubProcessDone(job.pid) then
-            local ok,packet=pcall(Codec.decode,ffiutil.readAllFromFD(job.fd) or "")
-            local url=ok and type(packet)=="table" and type(packet.url)=="string" and packet.url or "!"
-            self.cover_jobs[id]=nil
-            urls=urls or self:coverURLs()
-            -- "!" means the lookup itself failed, so it remains eligible for a bounded retry.
-            if url=="!" then self.cover_failed[id]=(self.cover_failed[id] or 0)+1; changed=changed or true; goto continue end
-            if urls[id]~=(url~="" and url or false) then urls[id]=url~="" and url or false; changed="urls" end
-            local book={book_id=id,cover_url=url}
-            local path=url~="" and covers:accept(book,packet.verified)
-            if url~="" and not path then
-                self.cover_failed[id]=(self.cover_failed[id] or 0)+1
-            else self.cover_failed[id]=nil; if url~="" then ready[id]=true end end
-            changed=changed or true
-        end
-        ::continue::
-    end
-    if changed=="urls" then self.app.store:put("cache/cover-urls",urls) end
-    local target=self.cover_target
-    if changed and target and not target.view.closed then
-        urls=self:coverURLs()
-        for _,book in ipairs(target.books) do book.cover_url=book.cover_url or urls[book.book_id] or nil end
-        if target.on_done then target.on_done()
-        elseif next(ready) then
-            if target.view.refreshCovers then target.view:refreshCovers(ready) else target.view:refresh() end
-        end
-    end
-    -- Refill free slots immediately instead of waiting for the slowest image in
-    -- the whole batch. A failed image gets two more attempts, not a session ban.
-    if changed and target and not target.view.closed then self:loadCovers(target.books,target.view,target.on_done,target.priorities) end
-    if next(self.cover_jobs) then
-        UIManager:scheduleIn(0.3,self.cover_poll)
-    else
-        self.cover_poll=nil
+-- Views left open (also under other windows) register their cover queue again.
+function Screens:requeueOpenCovers()
+    for _,entry in ipairs(UIManager._window_stack or {}) do
+        local w=entry.widget
+        if w.queueCovers and not w.closed then w:queueCovers() end
     end
 end
 function Screens:nav(active)
     return {active=active,items={
         {key="shelf",text="书架",callback=function() self:bookList("favorites") end},
-        {key="discover",text="首页",callback=function() self:discovery() end},
+        {key="discover",text="发现",callback=function() self:discovery() end},
         {key="browse",text="分类",callback=function() self:browse() end},
         {key="me",text="我的",callback=function() self:more() end},
     }}
 end
 function Screens:showRoot(view)
+    if self.exiting then view:free(); return nil end
     local old=self.library
     self.library=view
-    UIManager:show(view)
+    self:showWindow(view)
     if old and old~=view then old:close() end
     return view
 end
 function Screens:searchAction()
-    return {text="搜索",callback=function() self:search() end}
+    return {text="搜索",callback=function() self:startSearch() end}
+end
+local CATEGORIES={{"0","全部类型"},{"1","日轻"},{"2","原创"},{"3","韩轻"}}
+local SORTS={"最新更新","最新上架","最高评分","最多观看","最多文章","最多讨论","最多收藏","最多字数"}
+-- The category/sort selectors shared by the category page and search results (UX_SPEC §3.3).
+function Screens:filterChoices(opts,apply)
+    local cat_label,sort_label=CATEGORIES[1][2],SORTS[tonumber(opts.sort)] or SORTS[1]
+    for _,cat in ipairs(CATEGORIES) do if cat[1]==opts.category then cat_label=cat[2] end end
+    return {
+        {key="category",text=cat_label,callback=function()
+            local list={}
+            for _,cat in ipairs(CATEGORIES) do
+                local value=cat[1]
+                list[#list+1]={text=cat[2],checked=value==opts.category,callback=function()
+                    if value~=opts.category then apply{category=value,sort=opts.sort} end end}
+            end
+            self:choose("类型",list)
+        end},
+        {key="sort",text=sort_label,callback=function()
+            local list={}
+            for i,name in ipairs(SORTS) do
+                local value=tostring(i)
+                list[#list+1]={text=name,checked=value==opts.sort,callback=function()
+                    if value~=opts.sort then apply{category=opts.category,sort=value} end end}
+            end
+            self:choose("排序",list)
+        end},
+    }
 end
 local SHELF_TABS={{"favorites","收藏"},{"history","记录"},{"local","已下载"}}
 -- Cover grid. Root shelves (favorites/history/local) get the bottom navigation.
 function Screens:libraryView(options)
     local Library=require("esjzone.ui.library")
+    local view
     local state=options.restore_state and options.state_key and self:rootState(options.state_key)
     if state and state.fetched_at and os.time()-state.fetched_at<CACHE_MAX_AGE then
         options.books,options.page,options.on_next,options.total_books=state.books,state.page,state.on_next,state.total_books
+        options.extended=state.extended
         options.fetched_at=state.fetched_at
     end
     local tab=options.tab
@@ -273,57 +401,74 @@ function Screens:libraryView(options)
     else
         options.back=true
     end
+    -- Every root page closes ESJReader from its top-right corner (UX_SPEC §3).
+    if shelf then
+        options.actions=options.actions or {self:searchAction()}
+        options.lead=self:continueLead()
+    end
+    if options.on_refresh then
+        options.actions=options.actions or {}
+        options.actions[#options.actions+1]={text="刷新",key="refresh",callback=function()
+            if view and not view.closed then options.on_refresh(view) end end}
+    end
+    options.on_hold=options.on_hold or function(book) self:bookMenu(book,view,tab) end
+    -- After a restored (possibly longer) list: the note counts what is actually loaded.
+    if options.filters then options.filter_note="已加载 "..#(options.books or {}).." 本" end
+    -- The widget is built from this table: it must not keep the replaced results alive.
+    local replace=options.replace
+    options.replace=nil
+    if options.nav then options.actions=self:rootActions(options.actions) end
     if not shelf then options.caption=options.caption or options.subtitle end
     options.on_select=options.on_select or function(book) self:detail(book) end
-    local seen=self.app.store:get("ui/seen-updates",{}) or {}
-    for _,book in ipairs(options.books or {}) do
-        if book.has_update and seen[book.book_id]==book.latest_title then book.has_update=false end
+    if options.notice and options.on_refresh and not options.notice.callback then
+        options.notice.callback=function() if view and not view.closed then options.on_refresh(view) end end
     end
-    local show_covers=self:preferences().covers~=false
+    self:applySeen(options.books)
     local urls,covers=self:coverURLs(),self:coverService()
     options.cover_path=function(book)
-        if not show_covers then return nil end
-        book.cover_url=book.cover_url or urls[book.book_id]
-        local url=book.cover_url
-        if not url then return nil end
-        return covers:cached(book,true)
+        if not self:coverService():isEnabled() then return nil end
+        book.cover_url=book.cover_url or urls[book.book_id] or nil
+        return covers:token(book)
     end
-    options.on_load_covers=function(books,view)
+    options.on_load_covers=function(books,shown)
         -- Finish the visible screen before spending slots on either following
         -- screen. Each tier retains bounded retries so one bad cover cannot stall all.
         local pending,priorities={},{}
         for _,book in ipairs(books) do pending[#pending+1]=book; if book.book_id then priorities[book.book_id]=1 end end
         for offset=1,2 do
-            for i=(view.page+offset-1)*view.page_size+1,math.min((view.page+offset)*view.page_size,#view.books) do
-                local book=view.books[i]
+            for i=(shown.page+offset-1)*shown.page_size+1,math.min((shown.page+offset)*shown.page_size,#shown.books) do
+                local book=shown.books[i]
                 pending[#pending+1]=book; if book.book_id then priorities[book.book_id]=offset+1 end
             end
         end
-        self:loadCovers(pending,view,nil,priorities)
+        self:loadCovers(pending,shown,nil,priorities)
     end
-    local view
     local account=self.app:account()
     local owner=account and account.account_key
     options.on_close=function()
         local current=self.app:account()
         if options.state_key and owner==(current and current.account_key) then self:rootState(options.state_key,
-            {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at}) end
+            {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at,
+                extended=view.extended}) end
         if self.library==view then self.library=nil end
     end
     view=Library:new(options)
     if options.nav then return self:showRoot(view) end
-    UIManager:show(view)
+    self:showWindow(view)
+    -- A results page for new filters replaces the previous one only once it is shown.
+    if replace and not replace.closed then replace:close() end
     return view
 end
 function Screens:home()
     if self.app:account() then return self:bookList("favorites") end
-    return self:libraryView{nav_key="discover",title="ESJReader",caption="轻小说首页",books={},
+    return self:libraryView{nav_key="discover",title="发现",books={},
         empty_title="你的下一本故事",
         empty_text="登录 ESJ Zone，浏览推荐、收藏与观看记录。\n已下载的小说可以离线继续阅读。",
         empty_action={text="登录 ESJ Zone",callback=function() self:login() end}}
 end
 function Screens:more()
-    local prefs=self:preferences()
+    local prefs,prefs_err=self:preferences()
+    local prefs_committed=require("esjzone.domain.util").copy(prefs)
     local account=self.app:account()
     local K=require("esjzone.ui.kit")
     local function card(width)
@@ -335,41 +480,124 @@ function Screens:more()
             K.text(state,{size=14,color=K.MUTED,width=width}),K.vspace(K.px(14)),K.rule(width,{color=K.BLACK})}
     end
     local view
-    view=require("esjzone.ui.rows"):new{title="我的",card=card,nav=self:nav("me"),rows={
+    view=require("esjzone.ui.rows"):new{title="我的",card=card,nav=self:nav("me"),actions=self:rootActions{},rows={
         {section=true,text="阅读"},
         {text="下载任务",callback=function() self:jobs() end},
         {key="sync_progress",text="用本机进度覆盖网站",button=true,callback=function() self.plugin:overwriteLocalProgress() end},
-        {section=true,text="设置"},
+        {section=true,text="显示"},
         {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
             prefs.covers=prefs.covers==false
-            local ok,e=self.app.store:put("ui/preferences",prefs)
-            if not ok then return self:error(e) end
-            self:more()
-        end},
-        {text="封面并发",value=(tonumber(prefs.cover_concurrency) or 16).." 张",callback=function()
-            local next_value={[4]=8,[8]=16,[16]=4}
-            prefs.cover_concurrency=next_value[tonumber(prefs.cover_concurrency) or 16] or 16
-            local ok,e=self.app.store:put("ui/preferences",prefs)
-            if not ok then return self:error(e) end
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"covers")
+            if ok then
+                local enabled=prefs.covers~=false
+                self:coverService():setEnabled(enabled)
+                if enabled then self:requeueOpenCovers() end
+            end
+            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
+            if not ok then self:more(); return self:error(e) end
             self:more()
         end},
         {text="预加载章节",value="前后各 "..(tonumber(prefs.preload) or 1).." 章",callback=function()
             prefs.preload=((tonumber(prefs.preload) or 1)+1)%4
-            local ok,e=self.app.store:put("ui/preferences",prefs)
-            if not ok then return self:error(e) end
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"preload")
+            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
+            if not ok then self:more(); return self:error(e) end
             self:more()
         end},
+        {section=true,text="账号"},
+        {text=account and "账号" or "登录 ESJ Zone",value=account and (account.auth_state=="EXPIRED" and "已过期" or "已登录") or nil,
+            callback=function() if account then self:account() else self:login() end end},
         {text="记住密码",value=prefs.remember_password==false and "关" or "开",callback=function()
             prefs.remember_password=prefs.remember_password==false
-            local ok,e=self.app.store:put("ui/preferences",prefs)
-            if not ok then return self:error(e) end
+            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"remember_password")
+            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
+            if not ok then self:more(); return self:error(e) end
             if not prefs.remember_password then self.app:clearCredentials() end
             self:more()
         end},
-        {text=account and "账号" or "登录 ESJ Zone",callback=function()
-            if account then self:account() else self:login() end end},
+        {section=true,text="存储"},
+        {text="存储与缓存",callback=function() self:storage() end},
     },on_close=function() if self.library==view then self.library=nil end end}
     return self:showRoot(view)
+end
+local function format_bytes(n)
+    n=tonumber(n) or 0
+    if n>=1024*1024 then return string.format("%.1f MiB",n/(1024*1024)) end
+    if n>=1024 then return string.format("%.0f KiB",n/1024) end
+    return n.." B"
+end
+-- Storage by category (UX_SPEC §3.9). Each clear action names what it removes and what it keeps;
+-- unreadable statistics show as such and never as zero.
+function Screens:storage()
+    local view
+    local function rows()
+        local global=self.app.store
+        local store=self.app:accountStore()
+        local g=global.storageStats and global:storageStats()
+        local a=store and store.browseCacheStats and store:browseCacheStats()
+        local held=store and store.publicationHoldings and store:publicationHoldings()
+        local cover_value=g and (g.cover_count.." 张 · "..format_bytes(g.cover_bytes)) or "无法读取"
+        local browse_value
+        if g and (a or not store) then
+            browse_value=((a and a.count or 0)+g.anon_cache_count).." 页 · "..format_bytes((a and a.bytes or 0)+g.anon_cache_bytes)
+        else browse_value="无法读取" end
+        local function refresh() if view and not view.closed then view.rows=rows(); view:invalidateRows(); view:refreshBody() end end
+        local function confirm(text,ok_text,action)
+            self:showWindow(ConfirmBox:new{text=text,ok_text=ok_text,ok_callback=function()
+                local ok,e=action()
+                if not ok then return self:error(e) end
+                refresh()
+            end})
+        end
+        return {
+            {section=true,text="缓存"},
+            {text="封面缓存",value=cover_value,callback=function()
+                confirm("清除全部已保存的封面？\n之后浏览时会重新下载。","清除",function()
+                    return self:coverService():clearAll()
+                end)
+            end},
+            {text="浏览缓存",subtitle="书架、发现、分类与搜索页；作品详情与目录保留，用于离线阅读",value=browse_value,
+                callback=function()
+                    confirm("清除书架、发现、分类与搜索页的缓存？\n作品详情、目录、下载与阅读进度都会保留。","清除",function()
+                        local ok,e=global:clearBrowseCache(); if not ok then return nil,e end
+                        if store then
+                            ok,e=store:clearBrowseCache(); if not ok then return nil,e end
+                        end
+                        self.root_states=nil
+                        return true
+                    end)
+                end},
+            {text="临时文件",subtitle="已中断的写入留下的残余文件",callback=function()
+                -- Only the account's content directory (atomic chapter and illustration writes),
+                -- walked in a subprocess so a large library never blocks the UI thread.
+                local content=store and store.root and (store.root.."/content")
+                if not content then return self:notify("没有需要清理的临时文件") end
+                self:task(function()
+                    -- The foreground worker directly: a filesystem-only task must not restore the
+                    -- session snapshot of its subprocess over newer cookies.
+                    local result,e=self.app.worker.run("正在清理…",function()
+                        local n,bytes=require("esjzone.infra.epub").sweepStaleTemps(content,6)
+                        return {count=n,bytes=bytes}
+                    end)
+                    if not result then return self:error(e) end
+                    self:notify(result.count>0 and ("已清理 "..result.count.." 个临时文件（"..format_bytes(result.bytes).."）")
+                        or "没有需要清理的临时文件")
+                end)
+            end},
+            {section=true,text="离线内容"},
+            {text="本机作品",subtitle=held and ("离线下载 "..held.pinned_books.." 本 · 在线预加载 "..held.preload_books.." 本") or nil,
+                value=held and "管理" or (store and "无法读取" or "未登录"),
+                callback=store and function()
+                    if not self.localLibrary then return end
+                    if view and not view.closed then view:close() end
+                    self:localLibrary()
+                end or nil},
+            {text="下载任务",callback=store and function() self:jobs() end or nil},
+        }
+    end
+    view=require("esjzone.ui.rows"):new{title="存储与缓存",back=true,rows=rows()}
+    self:showWindow(view)
+    return view
 end
 function Screens:account()
     local account=self.app:account()
@@ -387,8 +615,10 @@ function Screens:account()
             end)
         end},
         {text="退出登录",callback=function()
-            UIManager:show(ConfirmBox:new{text="确定退出登录？",ok_callback=function()
-                local ok,e=self.app:logout(); if ok then self:info("已退出") else self:error(e) end
+            self:showWindow(ConfirmBox:new{text="确定退出登录？",ok_callback=function()
+                local ok,e=self.app:logout()
+                if self.plugin and self.plugin.onAccountChanged then self.plugin:onAccountChanged() end
+                if ok then self:info("已退出") else self:error(e) end
             end})
         end},
     })
@@ -398,9 +628,14 @@ function Screens:login()
         self:input("密码","",function(password)
             self:task(function()
                 local value,e=self.app:run("登录中…",function(c) return c:login(email,password,true) end)
-                if value and self:preferences().remember_password~=false then self.app:saveCredentials(email,password) end
+                -- Unreadable preferences must not count as consent to store the password.
+                local login_prefs,login_prefs_err=self:preferences()
+                if value and not login_prefs_err and login_prefs.remember_password~=false then self.app:saveCredentials(email,password) end
                 password=nil; email=nil
-                if value then self:home() else self:error(e) end
+                if value then
+                    if self.plugin and self.plugin.onAccountChanged then self.plugin:onAccountChanged() end
+                    self:home()
+                else self:error(e) end
             end)
         end,true)
     end,false,nil,true)
@@ -419,13 +654,19 @@ function Screens:importSession(path)
             return c:importSession(snapshot)
         end)
         snapshot=nil
-        if value then self.app:clearCredentials(); self:info("导入成功") else self:error(e) end
+        if value then
+            self.app:clearCredentials()
+            if self.plugin and self.plugin.onAccountChanged then self.plugin:onAccountChanged() end
+            self:info("导入成功")
+        else self:error(e) end
     end)
 end
 function Screens:books(title,page,on_next,options)
     options=options or {}
     options.fetched_at=page.fetched_at or os.time()
-    if page.cache_state=="offline" then title=title end
+    -- Offline data is labelled in the notice strip, with its age.
+    local notice=page.cache_state=="offline" and {text=require("esjzone.ui.messages").offline(page.fetched_at)} or nil
+    options.notice=options.notice or notice
     options.title=options.title or title
     options.caption=options.caption or title
     local books,seen={},{}
@@ -436,6 +677,7 @@ function Screens:books(title,page,on_next,options)
         end
     end
     options.books=books
+    options.extended=#(options.previous_books or {})>0 or nil
     self:rememberCovers(books)
     options.page=options.initial_page or 1
     options.empty_title=options.empty_title or "没有找到作品"
@@ -444,7 +686,9 @@ function Screens:books(title,page,on_next,options)
     if page.next_cursor and on_next then options.on_next=function(view,explicit)
         if self.extending then return end
         self.extending,self.extending_quiet=view,not explicit
-        on_next(page.next_cursor,books,view and view.page or math.floor(#books/12)+1)
+        -- Build on the list the view shows now: reconciliation may have replaced records since.
+        local current=view and view.books or books
+        on_next(page.next_cursor,current,view and view.page or math.floor(#current/12)+1)
     end end
     if page.page_count and page.page_count>1 then
         options.total_books=math.max(#books,page.page_count*#(page.items or {}))
@@ -456,8 +700,42 @@ function Screens:books(title,page,on_next,options)
     local target=self.extending
     self.extending,self.extending_quiet=nil,nil
     if target and not target.closed then
-        target.on_next,target.caption,target.fetched_at=options.on_next,options.caption,options.fetched_at
-        target:updateBooks(books)
+        -- Clearing a badge on a reused (mounted) record is a visible change.
+        local cleared=self:applySeen(books,target.visibleBooks and target:visibleBooks())>0
+        -- A refresh that fell back to cached data keeps the open (possibly longer) list.
+        if options.refresh and notice then
+            notice.callback=options.on_refresh and function() options.on_refresh(target) end
+            target:setNotice(notice)
+            return target
+        end
+        -- A successful refresh is authoritative: the fresh first website page replaces the list
+        -- (no old record survives to shadow a newer one), and pagination restarts from its
+        -- cursor. The reader keeps the first visible book if it is still listed, else page 1.
+        local anchor=options.refresh and (target:visibleBooks()[1] or {}).book_id or nil
+        -- A shelf built after a failed first load gets its normal empty-state text back.
+        if (options.empty_title and target.empty_title~=options.empty_title)
+            or (options.empty_text and target.empty_text~=options.empty_text) then
+            target.empty_title,target.empty_text=options.empty_title,options.empty_text
+            cleared=true
+        end
+        if options.refresh then target:setNotice(nil) end
+        target.on_next,target.fetched_at,target.total_books=options.on_next,options.fetched_at,options.total_books
+        target.extended=options.extended
+        -- A refreshed shelf recomputes its continue card (a chapter may have been downloaded).
+        if options.refresh and target.tab then
+            local lead,old=self:continueLead(),target.lead
+            if (lead and lead.book_id)~=(old and old.book_id) or (lead and lead.title)~=(old and old.title)
+                or (lead and lead.subtitle)~=(old and old.subtitle) then cleared=true end
+            target.lead=lead
+        end
+        -- Shelves are deliberately captionless; only views that show a caption update it.
+        if target.caption then target:setCaption(options.caption) end
+        if target.filters then target:setFilterNote("已加载 "..#books.." 本") end
+        if notice then
+            notice.callback=options.on_refresh and function() options.on_refresh(target) end
+            target:setNotice(notice)
+        end
+        target:updateBooks(books,anchor,options.refresh,cleared)
         return target
     end
     return self:libraryView(options)
@@ -474,14 +752,114 @@ function Screens:bookList(kind,cursor,previous_books,initial_page,refresh)
         self.extending=view
         return self:books(kind=="favorites" and "我的收藏" or "网站观看记录",page,function(next_cursor,books,next_page)
             self:bookList(kind,next_cursor,books,next_page)
-        end,{tab=kind,title="书架",previous_books=previous_books,initial_page=initial_page,
+        end,{tab=kind,title="书架",previous_books=previous_books,initial_page=initial_page,refresh=refresh,
             state_key=kind,restore_state=not refresh and not cursor,
             actions={self:searchAction()},
+            on_refresh=function(v) self:refreshShelf(kind,v) end,
             empty_title=kind=="favorites" and "还没有收藏" or "还没有观看记录",
-            empty_text="在首页打开作品并加入收藏，就会出现在这里。"})
+            empty_text="在发现页打开作品并加入收藏，就会出现在这里。"})
+    end
+    -- Without a cached first page (cleared cache, first launch) a failed load still opens the
+    -- shelf root, so 已下载 and 我的 (login) stay reachable offline or with an expired session.
+    local function initial_failure(e)
+        local text=require("esjzone.ui.messages").text(e)
+        local v=render({items={},fetched_at=0},nil)
+        if not v then return self:error(e) end
+        v.empty_title="暂时无法加载书架"
+        v.empty_text="已下载的作品可在“已下载”中离线阅读；登录相关问题可在“我的”中处理。"
+        v:refreshBody()
+        v:setNotice{text=text,action="重试",callback=function() self:refreshShelf(kind,v) end}
+        return v
     end
     return self:cachedView(kind,tostring(cursor),function(c) return c[kind](c,cursor) end,render,
-        {target=target,quiet=quiet,refresh=refresh})
+        {target=target,quiet=quiet,refresh=refresh,continuation=cursor~=nil,
+        on_initial_failure=(not target and not cursor) and initial_failure or nil,on_failure=target and refresh and function(_,v)
+            v:setNotice{text="刷新失败，显示的是之前的内容",callback=function() self:refreshShelf(kind,v) end}
+        end or nil})
+end
+-- Reload the first website page into the open shelf: the view, its page and its first visible
+-- book stay on screen; a failure keeps the old list and says so in the notice strip.
+function Screens:refreshShelf(kind,view)
+    if view.closed then return end
+    self.extending,self.extending_quiet=view,false
+    return self:bookList(kind,nil,nil,nil,true)
+end
+-- A choice sheet: one row per option, the current one checked and bold. Tracked by showWindow
+-- so exit() closes it.
+function Screens:choose(title,choices)
+    local dialog
+    local buttons={}
+    for _,c in ipairs(choices) do
+        local choice=c
+        buttons[#buttons+1]={{text=(choice.checked and "✓ " or "")..choice.text,font_bold=choice.checked==true,
+            align="left",callback=function()
+                UIManager:close(dialog)
+                if not self.exiting and choice.callback then choice.callback() end
+            end}}
+    end
+    dialog=require("ui/widget/buttondialog"):new{title=title,title_align="center",buttons=buttons}
+    return self:showWindow(dialog)
+end
+-- Book detail for actions that need the catalog: the cached copy, else one fetch.
+function Screens:withDetail(book,fn)
+    local cached=self.app:readCache("detail",book.book_id)
+    if cached and cached.entries then return fn(cached) end
+    self:task(function()
+        local detail,e=self.app:cached("detail",book.book_id,function(c) return c:detail(book.book_id) end)
+        if not detail then return self:error(e) end
+        if not self.exiting then fn(detail) end
+    end)
+end
+-- Long press on a shelf card: only the actions that apply to this book (UX_SPEC §3.1).
+function Screens:bookMenu(book,view,tab)
+    if not book or not book.book_id then return end
+    local store=self.app:accountStore()
+    local progress=store and store:getProgress(book.book_id)
+    local choices={}
+    if progress then choices[#choices+1]={text="继续阅读",callback=function() self:continueLocal(book) end} end
+    choices[#choices+1]={text="查看详情",callback=function()
+        if view and view.on_select then view.on_select(book) else self:detail(book) end end}
+    if tab~="local" then
+        choices[#choices+1]={text="打开目录",callback=function() self:withDetail(book,function(d) self:catalog(d) end) end}
+        choices[#choices+1]={text="下载章节",callback=function() self:withDetail(book,function(d) self:downloadMenu(d) end) end}
+    end
+    if book.has_update then
+        choices[#choices+1]={text="标记更新为已读",callback=function()
+            self:markSeen(book)
+            if view and not view.closed then view:updateBooks(view.books) end
+        end}
+    end
+    if tab=="local" and self.manageDownloads then
+        choices[#choices+1]={text="移出下载",callback=function() self:manageDownloads({book}) end}
+    end
+    return self:choose(book.title or "作品",choices)
+end
+-- The most recent local breakpoint that an existing offline EPUB can open (UX_SPEC §3.1):
+-- shown as a card on the first shelf page. Read errors only hide the card.
+function Screens:continueLead()
+    local store=self.app:accountStore()
+    if not store or not store.listRecentProgress then return nil end
+    local list=store:listRecentProgress(3)
+    if not list then return nil end
+    local Packaging=require("esjzone.domain.packaging")
+    local Epub=require("esjzone.infra.epub")
+    for i=1,#list do
+        local p=list[i]
+        local pubs=store:listPublications(p.book_id)
+        local pub=pubs and p.chapter_key and Packaging.choosePublication(pubs,p.chapter_key,{
+            preferred_rend_id=p.rend_id,preferred_revision=p.publication_revision,exists=Epub.exists})
+        if pub then
+            local chapter
+            for _,entry in ipairs(pub.entries or {}) do
+                if entry.chapter_key==p.chapter_key then chapter=entry.title; break end
+            end
+            local title=pub.book_title or (pub.title and pub.title:match("^(.-) · ")) or pub.title or tostring(p.book_id)
+            local book={book_id=p.book_id,title=title}
+            return {title="继续阅读 · "..title,subtitle=(chapter and chapter.." · " or "").."本机离线",
+                book_id=p.book_id,callback=function() self:continueLocal(book) end}
+        end
+    end
+    return nil
 end
 local function section_label(title)
     return (title:gsub("熱門推薦","热门推荐"):gsub("上週最熱門","上周最热门"):gsub("翻譯小說","翻译"):gsub("原創","原创")
@@ -490,12 +868,13 @@ end
 function Screens:discovery()
     if not self.app:account() then return self:home() end
     local view
-    view=require("esjzone.ui.feed"):new{title="首页",caption="正在读取…",nav=self:nav("discover"),
+    view=require("esjzone.ui.feed"):new{title="发现",caption="正在读取…",nav=self:nav("discover"),
         restore_page=(self:rootState("home") or {}).page or 1,
-        actions={self:searchAction()},
+        actions=self:rootActions{self:searchAction(),{text="刷新",key="refresh",callback=function()
+            if view and not view.closed then self:loadDiscovery(view,true) end end}},
         cover_path=function(book)
-            if self:preferences().covers==false then return nil end
-            return (self:coverService():cached(book,true))
+            if not self:coverService():isEnabled() then return nil end
+            return self:coverService():token(book)
         end,
         on_load_covers=function(books,v)
             local all,priorities={},{}
@@ -519,6 +898,10 @@ function Screens:discovery()
     return view
 end
 function Screens:loadDiscovery(view,refresh)
+    local function offline_notice(home)
+        return {text=require("esjzone.ui.messages").offline(home.fetched_at),
+            callback=function() if not view.closed then self:loadDiscovery(view,true) end end}
+    end
     return self:cachedView("home","home",function(c) return c:home() end,function(home)
         if view.closed then return end
         if #(home.sections or {})==0 then return self:error{code="PARSE_CHANGED",message="无法识别首页区块"} end
@@ -541,34 +924,94 @@ function Screens:loadDiscovery(view,refresh)
             local source,label=item.section,section_label(item.section.title)
             -- Home shows featured, latest translated and last week's ranking only.
             if rank(source)==4 then break end
-            local kind=source.kind or "covers"
+            -- Latest updates read best as a compact list with the newest chapter.
+            local kind=source.kind or (rank(source)==2 and "list" or "covers")
             sections[#sections+1]={title=label,kind=kind,items=source.items,on_more=function()
                 self:books(label,{items=source.items},nil,{caption="首页 · "..#source.items.." 本"})
             end}
         end
-        view.caption=home.cache_state=="offline" and "离线" or nil
+        view:setCaption(nil)
+        if home.cache_state=="offline" then view:setNotice(offline_notice(home)) else view:setNotice(nil) end
         if view.restore_page then view.page=view.restore_page; view.restore_page=nil end
         view:updateSections(sections)
         return view
-    end,{target=view,refresh=refresh})
+    end,{target=view,refresh=refresh,
+        -- A stale-cache refresh that fell back offline keeps the sections and says so.
+        on_offline=function(home) view:setNotice(offline_notice(home)) end,
+        on_failure=refresh and function()
+            view:setNotice{text="刷新失败，显示的是之前的内容",callback=function() self:loadDiscovery(view,true) end}
+        end or nil})
 end
-function Screens:search(query,opts,cursor,previous_books,initial_page)
+-- 搜索 opens the keyboard at once, over the history page (UX_SPEC §3.4); cancelling the
+-- keyboard leaves the history visible.
+function Screens:startSearch()
+    local view=self:search()
+    if view then self:promptSearch(view) end
+    return view
+end
+function Screens:promptSearch(view,initial,opts,replace)
+    return self:input("搜索","书名或关键词",function(q)
+        q=(q or ""):match("^%s*(.-)%s*$")
+        if q=="" then return end
+        if view and not view.closed and not replace then view:close() end
+        self:search(q,opts,nil,nil,nil,replace)
+    end,false,initial)
+end
+function Screens:search(query,opts,cursor,previous_books,initial_page,replace)
     if not query then
         local store=self.app:accountStore() or self.app.store
-        local recent=store:get("search/recent",{})
-        local items={{text="输入关键词搜索",bold=true,callback=function()
-            self:input("搜索","书名或关键词",function(q) if #q>0 then self:search(q) end end)
-        end}}
-        if recent and #recent>0 then items[#items+1]={section=true,text="最近搜索"} end
-        for _,q in ipairs(recent or {}) do local keyword=q; items[#items+1]={text=keyword,callback=function() self:search(keyword) end} end
-        return self:menu("搜索",items)
+        local view
+        local function rows()
+            local recent=store:getSearchHistory() or {}
+            local items={{text="输入关键词搜索",bold=true,callback=function() self:promptSearch(view) end}}
+            if #recent>0 then items[#items+1]={section=true,text="最近搜索"} end
+            for _,q in ipairs(recent) do
+                local keyword=q
+                items[#items+1]={text=keyword,callback=function() view:close(); self:search(keyword) end,
+                    remove_callback=function()
+                        local saved_list,re=store:getSearchHistory()
+                        if not saved_list then self:error(re); return end
+                        local remaining={}
+                        for _,saved in ipairs(saved_list) do
+                            if saved~=keyword then remaining[#remaining+1]=saved end
+                        end
+                        local ok,e=store:setSearchHistory(remaining)
+                        if not ok then self:error(e); return end
+                        if not view.closed then view.rows=rows(); view:refresh() end
+                    end}
+            end
+            if #recent>0 then
+                items[#items+1]={text="清空历史",key="clear-history",callback=function()
+                    self:showWindow(ConfirmBox:new{text="清空全部搜索历史？",ok_text="清空",ok_callback=function()
+                        local ok,e=store:setSearchHistory({})
+                        if not ok then return self:error(e) end
+                        if not view.closed then view.rows=rows(); view:refresh() end
+                    end})
+                end}
+            end
+            return items
+        end
+        view=self:menu("搜索",rows())
+        return view
     end
     local store=self.app:accountStore() or self.app.store
-    local recent=store:get("search/recent",{}) or {}; local next_recent={query}
-    for _,q in ipairs(recent) do if q~=query and #next_recent<12 then next_recent[#next_recent+1]=q end end
-    store:put("search/recent",next_recent)
+    -- Unreadable history is left alone rather than replaced by this single query.
+    local recent=store:getSearchHistory()
+    if recent then
+        local next_recent={query}
+        for _,q in ipairs(recent) do if q~=query and #next_recent<12 then next_recent[#next_recent+1]=q end end
+        store:setSearchHistory(next_recent)
+    end
+    opts=opts or {category="0",sort="1"}
+    -- Results for a new query or filter start a new sequence; later pages of an older one drop.
+    if not cursor then self.search_seq=(self.search_seq or 0)+1 end
+    local seq=self.search_seq
+    -- The filters are part of the cache key: the same words under another category or sort are
+    -- another result list.
+    local key=table.concat({query,opts.category or "",opts.sort or "",tostring(cursor)},"\0")
     self:task(function()
-        local page,e=self.app:cached("search",query..tostring(cursor),function(c) return c:search(query,opts or {},cursor) end,{quiet=self.extending_quiet})
+        local page,e=self.app:cached("search",key,function(c) return c:search(query,opts,cursor) end,{quiet=self.extending_quiet})
+        if seq~=self.search_seq then self.extending,self.extending_quiet=nil,nil; return end
         if not page then
             local quiet,view=self.extending_quiet,self.extending
             self.extending,self.extending_quiet=nil,nil
@@ -576,164 +1019,696 @@ function Screens:search(query,opts,cursor,previous_books,initial_page)
             if quiet or (e and e.code=="CANCELLED") then return end
             return self:error(e)
         end
-        self:books("“"..query.."”",page,function(next_cursor,books,next_page) self:search(query,opts,next_cursor,books,next_page) end,
-            {title="搜索结果",previous_books=previous_books,initial_page=initial_page})
+        local results
+        results=self:books("“"..query.."”",page,function(next_cursor,books,next_page) self:search(query,opts,next_cursor,books,next_page) end,
+            {title="搜索结果",previous_books=previous_books,initial_page=initial_page,replace=replace,
+             filters=self:filterChoices(opts,function(next_opts) self:search(query,next_opts,nil,nil,nil,results) end),
+             actions={{text="改词",key="edit",callback=function() self:promptSearch(results,query,opts,results) end}},
+             empty_title="没有找到作品",empty_text="换一个关键词、类型或排序再试试。"})
     end)
 end
-local CATEGORIES={{"0","全部"},{"1","日轻"},{"2","原创"},{"3","韩轻"}}
-local SORTS={"最新更新","最新上架","最高评分","最多观看","最多文章","最多讨论","最多收藏","最多字数"}
 function Screens:browse(opts)
     opts=opts or self.browse_opts or {category="0",sort="1"}
     self.browse_opts=opts
-    self:list(opts)
+    return self:list(opts)
 end
 function Screens:list(opts,cursor,previous_books,initial_page,refresh)
-    local categories,sorts,label={},{},"全部"
-    for _,cat in ipairs(CATEGORIES) do
-        local value=cat[1]
-        if value==opts.category then label=cat[2] end
-        categories[#categories+1]={text=cat[2],active=opts.category==value,callback=function()
-            self:browse{category=value,sort=opts.sort} end}
-    end
-    for i,name in ipairs(SORTS) do
-        local value=tostring(i)
-        sorts[#sorts+1]={text=name,active=opts.sort==value,callback=function()
-            self:browse{category=opts.category,sort=value} end}
-    end
     local target,quiet=self.extending,self.extending_quiet
     self.extending,self.extending_quiet=nil,nil
+    -- The open list stays until the new one arrives; cachedView drops a late response for an
+    -- earlier filter because the root view changed meanwhile.
     return self:cachedView("list",opts.category..opts.sort..tostring(cursor),function(c) return c:list(opts,cursor) end,function(page,view)
         self.extending=view
-        return self:books(label.." · "..(SORTS[tonumber(opts.sort)] or ""),page,function(next_cursor,books,next_page)
+        return self:books("分类",page,function(next_cursor,books,next_page)
             self:list(opts,next_cursor,books,next_page) end,
-            {title="分类",caption="",nav_key="browse",hide_meta=true,chip_rows={categories,sorts},
+            {title="分类",caption="",nav_key="browse",hide_meta=true,
+             filters=self:filterChoices(opts,function(next_opts) self:browse(next_opts) end),
              state_key="list:"..opts.category..":"..opts.sort,restore_state=not refresh and not cursor,
              actions={self:searchAction()},
-             previous_books=previous_books,initial_page=initial_page})
-    end,{target=target,quiet=quiet,refresh=refresh})
+             on_refresh=function(v) self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end,
+             refresh=refresh,previous_books=previous_books,initial_page=initial_page})
+    end,{target=target,quiet=quiet,refresh=refresh,continuation=cursor~=nil,on_failure=target and refresh and function(_,v)
+        v:setNotice{text="刷新失败，显示的是之前的内容",callback=function()
+            self.extending,self.extending_quiet=v,false; self:list(opts,nil,nil,nil,true) end}
+    end or nil})
+end
+-- Books whose latest chapter was already seen show no update badge (on construction, refresh
+-- and appended pages alike). Returns how many badges it cleared on the given mounted records
+-- (cards on screen keep their painted badge otherwise).
+function Screens:applySeen(books,mounted)
+    local seen=self.app.store:getSeenUpdates() or {}
+    local on_screen={}
+    for _,book in ipairs(mounted or {}) do on_screen[book]=true end
+    local changed=0
+    for _,book in ipairs(books or {}) do
+        if book.has_update and seen[book.book_id]==book.latest_title then
+            book.has_update=false
+            if on_screen[book] then changed=changed+1 end
+        end
+    end
+    return changed
+end
+-- Replace the records of an extended list that a fresh first page lists again, in place.
+function Screens:reconcileBooks(view,items)
+    local fresh={}
+    for _,book in ipairs(items) do if book.book_id then fresh[book.book_id]=book end end
+    local books={}
+    for i,book in ipairs(view.books) do books[i]=fresh[book.book_id] or book end
+    local cleared=self:applySeen(books,view:visibleBooks())>0
+    self:rememberCovers(items)
+    view:updateBooks(books,nil,nil,cleared)
+    return view
 end
 -- Opening a book counts as seeing its latest chapter: its shelf update badge clears.
 function Screens:markSeen(book)
     if not book.book_id or not book.latest_title then return end
-    local seen=self.app.store:get("ui/seen-updates",{}) or {}
-    if seen[book.book_id]==book.latest_title then return end
-    seen[book.book_id]=book.latest_title
-    self.app.store:put("ui/seen-updates",seen)
+    local seen=self.app.store:getSeenUpdates()
+    if seen and seen[book.book_id]==book.latest_title then return end
+    if seen then
+        self.app.store:setSeenUpdate(book.book_id,book.latest_title)
+    end
     if book.has_update then book.has_update=false; if self.library and not self.library.closed then self.library:refresh() end end
 end
-function Screens:detail(book,fallback,refresh)
+function Screens:detail(book,fallback,refresh,replace_views)
     self:markSeen(book)
     if fallback and not self.app:readCache("detail",book.book_id) then return fallback() end
     return self:cachedView("detail",book.book_id,function(c) return c:detail(book.book_id) end,function(detail,old_view)
         detail.cover_url=detail.cover_url or book.cover_url
         if old_view and not old_view.closed then old_view:close() end
+        for _,stale in ipairs(replace_views or {}) do
+            if stale and not stale.closed then stale:close() end
+        end
         return self:showDetail(detail)
     end,{refresh=refresh,retain_view=true})
 end
+-- Honest favorite capability check (UX_SPEC §3.5): never pretend writes are verified.
+function Screens:canWriteFavorite()
+    if self.plugin and self.plugin.data_source and type(self.plugin.data_source.capabilities)=="function" then
+        local caps=self.plugin.data_source:capabilities()
+        return type(caps)=="table" and caps.favorite_write=="yes"
+    end
+    local caps=self.app and self.app.client and self.app.client.capabilities
+    return type(caps)=="table" and caps.favorite_write=="yes"
+end
 function Screens:localProgress(book)
     local store=self.app:accountStore()
-    local progress=store and store:get("progress/"..book.book_id)
+    local progress=store and store:getProgress(book.book_id)
     if not progress then return nil end
+    local idx,total,matched=0,0,nil
     for _,entry in ipairs(book.entries or {}) do
-        if entry.chapter_key==progress.chapter_key then return entry,progress end
+        if entry.kind~="volume" then
+            total=total+1
+            if entry.chapter_key==progress.chapter_key then matched=entry; idx=total end
+        end
     end
-    return nil,progress
+    return matched,progress,idx,total
 end
 function Screens:showDetail(book)
     local Detail=require("esjzone.ui.book_detail")
     local covers=self:coverService()
-    local show_covers=self:preferences().covers~=false
-    local entry,progress=self:localProgress(book)
+    local entry,progress,idx,total=self:localProgress(book)
+    local downloaded=self:downloadedKeys(book.book_id)
+    local downloaded_count=0
+    for _,e in ipairs(book.entries or {}) do
+        if e.kind~="volume" and downloaded[e.chapter_key] then downloaded_count=downloaded_count+1 end
+    end
+    local progress_info
+    if entry and total>0 then
+        local frac=progress and tonumber(progress.chapter_fraction)
+        if frac and frac>=0 and frac<=1 then
+            local pct=math.max(0,math.min(1,((idx-1)+frac)/total))
+            progress_info={chapter_index=idx,chapter_total=total,percent=pct,
+                label=string.format("本机进度：第 %d / %d 章 (%d%%)",idx,total,math.floor(pct*100+0.5))}
+        else
+            -- Without a saved in-chapter fraction, report chapter index honestly (never show 100% at ch 1 start).
+            progress_info={chapter_index=idx,chapter_total=total,
+                label=string.format("本机进度：第 %d / %d 章",idx,total)}
+        end
+    elseif progress then
+        progress_info={label="已保存本机阅读断点"}
+    end
+    local writable=self:canWriteFavorite()
     local view
-    view=Detail:new{book=book,cover_path=show_covers and (covers:cached(book,true)) or nil,
+    view=Detail:new{book=book,cover_path=covers:isEnabled() and covers:token(book) or nil,
+        downloaded_count=downloaded_count,progress_info=progress_info,favorite_writable=writable,
+        progress_strip=self:progressStrip(),
+        actions={{key="refresh",text="刷新",callback=function() self:detail(book,nil,true,{view}) end}},
         read_label=entry and ("继续阅读 · "..entry.title) or progress and "继续阅读" or "开始阅读",
         on_catalog=function() self:catalog(book) end,
         on_read=function() self:continueLocal(book) end,
-        on_download=function() self:pickChapters(book) end,
+        on_download=function() self:downloadMenu(book,{current_entry=entry}) end,
+        on_favorite=function() self:toggleFavorite(book,view) end,
         on_comments=function() self:comments(book.title,require("esjzone.adapters.esj.routes").detail(book.book_id)) end,
-        on_actions=function() self:detailActions(book) end,
+        on_actions=function() self:detailActions(book,view) end,
         on_summary=function()
             local TextViewer=require("ui/widget/textviewer")
-            UIManager:show(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
+            self:showWindow(TextViewer:new{title=book.title,text=(book.summary or "暂无简介").."\n\n"..(book.canonical_url or "")})
         end}
-    UIManager:show(view)
-    if show_covers and book.cover_url and not view.cover_path then
-        self:loadCovers({book},view,function() view:setCover((covers:cached(book,true))) end)
+    -- Also when the stored cover could not be shown (the slot fell back to the jacket).
+    view.on_load_covers=function()
+        if not (view.cover_path and view.cover_slot and view.cover_slot:isLoaded()) then
+            self:loadCovers({book},view,function() view:setCover(covers:token(book)) end)
+        end
     end
+    if not self:showWindow(view) then return nil end
+    view:queueCovers()
     return view
+end
+function Screens:toggleFavorite(book,view)
+    if not self:canWriteFavorite() then
+        return self:info("网站收藏写回尚未完成真站验证，当前仅显示只读状态。")
+    end
+    local account=self.app:account()
+    if not account or account.auth_state=="EXPIRED" or book.is_favorite==nil then
+        return self:info("无法确认当前收藏状态，请先登录或刷新详情。")
+    end
+    if view and view._favorite_busy then return end
+    if view then view._favorite_busy=true end
+    return self:favorite(book,book.is_favorite~=true,view)
 end
 function Screens:continueLocal(book)
     local store=self.app:accountStore()
     if store then
-        local publications=store:get("publications/index",{}) or {}
-        local progress=store:get("progress/"..book.book_id)
+        local Packaging=require("esjzone.domain.packaging")
+        local Epub=require("esjzone.infra.epub")
+        local publications,pe=store:listPublications(book.book_id)
+        if pe then return self:error(pe) end
+        publications=publications or {}
+        local progress,pge=store:getProgress(book.book_id)
+        if pge then return self:error(pge) end
         local chosen
-        for _,pub in ipairs(publications) do
-            if pub.book_id==book.book_id then
-                chosen=chosen or pub
-                if progress and pub.revision==progress.publication_revision then chosen=pub; break end
+        if progress and progress.chapter_key then
+            chosen=Packaging.choosePublication(publications,progress.chapter_key,{
+                preferred_rend_id=progress.rend_id,
+                preferred_revision=progress.publication_revision,
+                exists=Epub.exists,
+            })
+            if chosen then
+                -- Resume without forcing chapter_index so native saved XPointer (same rendition) or
+                -- verified same-content migration (updated/recovered rendition) preserves exact breakpoint.
+                local ok,e=self.plugin:readerPort():open(chosen,{user_initiated=true})
+                if not ok then self:error(e) end
+                return
+            end
+            -- Saved breakpoint exists, but that chapter is not in any active local EPUB (e.g. it
+            -- was removed or its slice vanished). Never silently fall back to chapter 1 and overwrite
+            -- the preserved breakpoint: open the saved catalog chapter or ask the user to pick.
+            for _,entry in ipairs(book.entries or {}) do
+                if entry.kind=="chapter" and entry.chapter_key==progress.chapter_key then
+                    return self:read(book,{entry},false,{preferred_rend_id=progress.rend_id,
+                        preferred_revision=progress.publication_revision})
+                end
+            end
+            return self:info("上次阅读的章节已不在离线书库中，请从目录选择章节。")
+        end
+        -- No saved progress (or saved chapter not in local files): resolve the first readable catalog
+        -- chapter so a newly downloaded multi-slice book starts at slice 1 rather than the newest slice.
+        for _,entry in ipairs(book.entries or {}) do
+            if entry.kind=="chapter" then
+                local pub,idx=Packaging.choosePublication(publications,entry.chapter_key,{exists=Epub.exists})
+                if pub then
+                    local ok,e=self.plugin:readerPort():open(pub,{user_initiated=true,
+                        chapter_index=#(pub.entries or {})>1 and idx or nil})
+                    if not ok then self:error(e) end
+                    return
+                end
+                return self:read(book,{entry},true)
             end
         end
-        if chosen then
-            local ok,e=self.plugin:readerPort():open(chosen,{user_initiated=true})
-            if not ok then self:error(e) end
-            return
+        -- Local-only book without cached catalog entries: prefer earliest slice / oldest active EPUB.
+        for i=#publications,1,-1 do
+            local pub=publications[i]
+            if pub.book_id==book.book_id and Epub.exists(pub.epub_path) then
+                local ok,e=self.plugin:readerPort():open(pub,{user_initiated=true})
+                if not ok then self:error(e) end
+                return
+            end
         end
     end
     for _,entry in ipairs(book.entries or {}) do if entry.kind=="chapter" then return self:read(book,{entry},true) end end
     self:error{code="NOT_FOUND",message="暂无可读章节"}
 end
-function Screens:detailActions(book)
-    self:menu(book.title,{
-        {text="刷新目录与详情",callback=function() self:detail(book,nil,true) end},
+function Screens:pickVolume(book,vols,resolved)
+    local Packaging=require("esjzone.domain.packaging")
+    local list=vols
+    if not resolved then
+        local store=self.app:accountStore()
+        local pubs,pe
+        if store then
+            pubs,pe=store:listPublications(book.book_id)
+            if pe then return self:error(pe) end
+        end
+        list=Packaging.resolveVolumeTargets(pubs or {},vols or {})
+    end
+    local downloaded=self:downloadedKeys(book.book_id)
+    local items={}
+    for _,vol in ipairs(list or {}) do
+        local done=0
+        for _,entry in ipairs(vol.entries) do if downloaded[entry.chapter_key] then done=done+1 end end
+        items[#items+1]={
+            text=vol.volume_title,
+            value=done.."/"..#vol.entries.." 章",
+            callback=function()
+                self:confirmDownload(book,vol.entries,{pub_kind="offline_volume",volume_key=vol.volume_key,
+                    volume_title=vol.volume_title,pinned=true,label="按卷下载 · "..vol.volume_title})
+            end,
+        }
+    end
+    self:menu("按卷下载",items,{caption=book.title})
+end
+function Screens:updateDownloaded(book)
+    local Packaging=require("esjzone.domain.packaging")
+    local store=self.app:accountStore()
+    local pubs,pe
+    if store then
+        pubs,pe=store:listPublications(book.book_id)
+        if pe then return self:error(pe) end
+    end
+    pubs=pubs or {}
+    local has_volumes=false
+    for _,pub in ipairs(pubs) do
+        if pub.kind=="offline_volume" and pub.volume_key then has_volumes=true; break end
+    end
+    if has_volumes then
+        local vols=Packaging.volumes(book.entries)
+        -- Resolve safe volume_keys against downloaded families (bijective overlap for matched
+        -- families; distinct unoccupied keys for unmatched/ambiguous volumes so splits never collide).
+        local all_targets=Packaging.resolveVolumeTargets(pubs,vols)
+        local targets={}
+        for _,t in ipairs(all_targets) do if t.matched then targets[#targets+1]=t end end
+        if #targets==1 then
+            local vol=targets[1]
+            return self:download(book,vol.entries,{pub_kind="offline_volume",volume_key=vol.volume_key,
+                volume_title=vol.volume_title,pinned=true,refresh=false})
+        elseif #targets>1 then
+            return self:pickVolume(book,targets,true)
+        elseif #all_targets>1 then
+            -- Ambiguous or unrelated catalog reorganization: show picker with safe unoccupied keys.
+            return self:pickVolume(book,all_targets,true)
+        end
+    end
+    self:download(book,book.entries,{pub_kind="offline_book",pinned=true,refresh=true})
+end
+function Screens:bookCacheInfo(book)
+    local store=self.app:accountStore()
+    local pubs=store and store:listPublications(book.book_id) or {}
+    local archived_pubs=(store and store.listArchivedPublications and store:listArchivedPublications(book.book_id)) or {}
+    local Epub=require("esjzone.infra.epub")
+    local total_bytes,chapters,active_count,archived_count=0,0,0,0
+    local seen,seen_paths={},{}
+    local function add_size(pub)
+        local p=pub and pub.epub_path
+        if p and not seen_paths[p] and Epub.exists(p) then
+            seen_paths[p]=true
+            local f=io.open(p,"rb")
+            if f then total_bytes=total_bytes+(f:seek("end") or 0); f:close() end
+        end
+    end
+    for _,pub in ipairs(pubs) do
+        active_count=active_count+1
+        add_size(pub)
+        for _,e in ipairs(pub.entries or {}) do
+            if not seen[e.chapter_key] then seen[e.chapter_key]=true; chapters=chapters+1 end
+        end
+    end
+    for _,pub in ipairs(archived_pubs) do
+        archived_count=archived_count+1
+        add_size(pub)
+    end
+    local mb=string.format("%.2f MiB",total_bytes/(1024*1024))
+    local rows={
+        {text="已下载章节",value=tostring(chapters).." 章"},
+        {text="活跃离线文件",value=tostring(active_count).." 个"},
+        {text="已归档旧版本",value=tostring(archived_count).." 个"},
+        {text="本地 EPUB 占用",value=mb},
+        {text="目录修订",value=book.catalog_revision and book.catalog_revision:sub(1,12) or "—"},
+    }
+    return self:menu("缓存与版本信息",rows,{caption=book.title})
+end
+function Screens:detailActions(book,detail_view)
+    local menu_view
+    local items={
         {section=true,text="同步"},
         {text="从网站进度继续",callback=function() self:continueRemote(book) end},
-        {text="阅读进度",callback=function() self:syncStatus(book) end},
-        {section=true,text="下载"},
-        {text="下载整本 EPUB",callback=function() self:download(book,book.entries) end},
-        {text="更新已下载内容",callback=function() self:download(book,book.entries,{refresh=true}) end},
-        {section=true,text="收藏"},
-        {text=book.is_favorite==true and "取消收藏" or "加入收藏",callback=function() self:favorite(book,book.is_favorite~=true) end},
-    })
+        {text="阅读进度与同步",callback=function() self:syncStatus(book) end},
+        {section=true,text="离线内容"},
+        {text="更新已下载内容",callback=function() self:updateDownloaded(book) end},
+        {text="书本缓存与版本信息",callback=function() self:bookCacheInfo(book) end},
+        {section=true,text="详情"},
+        {text="刷新目录与详情",callback=function() self:detail(book,nil,true,{menu_view,detail_view}) end},
+    }
+    menu_view=self:menu(book.title,items,{caption="更多操作"})
+    return menu_view
 end
-function Screens:favorite(book,desired)
+function Screens:favorite(book,desired,detail_view)
     self:task(function()
         local value,e=self.app:run("处理中…",function(c) return c:setFavorite(book.book_id,desired) end)
+        if detail_view then detail_view._favorite_busy=nil end
         if value then
-            -- A deliberate favorite edit refreshes that shelf immediately instead
-            -- of leaving the user's own change hidden for the normal cache period.
+            book.is_favorite=desired
+            -- Update the detail button in place instead of jumping away from the book.
+            if detail_view and not detail_view.closed and detail_view.setFavorite then
+                detail_view:setFavorite(desired,true)
+            end
+            -- Synchronize account-scoped detail & favorites caches so reopening reflects the write.
+            local store=self.app:accountStore()
+            if store and store.getCacheEntry and store.putCacheEntry and self.app.cacheKey then
+                local dk=self.app:cacheKey("detail",book.book_id)
+                local dc=store:getCacheEntry(dk)
+                if dc and type(dc.value)=="table" then
+                    dc.value.is_favorite=desired
+                    store:putCacheEntry(dk,"detail",dc.value,dc.fetched_at or os.time())
+                end
+                local fk=self.app:cacheKey("favorites","nil")
+                local fc=store:getCacheEntry(fk)
+                if fc and type(fc.value)=="table" then
+                    store:putCacheEntry(fk,"favorites",fc.value,0)
+                end
+            end
             local state=self:rootState("favorites")
             if state then state.fetched_at=0 end
-            self:bookList("favorites",nil,nil,nil,true)
+            self:notify(desired and "已加入收藏" or "已取消收藏")
         else self:error(e) end
+    end,function()
+        if detail_view then detail_view._favorite_busy=nil end
     end)
 end
 function Screens:downloadedKeys(book_id)
     local store=self.app:accountStore()
     local keys={}
-    for _,pub in ipairs(store and store:get("publications/index",{}) or {}) do
-        if tostring(pub.book_id)==tostring(book_id) then for _,entry in ipairs(pub.entries or {}) do keys[entry.chapter_key]=true end end
+    for _,pub in ipairs(store and store:listPublications(book_id) or {}) do
+        if tostring(pub.book_id)==tostring(book_id) and not pub.archived then
+            for _,entry in ipairs(pub.entries or {}) do keys[entry.chapter_key]=true end
+        end
     end
     return keys
 end
-function Screens:catalog(book,query)
-    local current=self:localProgress(book)
+-- Catalog (UX_SPEC §3.6): one-row toolbar (正序/倒序, 定位当前, 分卷, 搜目录, 下载) + collapsible
+-- volumes; every toggle/sort/jump repaints only the list viewport.
+function Screens:catalog(book,opts)
+    if type(opts)=="string" then opts={query=opts} end
+    opts=opts or {}
+    -- From the reader, the chapter on screen is "current"; an unverifiable position is none
+    -- (the saved breakpoint may lag behind the page the reader shows).
+    local current
+    if opts.live then current=opts.current_entry else current=self:localProgress(book) end
     local downloaded=self:downloadedKeys(book.book_id)
-    local items={{text=query and ("筛选：“"..query.."” · 点此更换") or "在目录中搜索",bold=true,callback=function()
-        self:input("目录搜索","标题关键词",function(q) self:catalog(book,q~="" and q or nil) end) end}}
-    local volume
+    local reverse=opts.reverse==true
+    local query=opts.query
+    local collapsed={}
+    local chapters,vol_order,vol_stats={},{},{}
+    local current_vol_key
+    local vol_seq,last_raw_id,last_title=0,nil,nil
+    local chapter_vol={}
     for _,entry in ipairs(book.entries or {}) do
-        if entry.kind~="volume" and (not query or (entry.title or ""):find(query,1,true)) then
-            if entry.volume_title and entry.volume_title~="" and entry.volume_title~=volume then
-                volume=entry.volume_title; items[#items+1]={section=true,text=volume}
+        if entry.kind=="volume" then
+            -- Explicit volume separator starts a distinct volume bucket even when titles repeat.
+            vol_seq=vol_seq+1
+            last_raw_id=entry.volume_id or ("__sep_"..vol_seq)
+            last_title=entry.title
+        else
+            chapters[#chapters+1]=entry
+            local vt=(entry.volume_title and entry.volume_title~="") and entry.volume_title or nil
+            local vid
+            if type(entry.volume_id)=="string" and entry.volume_id~="" then
+                vid=entry.volume_id
+            elseif vt then
+                if last_title~=vt or not last_raw_id then
+                    vol_seq=vol_seq+1; last_raw_id="__title_"..vol_seq; last_title=vt
+                end
+                vid=last_raw_id
             end
-            local chapter=entry
-            items[#items+1]={text=chapter.title or "未命名章节",bold=current==chapter,
-                value=current==chapter and "读到这里" or downloaded[chapter.chapter_key] and "已下载" or chapter.kind=="external" and "站外" or nil,
-                callback=chapter.kind=="chapter" and function() self:read(book,{chapter},true) end or nil}
+            chapter_vol[entry]=vid
+            if vid then
+                if not vol_stats[vid] then
+                    vol_stats[vid]={key=vid,title=vt or vid,total=0,done=0}
+                    vol_order[#vol_order+1]=vol_stats[vid]
+                end
+                vol_stats[vid].total=vol_stats[vid].total+1
+                if downloaded[entry.chapter_key] then vol_stats[vid].done=vol_stats[vid].done+1 end
+                if current and entry.chapter_key==current.chapter_key then current_vol_key=vid end
+            end
         end
     end
-    self:menu(book.title,items,{caption="目录",empty_text="没有匹配的章节"})
+    local view,rebuild_rows
+    local current_row_index,vol_row_index
+    local function caption_text()
+        local base="目录 · "..#chapters.." 章 · "..(reverse and "倒序" or "正序")
+        if query and query~="" then return base.." · 筛选“"..query.."”" end
+        return base
+    end
+    local function build_rows()
+        local rows={}
+        current_row_index,vol_row_index=nil,{}
+        local list={}
+        for i=1,#chapters do list[i]=chapters[reverse and (#chapters-i+1) or i] end
+        local seen_vol
+        for _,chapter in ipairs(list) do
+            local match=not query or query=="" or (chapter.title or ""):find(query,1,true)
+            if match then
+                local vid=chapter_vol[chapter]
+                if vid and vid~=seen_vol then
+                    seen_vol=vid
+                    local stat=vol_stats[vid]
+                    local vkey=vid
+                    rows[#rows+1]={section_toggle=true,text=stat and stat.title or vkey,collapsed=collapsed[vkey]==true,
+                        value=stat and (stat.done.."/"..stat.total.." 章") or nil,
+                        callback=function()
+                            collapsed[vkey]=not collapsed[vkey] or nil
+                            rebuild_rows()
+                        end}
+                    if not vol_row_index[vkey] then vol_row_index[vkey]=#rows end
+                end
+                if not (vid and collapsed[vid] and (not query or query=="")) then
+                    local ch=chapter
+                    local is_cur=current~=nil and ch.chapter_key==current.chapter_key
+                    rows[#rows+1]={text=ch.title or "未命名章节",bold=is_cur,
+                        value=is_cur and "读到这里" or downloaded[ch.chapter_key] and "已下载"
+                            or ch.kind=="external" and "站外" or nil,
+                        callback=ch.kind=="chapter" and function() self:read(book,{ch},true) end
+                            or function() self:info("此章节为站外来源，无法在插件内直接阅读或下载。") end}
+                    if is_cur then current_row_index=#rows end
+                end
+            end
+        end
+        return rows
+    end
+    rebuild_rows=function()
+        if not view or view.closed then return end
+        view.rows=build_rows()
+        view:invalidateRows()
+        view:refreshBody()
+        view:setCaption(caption_text())
+    end
+    local toolbar={
+        {key="sort",text=reverse and "倒序" or "正序",callback=function()
+            reverse=not reverse
+            view:setToolbarText("sort",reverse and "倒序" or "正序")
+            view.page=1
+            rebuild_rows()
+        end},
+        {key="locate",text="定位当前",callback=function()
+            if not current then return self:info("还没有这本书的本机阅读记录。") end
+            if current_vol_key and collapsed[current_vol_key] then collapsed[current_vol_key]=nil end
+            if query and query~="" then
+                query=nil
+                view:setToolbarText("search","搜目录")
+            end
+            rebuild_rows()
+            if current_row_index then
+                view:goToIndex(current_row_index,true)
+            else
+                self:info("当前阅读章节不在最新目录中。")
+            end
+        end},
+    }
+    if #vol_order>1 then
+        toolbar[#toolbar+1]={key="volumes",text="分卷 ▾",callback=function()
+            local choices={}
+            for _,stat in ipairs(vol_order) do
+                local vkey=stat.key
+                choices[#choices+1]={text=stat.title.."（"..stat.done.."/"..stat.total.." 章）",callback=function()
+                    collapsed[vkey]=nil
+                    if query and query~="" then query=nil; view:setToolbarText("search","搜目录") end
+                    rebuild_rows()
+                    if vol_row_index[vkey] then view:goToIndex(vol_row_index[vkey],true) end
+                end}
+            end
+            self:choose("跳到分卷",choices)
+        end}
+    end
+    toolbar[#toolbar+1]={key="search",text=(query and query~="") and "清筛选" or "搜目录",callback=function()
+        if query and query~="" then
+            query=nil
+            view:setToolbarText("search","搜目录")
+            view.page=1
+            rebuild_rows()
+            return
+        end
+        self:input("目录搜索","标题关键词",function(q)
+            q=(q or ""):match("^%s*(.-)%s*$")
+            query=q~="" and q or nil
+            view:setToolbarText("search",query and "清筛选" or "搜目录")
+            view.page=1
+            rebuild_rows()
+        end)
+    end}
+    toolbar[#toolbar+1]={key="download",text="下载 ▾",callback=function()
+        self:downloadMenu(book,{current_entry=current,live=opts.live})
+    end}
+    view=require("esjzone.ui.rows"):new{title=book.title,caption=caption_text(),back=true,
+        toolbar=toolbar,rows=build_rows(),empty_text="没有匹配的章节",progress_strip=self:progressStrip()}
+    self:showWindow(view)
+    return view
+end
+-- Unified download confirmation: shows selected, already-downloaded, external (never silently
+-- dropped as "complete"), and packaging mode; enqueues immediately without blocking UI.
+function Screens:confirmDownload(book,raw_entries,options)
+    options=options or {}
+    local downloaded=self:downloadedKeys(book.book_id)
+    local supported,external,already,to_fetch={},{},0,0
+    for _,entry in ipairs(raw_entries or {}) do
+        if entry.kind~="volume" then
+            if entry.kind=="chapter" or entry.kind==nil then
+                supported[#supported+1]=entry
+                if downloaded[entry.chapter_key] and not options.refresh then already=already+1
+                else to_fetch=to_fetch+1 end
+            else
+                external[#external+1]=entry
+            end
+        end
+    end
+    if #supported==0 then
+        if #external>0 then return self:info("所选的 "..#external.." 个章节均为站外来源，无法自动下载。") end
+        return self:error{message="暂无可下载章节"}
+    end
+    local kind=options.pub_kind or "custom_selection"
+    local eff_options={}
+    for k,v in pairs(options) do eff_options[k]=v end
+    -- A selection containing unsupported external chapters must never be registered as a complete
+    -- offline_book / offline_volume family or replace an existing complete family.
+    local downgraded=false
+    if #external>0 and (kind=="offline_book" or kind=="offline_volume") then
+        kind="custom_selection"
+        eff_options.pub_kind="custom_selection"
+        eff_options.volume_key=nil
+        eff_options.volume_title=nil
+        downgraded=true
+    end
+    local mode_label=kind=="offline_volume" and "按卷合包" or kind=="offline_book" and "整本合包"
+        or (#supported==1 and "单章离线" or "选章合包")
+    local lines={
+        (options.label or "确认后台下载").."（"..mode_label.."）",
+        string.format("站内可下载：%d 章（已下载复用 %d 章，需联网 %d 章）",#supported,already,to_fetch),
+    }
+    if #external>0 then
+        if downgraded then
+            lines[#lines+1]=string.format("注意：包含 %d 个站外章节无法自动下载，本次将以选章合包仅保存上述 %d 个站内章节，不会覆盖已有整本或分卷。",
+                #external,#supported)
+        else
+            lines[#lines+1]=string.format("注意：包含 %d 个站外章节无法自动下载，本次将仅下载上述 %d 个站内章节。",
+                #external,#supported)
+        end
+    end
+    lines[#lines+1]="确认后立即加入后台队列，可继续看书。"
+    return self:showWindow(ConfirmBox:new{
+        text=table.concat(lines,"\n"),
+        ok_text="开始后台下载",
+        cancel_text="取消",
+        ok_callback=function()
+            self:download(book,supported,eff_options)
+        end,
+    })
+end
+-- Efficient download presets (UX_SPEC §3.6): current volume, pick volume, next 20/50,
+-- all unread, whole book, start..end chapter range, or manual checkbox selection.
+function Screens:downloadMenu(book,opts)
+    opts=opts or {}
+    local Packaging=require("esjzone.domain.packaging")
+    local current
+    if opts.live then current=opts.current_entry else current=opts.current_entry or self:localProgress(book) end
+    local all_entries={}
+    local start_idx=1
+    for _,entry in ipairs(book.entries or {}) do
+        if entry.kind~="volume" then
+            all_entries[#all_entries+1]=entry
+            if current and entry.chapter_key==current.chapter_key then start_idx=#all_entries end
+        end
+    end
+    if #all_entries==0 then return self:error{message="暂无可下载章节"} end
+    local function slice_from(from,count)
+        local out={}
+        local last=count and math.min(#all_entries,from+count-1) or #all_entries
+        for i=from,last do out[#out+1]=all_entries[i] end
+        return out
+    end
+    local vols=Packaging.volumes(book.entries)
+    local choices={}
+    if #vols>1 then
+        -- Direct shortcut for the volume containing the current chapter (UX_SPEC §3.6).
+        local cur_vol
+        if current then
+            for _,vol in ipairs(vols) do
+                for _,e in ipairs(vol.entries) do
+                    if e.chapter_key==current.chapter_key then cur_vol=vol; break end
+                end
+                if cur_vol then break end
+            end
+        end
+        if cur_vol then
+            choices[#choices+1]={text="下载本卷 · "..cur_vol.volume_title.."（"..#cur_vol.entries.." 章）",callback=function()
+                local store=self.app:accountStore()
+                local pubs,pe
+                if store then pubs,pe=store:listPublications(book.book_id); if pe then return self:error(pe) end end
+                local resolved=Packaging.resolveVolumeTargets(pubs or {},vols)
+                local target=cur_vol
+                for _,rv in ipairs(resolved) do
+                    if rv.raw_volume_id==cur_vol.raw_volume_id and rv.volume_title==cur_vol.volume_title then target=rv; break end
+                end
+                self:confirmDownload(book,target.entries,{pub_kind="offline_volume",volume_key=target.volume_key,
+                    volume_title=target.volume_title,pinned=true,label="下载本卷 · "..target.volume_title})
+            end}
+        end
+        choices[#choices+1]={text="按卷下载（共 "..#vols.." 卷）",callback=function() self:pickVolume(book,vols) end}
+    end
+    -- From the reader without a verified chapter there is no "current" to count from.
+    local remaining=(opts.live and not current) and 0 or #all_entries-start_idx+1
+    if remaining>20 then
+        local next20=slice_from(start_idx,20)
+        choices[#choices+1]={text="从当前章起下载后 20 章",callback=function()
+            self:confirmDownload(book,next20,{pub_kind="custom_selection",pinned=true,label="后 20 章"})
+        end}
+    end
+    if remaining>50 then
+        local next50=slice_from(start_idx,50)
+        choices[#choices+1]={text="从当前章起下载后 50 章",callback=function()
+            self:confirmDownload(book,next50,{pub_kind="custom_selection",pinned=true,label="后 50 章"})
+        end}
+    end
+    local unread=slice_from(start_idx,nil)
+    if #unread>0 and start_idx>1 then
+        choices[#choices+1]={text="下载全部未读（共 "..#unread.." 章）",callback=function()
+            self:confirmDownload(book,unread,{pub_kind="custom_selection",pinned=true,label="全部未读"})
+        end}
+    end
+    choices[#choices+1]={text="下载整本（共 "..#all_entries.." 章）",callback=function()
+        self:confirmDownload(book,all_entries,{pub_kind="offline_book",pinned=true,label="整本下载"})
+    end}
+    choices[#choices+1]={text="选择起止章节（1–"..#all_entries.."）",callback=function()
+        self:input("起止章节","例如 1-50 或 20-80",function(text)
+            local a,b=(text or ""):match("^%s*(%d+)%s*[-~到至]%s*(%d+)%s*$")
+            a,b=tonumber(a),tonumber(b)
+            if not a or not b or a<1 or b<a or b>#all_entries then
+                return self:info("请输入有效的起止章号，例如 1-"..math.min(50,#all_entries))
+            end
+            local range={}
+            for i=a,b do range[#range+1]=all_entries[i] end
+            self:confirmDownload(book,range,{pub_kind="custom_selection",pinned=true,
+                label="第 "..a.."–"..b.." 章"})
+        end)
+    end}
+    choices[#choices+1]={text="手动勾选章节",callback=function() self:pickChapters(book) end}
+    return self:choose("下载章节",choices)
 end
 function Screens:comments(title,path)
     self:task(function()
@@ -742,35 +1717,86 @@ function Screens:comments(title,path)
         self:showComments(title,path,page)
     end)
 end
--- E-ink fonts have no emoji glyphs; drop 4-byte UTF-8 sequences instead of showing boxes.
-local function drop_emoji(text) return (text:gsub("[\240-\244][\128-\191][\128-\191][\128-\191]","")) end
-function Screens:showComments(title,path,page)
+local function comment_author(c) return (c.author and c.author~="") and c.author or "匿名" end
+-- Comments (UX_SPEC §3.8): newest first by default (parsed page order reversed), toggled in place;
+-- a tap shows the full text or replies. Unsupported glyphs are dropped, rare CJK characters kept.
+function Screens:showComments(title,path,page,opts)
+    opts=opts or {}
+    local Util=require("esjzone.domain.util")
+    local items=page.items or {}
+    local newest_first=opts.newest_first~=false
     local view
-    local rows={}
-    for n=#page.items,1,-1 do
-        local current=page.items[n]
-        rows[#rows+1]={text=current.author~="" and current.author or "匿名",bold=true,
-            value=(current.floor~="" and current.floor.."  " or "")..current.time,
-            body=drop_emoji((current.quote and current.quote~="" and ("「"..current.quote.."」\n") or "")..current.text),
-            callback=current.reply_key and function() self:writeComment(title,path,current,view) end or nil}
+    -- Row objects are built once: an order toggle reverses references, so measured comment
+    -- heights (cached per row object) are reused.
+    local base={}
+    for _,current in ipairs(items) do
+        local body=Util.stripUnsupportedGlyphs((current.quote and current.quote~="" and ("「"..current.quote.."」\n") or "")
+            ..(current.text or ""))
+        base[#base+1]={text=comment_author(current),bold=true,
+            value=((current.floor or "")~="" and current.floor.."  " or "")..(current.time or ""),
+            body=body,callback=function() self:commentActions(title,path,current,body,view) end}
     end
-    view=require("esjzone.ui.rows"):new{title=title,caption=#page.items.." 条评论",back=true,rows=rows,
+    local function build()
+        local rows={}
+        if not newest_first then for n=1,#base do rows[n]=base[n] end; return rows end
+        for n=#base,1,-1 do rows[#rows+1]=base[n] end
+        return rows
+    end
+    local function order_text() return newest_first and "最新在前" or "最早在前" end
+    view=require("esjzone.ui.rows"):new{title=title,caption=#items.." 条评论",back=true,rows=build(),
         empty_text="还没有评论",
-        actions={{text="刷新",callback=function() view:close(); self:comments(title,path) end}},
+        actions={{key="order",text=order_text(),alt_text="最早在前",callback=function()
+                newest_first=not newest_first
+                view.rows=build(); view.page=1; view:invalidateRows(); view:refreshBody()
+                view:setActionText("order",order_text())
+            end},
+            {key="refresh",text="刷新",callback=function() view:close(); self:comments(title,path) end}},
         footer={text="写评论",callback=function() self:writeComment(title,path,nil,view) end}}
-    UIManager:show(view)
+    self:showWindow(view)
     return view
 end
+function Screens:commentActions(title,path,comment,body,view)
+    local function full()
+        local TextViewer=require("ui/widget/textviewer")
+        self:showWindow(TextViewer:new{title=comment_author(comment)..((comment.floor or "")~="" and (" · "..comment.floor) or ""),
+            text=body})
+    end
+    if not comment.reply_key then return full() end
+    return self:choose(comment_author(comment),{
+        {text="查看全文",callback=full},
+        {text="回复",callback=function() self:writeComment(title,path,comment,view) end},
+    })
+end
+-- Drafts survive cancel and failed sends (per comment thread and reply target) until a send is
+-- confirmed. An uncertain write keeps the draft and is never resent automatically.
 function Screens:writeComment(title,path,reply_to,view)
-    self:input(reply_to and ("回复 "..reply_to.author) or "写评论","",function(text)
-        if text:match("^%s*$") then return end
+    self.comment_drafts=self.comment_drafts or {}
+    -- Drafts belong to the signed-in account: the same Screens survives logout and login.
+    local account=self.app:account()
+    local owner=account and account.account_key or ""
+    local key=owner.."\0"..tostring(path).."\0"..tostring(reply_to and reply_to.reply_key or "")
+    local function keep(text)
+        if type(text)=="string" and not text:match("^%s*$") then self.comment_drafts[key]=text else self.comment_drafts[key]=nil end
+    end
+    self:input(reply_to and ("回复 "..comment_author(reply_to)) or "写评论","",function(text)
+        keep(text)
+        if not self.comment_drafts[key] then return end
         self:task(function()
             local page,e=self.app:run("发送中…",function(c) return c:postComment(path,text,reply_to and reply_to.reply_key) end)
-            if not page then return self:error(e) end
+            local now=self.app:account()
+            if (now and now.account_key or "")~=owner then return end
+            if not page then
+                if e and e.code=="WRITE_UNCERTAIN" then
+                    return self:info("评论可能已经发送。请先刷新评论确认；草稿已保留，确认未发送后再提交。")
+                end
+                return self:error(e)
+            end
+            self.comment_drafts[key]=nil
             if view then view:close() end
             self:showComments(title,path,page)
+            self:notify("评论已发送")
         end)
-    end,false,nil,false,true)
+    end,false,self.comment_drafts[key],false,true,keep)
 end
 -- Multi-select list: items {text, section?}; on_confirm receives the chosen items.
 function Screens:pickDownloads(books,on_confirm)
@@ -788,6 +1814,12 @@ function Screens:pickDownloads(books,on_confirm)
         groups[#groups+1]={book=book,chapters=chapters}; selected[tostring(book.book_id)]={}
     end
     local view,update
+    -- Selection changes repaint the list viewport and the chrome in place (no shell rebuild).
+    local function apply()
+        update()
+        view:invalidateRows(); view:refreshBody()
+        view:setCaption(view.caption); view:setActionText("select_all",view.actions[1].text); view:setFooter(view.footer)
+    end
     update=function()
         local rows,total,count={ },0,0
         for _,group in ipairs(groups) do
@@ -799,67 +1831,75 @@ function Screens:pickDownloads(books,on_confirm)
                 check=n==#group.chapters and n>0 or n>0 and "partial" or false,expanded=expanded[id],
                 callback=function()
                     for _,chapter in ipairs(group.chapters) do choices[chapter.chapter_key]=n~=#group.chapters or nil end
-                    update(); view:refresh()
+                    apply()
                 end,
-                expand_callback=function() expanded[id]=not expanded[id]; update(); view:refresh() end}
+                expand_callback=function() expanded[id]=not expanded[id]; apply() end}
             if expanded[id] then
                 for _,chapter in ipairs(group.chapters) do
                     local key=chapter.chapter_key
                     rows[#rows+1]={text=chapter.title or key,check=choices[key]==true,indent=true,
-                        callback=function() choices[key]=not choices[key] or nil; update(); view:refresh() end}
+                        callback=function() choices[key]=not choices[key] or nil; apply() end}
                 end
             end
         end
         view.rows=rows; view.caption="已选 "..count.." / "..total.." 章"
-        view.actions={{text=count==total and "取消全选" or "全选",callback=function()
+        view.actions={{key="select_all",text=count==total and "取消全选" or "全选",alt_text="取消全选",callback=function()
             for _,group in ipairs(groups) do
                 for _,chapter in ipairs(group.chapters) do selected[tostring(group.book.book_id)][chapter.chapter_key]=count~=total or nil end
             end
-            update(); view:refresh()
+            apply()
         end}}
         view.footer={text=count>0 and "删除 "..count.." 章" or "请选择要删除的章节",enabled=count>0,callback=function()
             if count>0 then on_confirm(require("esjzone.domain.util").copy(selected),count,view) end
         end}
     end
     view=require("esjzone.ui.rows"):new{title="管理已下载",back=true,rows={},footer={text="请选择章节"}}
-    update(); view:refresh(); UIManager:show(view)
+    update(); view:refresh(); self:showWindow(view)
     return view
 end
+-- Multi-select list: a checkbox tap rebuilds and repaints only its own row, the caption,
+-- the select-all action and the footer button.
 function Screens:pick(title,items,label,on_confirm)
     local selected,count,total={},0,0
     for _,item in ipairs(items) do if not item.section and not item.disabled then total=total+1 end end
-    local view
-    local function update()
-        local rows={}
-        for n,item in ipairs(items) do
-            if item.section then rows[#rows+1]={section=true,text=item.text}
-            elseif item.disabled then rows[#rows+1]={text=item.text,value=item.disabled}
-            else
-                rows[#rows+1]={text=item.text,subtitle=item.subtitle,check=selected[n]==true,callback=function()
-                    selected[n]=not selected[n] or nil
-                    count=count+(selected[n] and 1 or -1)
-                    update(); view:refresh()
-                end}
-            end
-        end
-        local all=count==total
-        view.rows=rows
-        view.caption="已选 "..count.." / "..total
-        view.actions={{text=all and "取消全选" or "全选",callback=function()
-            for n,item in ipairs(items) do if not item.section and not item.disabled then selected[n]=not all or nil end end
-            count=all and 0 or total
-            update(); view:refresh()
-        end}}
-        view.footer={text=count>0 and label(count) or "请选择",enabled=count>0,callback=function()
+    local view,row_for
+    local function footer()
+        return {text=count>0 and label(count) or "请选择",enabled=count>0,callback=function()
             local chosen={}
             for n,item in ipairs(items) do if selected[n] then chosen[#chosen+1]=item end end
             view:close()
             on_confirm(chosen)
         end}
     end
-    view=require("esjzone.ui.rows"):new{title=title,back=true,rows={},footer={text="",callback=function() end}}
-    update(); view:refresh()
-    UIManager:show(view)
+    local function caption() return "已选 "..count.." / "..total end
+    local function all_label() return count==total and total>0 and "取消全选" or "全选" end
+    local function update_chrome()
+        view:setCaption(caption()); view:setActionText("select_all",all_label()); view:setFooter(footer())
+    end
+    row_for=function(n,item)
+        if item.section then return {section=true,text=item.text} end
+        if item.disabled then return {text=item.text,value=item.disabled} end
+        return {text=item.text,subtitle=item.subtitle,check=selected[n]==true,callback=function()
+            selected[n]=not selected[n] or nil
+            count=count+(selected[n] and 1 or -1)
+            view:replaceRow(n,row_for(n,item))
+            update_chrome()
+        end}
+    end
+    local function all_rows()
+        local rows={}
+        for n,item in ipairs(items) do rows[n]=row_for(n,item) end
+        return rows
+    end
+    view=require("esjzone.ui.rows"):new{title=title,back=true,rows=all_rows(),caption=caption(),footer=footer(),
+        actions={{key="select_all",text=all_label(),alt_text="取消全选",callback=function()
+            local all=count==total
+            for n,item in ipairs(items) do if not item.section and not item.disabled then selected[n]=not all or nil end end
+            count=all and 0 or total
+            view.rows=all_rows(); view:invalidateRows(); view:refreshBody()
+            update_chrome()
+        end}}}
+    self:showWindow(view)
     return view
 end
 function Screens:pickChapters(book)
@@ -877,7 +1917,7 @@ function Screens:pickChapters(book)
     self:pick("选择章节",items,function(n) return "下载 "..n.." 章" end,function(chosen)
         local entries={}
         for _,item in ipairs(chosen) do entries[#entries+1]=item.entry end
-        self:download(book,entries)
+        self:confirmDownload(book,entries,{pub_kind="custom_selection",pinned=true,label="手动选章"})
     end)
 end
 -- Reading/download methods are bound by the main composition root.

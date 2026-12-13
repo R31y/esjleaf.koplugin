@@ -23,16 +23,23 @@ local BB=require("ffi/blitbuffer")
 local sample=BB.new(60,90,BB.TYPE_BB8)
 sample:fill(BB.COLOR_BLACK); sample:writePNG(cover_dir.."/repaint.png"); sample:free()
 sample=BB.new(60,90,BB.TYPE_BB8); sample:fill(BB.COLOR_WHITE)
-for n=1,14 do
+for n=1,40 do
     local path=cover_dir.."/synthetic-"..n..".png"
     if not require("libs/libkoreader-lfs").attributes(path) then sample:writePNG(path) end
 end
 sample:free()
 local broken_cover=assert(io.open(cover_dir.."/broken.png","wb"))
 broken_cover:write("invalid image fixture"); broken_cover:close()
+-- Cover slots render through the registered loader (production: SQLite ZSTD blobs). Here the
+-- fixture tokens are PNG paths; renderImageFile is looked up per call so decodes can be counted.
+require("esjzone.ui.kit").setCoverLoader(function(path)
+    local ok, bb = pcall(function() return require("ui/renderimage"):renderImageFile(path, false) end)
+    return ok and bb or nil
+end)
 local tab_taps, filter_taps, toolbar_taps, close_calls = 0, 0, 0, 0
 local long_title = "这是必须显示成两行并在边界内截断的合成中文长书名：勇者与夏日图书馆的八个故事"
-for n = 1, 14 do
+-- More books than the largest grid (Scribe portrait, 5x4) holds on one page.
+for n = 1, 40 do
     books[n] = {
         book_id = "synthetic-" .. n,
         title = n == 1 and long_title or "合成作品 " .. n .. " · 图书馆与旅途",
@@ -276,13 +283,20 @@ view = Library:new{
 -- Keep an invisible native background alive while testing callbacks after close.
 UIManager:show(require("ui/widget/container/widgetcontainer"):new{dimen=Device.screen:getSize():copy()})
 UIManager:show(view)
+-- Each step schedules the next only after it has finished: large-screen paints are slow, and
+-- absolute timers could otherwise run a check before the previous page change settled.
+local shelf_page2, shelf_back, shelf_single, shelf_empty
 later(0.25, function()
     assert(view.__esj_library and view.page == 1, "library did not initialize on page 1")
-    assert(#view:visibleBooks() == 12, "first page must contain twelve books")
+    local per = view.page_size
+    assert(per >= 6 and per < #books and per == view.cols * view.rows, "page size follows the responsive grid")
+    assert(#view:visibleBooks() == per, "first page must be full")
     shot("synthetic-library-page-1")
-    verify_cells(12)
+    verify_cells(per)
     verify_cover_repaint(view,"synthetic-5")
-    verify_batch({"synthetic-1","synthetic-2","synthetic-3","synthetic-4","synthetic-5","synthetic-6","synthetic-7","synthetic-8","synthetic-9","synthetic-10","synthetic-11","synthetic-12"})
+    local expected = {}
+    for n = 1, per do expected[n] = "synthetic-" .. n end
+    verify_batch(expected)
     local caption=assert(find_text(view.cells[1],long_title), "long title caption is missing")
     assert(caption:getVisLineCount() == 2, "long Chinese title is not bounded to two visible lines")
     tap(view.cells[1])
@@ -291,33 +305,42 @@ later(0.25, function()
     tap(view.layout[2][2])
     tap(view.layout[1][1])
     view:onNextPage()
+    later(0.3, shelf_page2)
 end)
-later(0.55, function()
+function shelf_page2()
     assert(#selected == 1 and selected[1] == "synthetic-1", "cover tap selected the wrong book")
     assert(tab_taps == 1 and filter_taps == 1 and toolbar_taps == 1, "native control callback differs")
-    assert(view.page == 2 and #view:visibleBooks() == 2, "last page contains the wrong books")
+    local per = view.page_size
+    local rest = math.min(per, #books - per)
+    assert(view.page == 2 and #view:visibleBooks() == rest, "second page contains the wrong books")
     shot("synthetic-library-page-2")
-    verify_cells(2)
-    verify_batch({"synthetic-13","synthetic-14"})
+    verify_cells(rest)
+    local expected = {}
+    for n = per + 1, per + rest do expected[#expected+1] = "synthetic-" .. n end
+    verify_batch(expected)
     tap(view.cells[2])
-    view:onNextPage()
-    assert(view.page == 2, "next page escaped the last page")
+    for _ = 1, 4 do view:onNextPage() end
+    assert(view.page == view:pageCount(), "next page escaped the last page")
+    while view.page > 2 do view:onPrevPage() end
     view:onPrevPage()
-end)
-later(0.85, function()
-    assert(#selected == 2 and selected[2] == "synthetic-14", "second page tap selected the wrong book")
+    later(0.3, shelf_back)
+end
+function shelf_back()
+    assert(#selected == 2 and selected[2] == "synthetic-" .. (view.page_size + 2), "second page tap selected the wrong book")
     assert(view.page == 1, "previous page failed")
     view:onPrevPage()
     assert(view.page == 1, "previous page escaped the first page")
     view:updateBooks({books[8]})
-end)
-later(1.15, function()
+    later(0.3, shelf_single)
+end
+function shelf_single()
     assert(view.page == 1 and #view:visibleBooks() == 1, "replacement list retained stale page state")
     shot("synthetic-library-single")
     verify_cells(1)
     view:updateBooks({})
-end)
-later(1.45, function()
+    later(0.3, shelf_empty)
+end
+function shelf_empty()
     assert(view.page == 1 and #view:visibleBooks() == 0, "empty shelf has a stale book")
     shot("synthetic-library-empty")
     verify_cells(0)
@@ -334,6 +357,6 @@ later(1.45, function()
         assert(close_calls == 1, "stale callback repeated close notification")
         test_details()
     end)
-end)
+end
 UIManager:run()
 assert(completed,"synthetic native UI assertions did not complete")

@@ -20,6 +20,12 @@ jobs:
           echo "eb000740888b8aedbb16c8442d23c3b1a247b93a1af951ae47fb07157891bdc1  $RUNNER_TEMP/weread.zip" | sha256sum -c -
           unzip -q "$RUNNER_TEMP/weread.zip" -d "$RUNNER_TEMP/weread"
           echo "WEREAD_DIR=$RUNNER_TEMP/weread/weread.koplugin-c82e23cbb6440409916b856bd2998a583cd4e083" >> "$GITHUB_ENV"
+      - name: Native C/FFI acceleration and LPeg parity
+        run: bash scripts/test-koreader.sh native-infra
+      - name: Persistent worker bus, Keep-Alive/gzip, and lifecycle
+        run: bash scripts/test-koreader.sh worker-bus
+      - name: Single-writer SQLite storage
+        run: bash scripts/test-koreader.sh sqlite-storage
       - name: Real PluginLoader, ReaderUI and subprocess tests
         run: bash scripts/test-koreader.sh
       - name: Native chapter navigation and preload regression
@@ -28,6 +34,14 @@ jobs:
         run: bash scripts/test-koreader.sh cache-management
       - name: Native cover verification and incremental repaint
         run: bash scripts/test-koreader.sh covers
+      - name: UI foundation (persistent chrome, one-page lists, in-place selection, dither policy)
+        run: bash scripts/test-koreader.sh ui-foundation
+      - name: Browsing screens (shelf, continue card, menus, refresh, filters, discovery, search)
+        run: bash scripts/test-koreader.sh ui-browse
+      - name: Detail, catalog toolbar, download presets, non-blocking WorkerBus background download
+        run: bash scripts/test-koreader.sh ui-detail-download
+      - name: Comments, settings & storage, reader integration
+        run: bash scripts/test-koreader.sh ui-comments-settings
       - name: Native library and book detail with synthetic covers at two screen sizes
         run: bash scripts/test-library.sh
       - name: Real plugin chain against the synthetic local site
