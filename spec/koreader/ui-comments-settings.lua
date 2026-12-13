@@ -163,6 +163,34 @@ do
     for _, b in ipairs(shelf:visibleBooks()) do if b.book_id == first then kept = true end end
     assert(kept, "a density change lost the shelf position")
     shelf:close(); paint()
+    -- An anchor on the trailing short screen of a list with more website pages stays visible.
+    local Library = require("esjzone.ui.library")
+    local probe = Library:new{title = "书架", books = {}}
+    local per = probe.page_size; probe:free()
+    local long = {}
+    for i = 1, 3 * per + 2 do long[i] = {book_id = "t" .. i, title = "书 " .. i} end
+    local tail = Library:new{title = "书架", books = long, on_next = function() end, anchor = "t" .. (3 * per + 2)}
+    UIManager:show(tail); paint()
+    local last_seen = false
+    for _, b in ipairs(tail:visibleBooks()) do if b.book_id == "t" .. (3 * per + 2) then last_seen = true end end
+    assert(last_seen, "an anchor on the trailing short screen was clamped away")
+    tail:close(); paint()
+    -- With a download running, the strip is part of the first layout: a shelf saved with the
+    -- strip on page 2 reopens on the same books.
+    local plugin_before = screens.plugin
+    screens.plugin = {downloadSummary = function() return {text = "下载中 · 测试 1/5 章"} end}
+    shelf = assert(screens:libraryView{tab = "local", books = sample, state_key = "strip-test", restore_state = true,
+        fetched_at = os.time()}); paint()
+    assert(shelf.progress_strip, "the shelf opened without the running download strip")
+    shelf:goToPage(2); paint()
+    local strip_first = shelf:visibleBooks()[1].book_id
+    shelf:close(); paint()
+    shelf = assert(screens:libraryView{tab = "local", books = {}, state_key = "strip-test", restore_state = true}); paint()
+    kept = false
+    for _, b in ipairs(shelf:visibleBooks()) do if b.book_id == strip_first then kept = true end end
+    assert(kept, "the download strip moved the restored shelf position")
+    shelf:close(); paint()
+    screens.plugin = plugin_before
     assert(global:setPreferences({grid_density = "standard"}))
     assert(sizes.compact > sizes.standard and sizes.standard > sizes.comfortable,
         string.format("density does not change the grid: %d %d %d", sizes.compact, sizes.standard, sizes.comfortable))

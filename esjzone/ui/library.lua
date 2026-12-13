@@ -143,7 +143,15 @@ function Library:renderBody(width, height)
     self.lead_widget = nil
     local cols, rows, caption_h = self:_grid(height)
     -- Reopened lists (local shelf refresh) start on the page of the book that was shown first.
-    if self.anchor then self.page = self:_pageOf(self.anchor) or self.page; self.anchor = nil end
+    if self.anchor then
+        local page = self:_pageOf(self.anchor)
+        if page then
+            self.page = page
+            -- The anchor on a trailing short screen stays reachable until more books arrive.
+            if page > self:pageCount() then self._keep_partial = true end
+        end
+        self.anchor = nil
+    end
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     local visible = self:visibleBooks()
     local lead = self.lead and self.page == 1 and self:_lead(width) or nil

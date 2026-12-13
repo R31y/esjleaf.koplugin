@@ -221,6 +221,25 @@ for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do
     local u = assert(parse(upper_a, "92"))
     assert(#u.entries == 2 and u.entries[2].volume_id == nil, "upper-case link: " .. #u.entries .. " " .. tostring(u.entries[2] and u.entries[2].volume_title))
 end
+-- Upper-case HREF / DETAILS / SUMMARY parse the same in both parsers.
+local upper_attrs = [[<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">
+<DETAILS><SUMMARY>第一卷</SUMMARY><A HREF="/forum/93/1.html">X</A><A HREF="/forum/93/2.html">Y</A></DETAILS></div></body></html>]]
+local lu, du = assert(LpegExtract.detail(upper_attrs, "93")), assert(Pages.detailDom(upper_attrs, "93"))
+assert(#lu.entries == 2 and #du.entries == 2, "upper-case HREF entries: " .. #lu.entries .. " / " .. #du.entries)
+for i = 1, 2 do
+    assert(du.entries[i].chapter_key == "/forum/93/" .. i .. ".html" and du.entries[i].kind == "chapter",
+        "upper-case HREF key: " .. tostring(du.entries[i].chapter_key))
+    assert(lu.entries[i].chapter_key == du.entries[i].chapter_key and du.entries[i].volume_title == "第一卷"
+        and lu.entries[i].volume_title == du.entries[i].volume_title, "upper-case SUMMARY title: " .. tostring(du.entries[i].volume_title))
+end
+-- DOM: chapters inside a nested link still count before a following heading.
+local nested_a = [[<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">
+<a href="/forum/94/1.html">a<A href="/forum/94/2.html">b</A></a><a href="/forum/94/3.html">c</a>
+<p class="non">卷二</p><a href="/forum/94/4.html">d</a></div></body></html>]]
+local dn = assert(Pages.detailDom(nested_a, "94"))
+assert(#dn.entries == 4, "nested link entries")
+for i = 1, 3 do assert(dn.entries[i].volume_id == nil, "a chapter before the heading got its volume: " .. i) end
+assert(dn.entries[4].volume_title == "卷二", "the chapter after the heading lost its volume")
 -- With <details> present, p.non rows are sub-headings inside a volume and are ignored.
 local mixed_html = heading_html:gsub('<div id="chapterList">', '<div id="chapterList"><details><summary>卷</summary><a href="/forum/90/9.html">x</a></details>')
 for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do

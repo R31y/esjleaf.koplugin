@@ -373,6 +373,8 @@ function Screens:libraryView(options)
     local Library=require("esjzone.ui.library")
     local view
     options.density=options.density or self:preferences().grid_density
+    -- The download strip is part of the first layout, so a restored anchor is resolved with it.
+    if options.progress_strip==nil then options.progress_strip=self:progressStrip() end
     local state=options.restore_state and options.state_key and self:rootState(options.state_key)
     if state and state.fetched_at and os.time()-state.fetched_at<CACHE_MAX_AGE then
         options.books,options.page,options.on_next,options.total_books=state.books,state.page,state.on_next,state.total_books
