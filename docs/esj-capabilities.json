@@ -1,39 +1,33 @@
 {
   "schema_version": 1,
   "origin": "https://www.esjzone.cc",
-  "recorded_at": "2026-10-27",
-  "source": "esjzone-koreader-plan/PROTOCOL.md and research/authenticated-summary.json; inherited research, not current-device acceptance",
+  "recorded_at": "2026-12-13",
+  "source": "esjzone/adapters/esj/capabilities.lua (runtime gate) and docs/protocol.md (live checks)",
   "history_read": "yes",
-  "history_write": "unknown",
+  "history_write": "visit_chapter",
   "remote_precision": "chapter",
   "paragraph_progress_api": "unknown",
-  "chapter_fetch_side_effect": "unknown",
-  "anonymous_fetch": "unknown",
-  "favorite_write": "source_only",
-  "password_chapter": "source_only",
+  "chapter_fetch_side_effect": "accepted",
+  "anonymous_fetch": "no",
+  "favorite_write": "unknown",
+  "password_chapter": "yes",
   "history_pagination": "unknown",
   "session_context_bound": true,
-  "live_experiments": {
-    "E01": "NOT_RUN_IN_THIS_IMPLEMENTATION_SESSION",
-    "E02": "BLOCKED_CREDENTIALS_AND_DEDICATED_TEST_BOOK_REQUIRED",
-    "E03": "NOT_RUN",
-    "E04": "NOT_RUN",
-    "E05": "BLOCKED_CREDENTIALS_AND_DEDICATED_TEST_BOOK_REQUIRED",
-    "E06": "NOT_RUN",
-    "E07": "NOT_RUN_LIVE",
-    "E08": "NOT_RUN_LIVE",
-    "E09": "BLOCKED_INDEPENDENT_BROWSER_CONFIRMATION_REQUIRED",
-    "E10": "NOT_RUN_NO_MUTATION_PERFORMED"
+  "live_checks": {
+    "2026-10-27": "signed-in chapter visit sets 最後觀看 (history_write); anonymous novel pages redirect to the forum",
+    "2026-12-13_tls": "PC KOReader runtime: /my/login HTTP 200 with peer verification; wrong.host.badssl.com rejected",
+    "2026-12-13_transport": "plugin HTTP/1.1 pool: Keep-Alive reuse on requests 2-3; gzip 3.1-3.4x",
+    "2026-12-13_signed_in_read": "plugin Client: login, favorites, history, home, detail PASS; no chapter visits, no writes"
   },
-  "kindle_http_tls": "NOT_RUN_DEVICE_UNAVAILABLE",
-  "pc_koreader_http_tls": "PASS_2026_10_27_ANONYMOUS_LOGIN_HTTP200_AND_WRONG_HOST_TLS_VERIFY_FAILED",
-  "kindle_bidirectional_sync": "NOT_RUN_DEVICE_UNAVAILABLE",
+  "not_verified": [
+    "favorite_write (toggle favorite on the website)",
+    "E05/E09/E10 write experiments with a dedicated test book",
+    "Kindle device TLS, sync and resource use"
+  ],
   "runtime_gate": {
-    "real_history_write_enabled": false,
+    "real_history_write_enabled": true,
     "real_favorite_write_enabled": false,
-    "authenticated_background_chapter_fetch_enabled": false,
-    "anonymous_chapter_fetch_implemented": true,
-    "anonymous_history_safety_live_verified": false,
+    "authenticated_background_chapter_fetch_enabled": true,
     "paragraph_sync_claimed": false
   },
   "mock_results_are_not_live_evidence": true

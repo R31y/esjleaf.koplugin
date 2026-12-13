@@ -1529,12 +1529,21 @@ end
 -- Books with an active publication, split into pinned offline downloads and online preloads.
 function AccountDB:publicationHoldings()
     local rows, err = self.db:queryAll(
-        [[SELECT pinned, COUNT(DISTINCT book_id) FROM publications
-          WHERE active_rend_id IS NOT NULL GROUP BY pinned;]], {})
+        [[SELECT p.pinned, p.book_id, r.epub_path FROM publications p
+          JOIN publication_renditions r ON r.rend_id = p.active_rend_id
+          WHERE r.archived = 0;]], {})
     if not rows then return nil, err end
-    local out = {pinned_books = 0, preload_books = 0}
+    local out = {pinned_books = 0, preload_books = 0, pinned_paths = {}, preload_paths = {}}
+    local seen = {{}, {}}
     for _, r in ipairs(rows) do
-        if tonumber(r[1]) == 1 then out.pinned_books = r[2] else out.preload_books = r[2] end
+        local pinned = tonumber(r[1]) == 1
+        local books = seen[pinned and 1 or 2]
+        if not books[r[2]] then
+            books[r[2]] = true
+            if pinned then out.pinned_books = out.pinned_books + 1 else out.preload_books = out.preload_books + 1 end
+        end
+        local list = pinned and out.pinned_paths or out.preload_paths
+        list[#list + 1] = r[3]
     end
     return out
 end

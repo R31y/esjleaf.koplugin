@@ -105,7 +105,9 @@ end
 function Library:_grid(height)
     local cols = T.gridColumns(Screen)
     local caption_h = self.hide_meta and K.px(42) or K.px(58)
-    local min_cell = caption_h + K.px(10) + K.px(96)
+    -- Grid density preference: the smallest cover a row may hold.
+    local min_cover = self.density == "compact" and 80 or self.density == "comfortable" and 124 or 96
+    local min_cell = caption_h + K.px(10) + K.px(min_cover)
     local rows = math.max(2, math.min(4, math.floor((height - K.px(8)) / min_cell)))
     self.cols, self.rows, self.page_size = cols, rows, cols * rows
     return cols, rows, caption_h

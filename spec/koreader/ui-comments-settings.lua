@@ -132,8 +132,51 @@ do
     local view = assert(screens:more()); paint()
     local sections = {}
     for _, row in ipairs(view.rows) do if row.section then sections[#sections+1] = row.text end end
-    assert(table.concat(sections, ",") == "阅读,显示,账号,存储", "我的 sections: " .. table.concat(sections, ","))
-    assert(view.rows[3].text == "用本机进度覆盖网站", "the reading group changed order")
+    assert(table.concat(sections, ",") == "账号,阅读与同步,下载与存储,外观与诊断", "我的 sections: " .. table.concat(sections, ","))
+    local function my_row(v, text) for _, r in ipairs(v.rows) do if r.text == text then return r end end end
+    for _, r in ipairs(view.rows) do assert(r.text ~= "用本机进度覆盖网站", "overwrite is still a direct button on 我的") end
+    -- Preload is a choice of 关闭 / 前后 1 章 / 前后 2 章; the choice is saved.
+    my_row(view, "预加载章节").callback(); paint()
+    local sheet = top_view()
+    assert(table.concat(texts(sheet), ",") == "关闭,✓ 前后各 1 章,前后各 2 章", "preload sheet: " .. table.concat(texts(sheet), ","))
+    sheet.buttons[3][1].callback(); paint()
+    assert(global:getPreferences().preload == 2 and my_row(screens.library, "预加载章节").value == "前后 2 章", "preload not saved")
+    -- Grid density changes how many shelf rows fit.
+    local Library = require("esjzone.ui.library")
+    local sizes = {}
+    for _, d in ipairs({"compact", "standard", "comfortable"}) do
+        local lib = Library:new{title = "书架", books = {}, density = d}
+        sizes[d] = lib.page_size; lib:free()
+    end
+    assert(sizes.compact >= sizes.standard and sizes.standard >= sizes.comfortable and sizes.compact > sizes.comfortable,
+        string.format("density does not change the grid: %d %d %d", sizes.compact, sizes.standard, sizes.comfortable))
+    my_row(screens.library, "书架网格").callback(); paint()
+    top_view().buttons[3][1].callback(); paint()
+    assert(global:getPreferences().grid_density == "comfortable", "grid density not saved")
+    -- Sync page: the overwrite names its scope and runs only after confirmation.
+    local overwrites = 0
+    screens.plugin = {overwriteLocalProgress = function() overwrites = overwrites + 1 end, flushPending = function() end}
+    assert(account:saveProgress({book_id = "41", chapter_key = "/forum/41/1.html", local_seq = 1, updated_at = os.time()}))
+    my_row(screens.library, "阅读进度同步").callback(); paint()
+    local sync = top_view()
+    local over = my_row(sync, "用本机进度覆盖网站")
+    assert(over and over.value == "1 本", "overwrite scope: " .. tostring(over and over.value))
+    over.callback(); paint()
+    local box = top_view()
+    assert(box.text and box.text:find("1 本作品", 1, true) and overwrites == 0, "overwrite ran without confirmation")
+    UIManager:close(box); box.ok_callback(); paint()
+    assert(overwrites == 1, "confirmed overwrite did not run")
+    sync:close(); paint()
+    -- Diagnostics: versions shown; the export carries no account data.
+    my_row(screens.library, "关于与诊断").callback(); paint()
+    local diag = top_view()
+    assert(my_row(diag, "KOReader").value ~= "unknown", "KOReader version missing")
+    my_row(diag, "导出诊断信息").callback(); paint()
+    UIManager:close(top_view()); paint()
+    local fh = assert(io.open(data_root .. "/diagnostics.json", "rb")); local exported = fh:read("*a"); fh:close()
+    assert(exported:find("koreader_version", 1, true) and not exported:find("acct", 1, true), "diagnostics export content")
+    diag:close(); paint()
+    screens.plugin = nil
     screens:exit(); paint(); screens.exiting = false
 
     assert(global:putCoverBlob({cover_key = "k1", variant = "grid", w = 10, h = 15, bb_type = 1, stride = 10,
@@ -168,6 +211,16 @@ do
     for _, keep in ipairs({"b.xhtml.tmp." .. pid .. ".1", "c.xhtml.tmp.0.1", "d.xhtml", "e.xhtml.tmp.999998.1"}) do
         assert(require("libs/libkoreader-lfs").symlinkattributes(dir .. "/" .. keep), "sweep removed " .. keep)
     end
+    -- Offline and preload byte totals come from the active EPUB files.
+    local pin_path = data_root .. "/pinned.epub"
+    fh = assert(io.open(pin_path, "wb")); fh:write(string.rep("x", 3000)); fh:close()
+    assert(account:commitPublication({book_id = "61", revision = "r61", epub_path = pin_path, title = "钉住", book_title = "钉住",
+        author = "A", kind = "offline_book", pinned = true,
+        entries = {{chapter_key = "/forum/61/1.html", title = "一", href = "c1.xhtml", content_revision = "c", spine_index = 1}}}))
+    store_view:close(); paint()
+    store_view = assert(screens:storage()); paint()
+    local held_row = row("本机作品")
+    assert(held_row.subtitle:find("离线下载 1 本 · 3 KiB", 1, true), "offline bytes: " .. tostring(held_row.subtitle))
     store_view:close(); paint()
     print("PASS 我的 grouped; storage clears covers and browse pages, keeps details, sweeps dead-PID temps only")
 end
