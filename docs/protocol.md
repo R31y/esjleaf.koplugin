@@ -47,3 +47,11 @@ python tools/live_probe.py --output .work/live-probe.json
 cd /mnt/e/aigent/esjzone.koplugin
 python3 tools/live_probe.py --tls-runtime /opt/esjzone-dev/koreader-v2026.07.1/lib/koreader --output .work/tls-probe.json
 ```
+
+插件传输层的 HTTP/1.1 Keep-Alive 与 gzip 也可以匿名检查，不需要账号：通过插件自己的 `Http`（`keep_alive=true`、`allow_gzip=true`）对公开页面依次发 3 个 GET，按真实站点的 1.05 秒间隔发送。
+
+```bash
+python3 tools/live_probe.py --transport-runtime /opt/esjzone-dev/koreader-v2026.07.1/lib/koreader --output .work/transport-probe.json
+```
+
+判定：`transport=PASS` 要求 3 个请求都返回 200 且是完整 HTML，第 2、3 个请求复用同一条连接（`reused=true`）。`compression_negotiated` 单独报告网站是否返回了压缩内容（传输层会消化 `Content-Encoding`，因此以线上字节数小于解码后字节数为证据）；网站不压缩时它为 `false`，不影响 `transport` 的结论。`--test-origin` 只接受 `http://127.0.0.1:端口`，用于本地回环自测。
