@@ -1,15 +1,18 @@
 -- One cover fetch as the resident worker runs it (op "fetch_cover"): resolve the URL from the
--- public detail page when unknown, download the image, encode it (CoverCodec) and stage the
+-- detail page when unknown, download the image, encode it (CoverCodec) and stage the
 -- compressed bytes. `http` provides request{} and fetchAsset(); `stage(bytes)` writes the staged
 -- file and returns its path; `pacing` ({retry_until}) is shared by all cover jobs of the worker, so
 -- an HTTP 429 from the site holds every anonymous detail lookup until its Retry-After passes.
+-- `lookup_http`, when given, reads the detail page with the signed-in session: ESJ Zone serves
+-- book details only to signed-in readers, and shelves (favorites, history) carry no cover URLs.
+-- The image itself is always fetched anonymously through `http`.
 -- Returns a small receipt for Covers:commit().
 local CoverCodec = require("esjzone.infra.cover_codec")
 local Hash = require("esjzone.infra.hash")
 
 local CoverJob = {}
 
-function CoverJob.run(http, payload, stage, pacing, now)
+function CoverJob.run(http, payload, stage, pacing, now, lookup_http)
     pacing, now = pacing or {}, now or os.time
     local url = payload.url
     if url == nil then
@@ -21,7 +24,7 @@ function CoverJob.run(http, payload, stage, pacing, now)
         local Pages = require("esjzone.adapters.esj.parsers.pages")
         local path = Routes.detail(tostring(payload.book_id or ""))
         if not path then return nil, {code = "COVER_METADATA", message = "COVER_METADATA", retryable = false} end
-        local res, err = http:request{path = path, method = "GET", anonymous = true}
+        local res, err = (lookup_http or http):request{path = path, method = "GET", anonymous = lookup_http == nil}
         if not res then
             if type(err) == "table" and err.code == "RATE_LIMITED" then
                 pacing.retry_until = math.max(pacing.retry_until or 0, now() + math.max(1, tonumber(err.retry_after) or 60))

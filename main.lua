@@ -61,6 +61,12 @@ function ESJ:coverService()
     if not shared_covers then
         local Covers=require("esjzone.services.covers")
         shared_covers=Covers.new{store=shared_app.store,bus=shared_bus,http=shared_app.client and shared_app.client.http,
+            -- Shelves carry no cover URLs and ESJ Zone shows book details only when signed in.
+            ensure_session=function()
+                local snap=shared_app.client:snapshot()
+                local key=snap.account and snap.account.account_key
+                if key then shared_bus:ensureSession(key,snap.generation,snap.jar) end
+            end,
             schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end,
             unschedule=function(fn) UIManager:unschedule(fn) end}
         require("esjzone.ui.kit").setCoverLoader(function(token) return shared_covers:image(token) end)
@@ -160,7 +166,9 @@ function ESJ:downloadSummary()
 end
 function ESJ:onAccountChanged()
     local snap=self.app.client:snapshot()
-    if shared_bus then shared_bus:onSessionChanged(snap.generation or 0, snap.jar or {}) end
+    if shared_bus then
+        shared_bus:ensureSession(snap.account and snap.account.account_key,snap.generation or 0,snap.jar or {})
+    end
     if shared_downloads then shared_downloads:onAccountChanged() end
     broadcast_strip(nil)
 end
