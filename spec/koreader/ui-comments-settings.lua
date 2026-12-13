@@ -192,6 +192,13 @@ do
         result = {{items = {{book_id = "r1", title = "恢复后的收藏"}}, fetched_at = os.time()}}
         shelf.notice.callback(); paint()
         assert(s2.library == shelf and #shelf.books == 1 and shelf.notice == nil, code .. ": retry did not fill the shelf")
+        -- A retry that succeeds with an empty shelf shows the normal empty text, not the failure.
+        shelf:setNotice{text = "x", callback = function() s2:refreshShelf("favorites", shelf) end}
+        shelf.empty_title = "暂时无法加载书架"
+        result = {{items = {}, fetched_at = os.time()}}
+        shelf.notice.callback(); paint()
+        assert(#shelf.books == 0 and shelf.empty_title == "还没有收藏", code .. ": empty retry kept the failure text: "
+            .. tostring(shelf.empty_title))
         s2:exit(); paint()
     end
     print("PASS a shelf without cache opens offline / with an expired login and recovers on retry")

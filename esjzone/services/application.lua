@@ -86,6 +86,10 @@ function App:run(label,operation,options)
             if renewed and renewed.account_key==expected then
                 self.client.generation=session_generation
                 value,err=operation(self.client)
+            elseif self.client.account and self.client.account.account_key==expected then
+                -- A rejected renewal leaves the same, now expired, account: no new session began,
+                -- so the caller must see AUTH_REQUIRED rather than a generation-change cancellation.
+                self.client.generation=session_generation
             end
         end
         return {value=value,error=err,session=self.client:snapshot()}

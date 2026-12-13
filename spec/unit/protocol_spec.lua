@@ -375,4 +375,26 @@ return function(t)
         local _,e=client:postComment("/forum/99/7.html","一次")
         t.eq(e.code,"WRITE_UNCERTAIN"); t.eq(posts,1)
     end)
+    t.test("A rejected automatic renewal reports AUTH_REQUIRED, not a cancellation",function()
+        local App=require("esjzone.services.application")
+        local logins=0
+        local http=Http.new{transport=function(o)
+            if o.url:match("/inc/mem_login.php$") then logins=logins+1; return {status=200,body='{"status":400}',headers={}} end
+            return {status=200,body=o.body and "<JinJing>synthetic-token</JinJing>" or "login",headers={}}
+        end}
+        local client=Client.new{http=http}
+        client.account={account_key="acct-a",auth_state="AUTHENTICATED"}
+        local kv={}
+        local session_store={get=function(_,k,d) return kv[k] or d end,put=function(_,k,v) kv[k]=v; return true end,
+            remove=function(_,k) kv[k]=nil; return true end}
+        local app=App.new{root=".work/app-renew",store=session_store,client=client,
+            worker={run=function(_,fn) return fn() end,cancel=function() end}}
+        local store=MemoryStore.new()
+        app.accountStore=function() return store end
+        app.credentials=function() return {email="a@x.invalid",password="changed-elsewhere",account_key="acct-a"} end
+        app.commitSession=function() return true end
+        local value,e=app:cached("favorites","nil",function(c) c:_expire(); return nil,{code="AUTH_REQUIRED",message="expired"} end)
+        t.eq(value,nil); t.eq(logins,1); t.eq(e and e.code,"AUTH_REQUIRED")
+        t.eq(client.account and client.account.account_key,"acct-a")
+    end)
 end

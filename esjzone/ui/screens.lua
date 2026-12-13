@@ -586,7 +586,7 @@ function Screens:storage()
             end},
             {section=true,text="离线内容"},
             {text="本机作品",subtitle=held and ("离线下载 "..held.pinned_books.." 本 · 在线预加载 "..held.preload_books.." 本") or nil,
-                value=held and "管理 ›" or (store and "无法读取" or "未登录"),
+                value=held and "管理" or (store and "无法读取" or "未登录"),
                 callback=store and function()
                     if not self.localLibrary then return end
                     if view and not view.closed then view:close() end
@@ -712,6 +712,12 @@ function Screens:books(title,page,on_next,options)
         -- (no old record survives to shadow a newer one), and pagination restarts from its
         -- cursor. The reader keeps the first visible book if it is still listed, else page 1.
         local anchor=options.refresh and (target:visibleBooks()[1] or {}).book_id or nil
+        -- A shelf built after a failed first load gets its normal empty-state text back.
+        if (options.empty_title and target.empty_title~=options.empty_title)
+            or (options.empty_text and target.empty_text~=options.empty_text) then
+            target.empty_title,target.empty_text=options.empty_title,options.empty_text
+            cleared=true
+        end
         if options.refresh then target:setNotice(nil) end
         target.on_next,target.fetched_at,target.total_books=options.on_next,options.fetched_at,options.total_books
         target.extended=options.extended
