@@ -203,6 +203,17 @@ for i, want in ipairs(expect) do
             string.format("heading volume %d: %s / %s", i, tostring(got.volume_id), tostring(got.volume_title)))
     end
 end
+-- Nested headings keep the outer one in both parsers; an upper-case CLASS attribute counts.
+local nested_html = [[<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">
+<p class="non">A<p class="non">B</p></p><a href="/forum/91/1.html">x</a>
+<P CLASS="non">C</P><a href="/forum/91/2.html">y</a></div></body></html>]]
+local lp_n = assert(LpegExtract.detail(nested_html, "91"))
+local dom_n = assert(Pages.detailDom(nested_html, "91"))
+for i = 1, 2 do
+    assert(lp_n.entries[i].volume_title == dom_n.entries[i].volume_title and lp_n.entries[i].volume_id == dom_n.entries[i].volume_id,
+        string.format("nested/upper-case heading %d: %s vs %s", i, tostring(lp_n.entries[i].volume_title), tostring(dom_n.entries[i].volume_title)))
+end
+assert(dom_n.entries[2].volume_title == "C", "upper-case CLASS heading: " .. tostring(dom_n.entries[2].volume_title))
 -- With <details> present, p.non rows are sub-headings inside a volume and are ignored.
 local mixed_html = heading_html:gsub('<div id="chapterList">', '<div id="chapterList"><details><summary>卷</summary><a href="/forum/90/9.html">x</a></details>')
 for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do

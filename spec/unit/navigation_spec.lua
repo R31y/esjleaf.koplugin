@@ -65,8 +65,9 @@ return function(t)
                 p.guardContext=function() return true end
                 p.syncService=function() end
                 p:schedulePreload(); table.remove(timers,1)()
-                t.eq(#prepared,count*2)
-                if count==3 then t.eq(table.concat(prepared,","),"6,4,7,3,8,2") end
+                -- At most two chapters in each direction; an older stored 3 acts as 2.
+                t.eq(#prepared,math.min(count,2)*2)
+                if count==3 then t.eq(table.concat(prepared,","),"6,4,7,3") end
             end)
         end
     end)
@@ -84,7 +85,7 @@ return function(t)
                 p.guardContext=function() return true end
                 p.syncService=function() end
                 p:schedulePreload(); table.remove(timers,1)()
-                t.eq(runs,code=="AUTH_REQUIRED" and 1 or 6,code)
+                t.eq(runs,code=="AUTH_REQUIRED" and 1 or 4,code)
             end)
         end
     end)

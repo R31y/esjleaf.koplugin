@@ -233,15 +233,22 @@ function P.detailDom(source,id)
         local headings,count={},0
         local function walk(node)
             for _,child in ipairs(node.nodes or {}) do
-                if child.name=="a" then
+                local name=(child.name or ""):lower()
+                if name=="a" then
                     if emitted[child] then count=count+1 end
                 else
-                    local cls=" "..((child.attributes and child.attributes.class) or ""):gsub("%s+"," ").." "
-                    if child.name=="p" and cls:find(" non ",1,true) and #child:select("a")==0 then
-                        local text=H.text(child)
-                        if text~="" then headings[#headings+1]={title=text,at=count} end
-                    end
+                    local class=""
+                    for k,v in pairs(child.attributes or {}) do if type(k)=="string" and k:lower()=="class" then class=v end end
+                    local is_heading=name=="p" and (" "..tostring(class):gsub("%s+"," ").." "):find(" non ",1,true)
+                        and #child:select("a")==0
+                    local at=count
                     walk(child)
+                    -- Recorded when the element ends, like the LPeg extractor: nested headings keep
+                    -- the outer (later) one.
+                    if is_heading then
+                        local text=H.text(child)
+                        if text~="" then headings[#headings+1]={title=text,at=at} end
+                    end
                 end
             end
         end

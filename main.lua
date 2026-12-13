@@ -402,7 +402,8 @@ function ESJ:schedulePreload()
         self.preload_timer=nil
         if self.suspended or self.preloaded or not (self.ui and self.ui.document) then return end
         local context=self:readingContext(); if not context then return end
-        local count=tonumber(self.screens:preferences().preload) or 1
+        -- 0, 1 or 2 chapters in each direction (older stored values above 2 act as 2).
+        local count=math.max(0,math.min(2,tonumber(self.screens:preferences().preload) or 1))
         local pending,bounds={},{context.last,context.first}
         for _=1,count do
             for direction,step in ipairs({1,-1}) do
@@ -1000,8 +1001,9 @@ function ESJ:rememberSyncStatus(result,e,id)
             {account_key=account and account.account_key,generation=snapshot.generation,retry_at=os.time()+60} or nil
     end
 end
-function ESJ:overwriteLocalProgress(book_id) return self:flushPending(true,true,book_id) end
-function ESJ:flushPending(explicit,overwrite_local,book_id)
+function ESJ:overwriteLocalProgress(book_id,on_done) return self:flushPending(true,true,book_id,on_done) end
+-- on_done runs after the sends finished (or failed), never when nothing was sent.
+function ESJ:flushPending(explicit,overwrite_local,book_id,on_done)
     if self.suspended then return end
     if self.sync_flushing then if explicit then self.screens:info("正在同步，请稍候") end; return end
     local snapshot=self.app.client:snapshot()
@@ -1078,7 +1080,7 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
             if still_pending then self:rememberSyncStatus({state=still_pending}) end
             if explicit then self.screens:info(still_pending and "已尝试写入，但网站记录尚未更新；本机进度已保留，可再次点击重试。"
                 or overwrite_local and "已用本机进度覆盖网站" or "同步完成") end
-        end,function() self.sync_flushing=nil end)
+        end,function() self.sync_flushing=nil; if on_done then on_done() end end)
     end)
 end
 function ESJ:resumeCovers()

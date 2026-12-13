@@ -540,23 +540,31 @@ end
 -- Reading-progress sync (UX_SPEC §3.9): pending records, a manual send, and the overwrite of the
 -- website by local positions behind a confirmation that names its scope.
 function Screens:syncCenter()
-    local view
-    local function rows()
+    local view,rows
+    local account=self.app:account()
+    local owner=account and account.account_key
+    -- Called when a send finishes: redraw only if this page is still open for the same account.
+    local function refresh()
+        local now=self.app:account()
+        if view and not view.closed and (now and now.account_key)==owner then
+            view.rows=rows(); view:invalidateRows(); view:refreshBody()
+        end
+    end
+    rows=function()
         local store=self.app:accountStore()
         if not store then
             return {{text="登录后才能同步阅读进度",callback=function() self:login() end}}
         end
         local outbox=store.listOutboxBookIds and store:listOutboxBookIds()
         local progress=store.listProgressBookIds and store:listProgressBookIds()
-        local pubs=store.listPublicationBookIds and store:listPublicationBookIds()
+        -- The overwrite writes only books with a local reading position (ESJ:flushPending reads
+        -- getProgress for each candidate); downloads that were never read are not counted.
         local scope
-        if outbox and progress and pubs then
+        if progress then
             local seen,n={},0
-            for _,list in ipairs({outbox,progress,pubs}) do
-                for _,id in ipairs(list) do
-                    id=tostring(id)
-                    if id:match("^%d+$") and not seen[id] then seen[id]=true; n=n+1 end
-                end
+            for _,id in ipairs(progress) do
+                id=tostring(id)
+                if id:match("^%d+$") and not seen[id] then seen[id]=true; n=n+1 end
             end
             scope=n
         end
@@ -564,8 +572,7 @@ function Screens:syncCenter()
             {section=true,text="状态"},
             {text="待同步",value=outbox and (#outbox.." 本") or "无法读取"},
             {text="立即发送待同步记录",callback=outbox and #outbox>0 and function()
-                if self.plugin and self.plugin.flushPending then self.plugin:flushPending(true) end
-                if view and not view.closed then view.rows=rows(); view:invalidateRows(); view:refreshBody() end
+                if self.plugin and self.plugin.flushPending then self.plugin:flushPending(true,false,nil,refresh) end
             end or nil},
             {section=true,text="覆盖网站"},
             {key="sync_progress",text="用本机进度覆盖网站",subtitle="网站上较新的阅读位置会被替换",
@@ -573,7 +580,7 @@ function Screens:syncCenter()
                 self:showWindow(ConfirmBox:new{
                     text="把本机 "..scope.." 本作品的阅读位置写到网站？\n网站的「最後觀看」会改为本机的章节，网站上较新的位置会被替换。",
                     ok_text="覆盖网站",ok_callback=function()
-                        if self.plugin and self.plugin.overwriteLocalProgress then self.plugin:overwriteLocalProgress() end
+                        if self.plugin and self.plugin.overwriteLocalProgress then self.plugin:overwriteLocalProgress(nil,refresh) end
                     end})
             end or nil},
         }
@@ -602,8 +609,9 @@ function Screens:diagnostics()
         local path=self.app.root.."/diagnostics.json"
         local f=io.open(path,"wb")
         if not f then return self:error{code="DISK_FULL",message="无法写入诊断文件"} end
-        local ok=f:write(Codec.encode(summary)); f:close()
-        if not ok then return self:error{code="DISK_FULL",message="无法写入诊断文件"} end
+        local wrote=f:write(Codec.encode(summary))
+        local closed=f:close()
+        if not wrote or not closed then return self:error{code="DISK_FULL",message="无法写入诊断文件"} end
         self:info("诊断信息已保存到：\n"..path.."\n不含账号、Cookie、书名或阅读记录。")
     end
     view=require("esjzone.ui.rows"):new{title="关于与诊断",back=true,rows={
@@ -635,12 +643,8 @@ function Screens:storage()
         local g=global.storageStats and global:storageStats()
         local a=store and store.browseCacheStats and store:browseCacheStats()
         local held=store and store.publicationHoldings and store:publicationHoldings()
-        -- Sizes come from the files themselves (the registration does not store them).
-        local function bytes_of(paths)
-            local lfs=require("libs/libkoreader-lfs")
-            local total=0
-            for _,path in ipairs(paths or {}) do total=total+(lfs.attributes(path,"size") or 0) end
-            return total
+        local function size_of(kind)
+            return format_bytes(held[kind.."_bytes"])..((held[kind.."_unknown"] or 0)>0 and "+" or "")
         end
         local cover_value=g and (g.cover_count.." 张 · "..format_bytes(g.cover_bytes)) or "无法读取"
         local browse_value
@@ -691,8 +695,8 @@ function Screens:storage()
                 end)
             end},
             {section=true,text="离线内容"},
-            {text="本机作品",subtitle=held and ("离线下载 "..held.pinned_books.." 本 · "..format_bytes(bytes_of(held.pinned_paths))
-                    .."　在线预加载 "..held.preload_books.." 本 · "..format_bytes(bytes_of(held.preload_paths))) or nil,
+            {text="本机作品",subtitle=held and ("离线下载 "..held.pinned_books.." 本 · "..size_of("pinned")
+                    .."　在线预加载 "..held.preload_books.." 本 · "..size_of("preload")) or nil,
                 value=held and "管理" or (store and "无法读取" or "未登录"),
                 callback=store and function()
                     if not self.localLibrary then return end

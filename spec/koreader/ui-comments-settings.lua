@@ -141,24 +141,45 @@ do
     assert(table.concat(texts(sheet), ",") == "关闭,✓ 前后各 1 章,前后各 2 章", "preload sheet: " .. table.concat(texts(sheet), ","))
     sheet.buttons[3][1].callback(); paint()
     assert(global:getPreferences().preload == 2 and my_row(screens.library, "预加载章节").value == "前后 2 章", "preload not saved")
-    -- Grid density changes how many shelf rows fit.
-    local Library = require("esjzone.ui.library")
+    -- Grid density changes the real shelf root (tabs, navigation, notice strip) at every size.
     local sizes = {}
+    local sample = {}
+    for i = 1, 60 do sample[i] = {book_id = "d" .. i, title = "书 " .. i} end
     for _, d in ipairs({"compact", "standard", "comfortable"}) do
-        local lib = Library:new{title = "书架", books = {}, density = d}
-        sizes[d] = lib.page_size; lib:free()
+        assert(global:setPreferences({grid_density = d}))
+        local shelf = assert(screens:libraryView{tab = "local", books = sample, notice = {text = "离线快照"}}); paint()
+        sizes[d] = shelf.page_size
+        shelf:close(); paint()
     end
-    assert(sizes.compact >= sizes.standard and sizes.standard >= sizes.comfortable and sizes.compact > sizes.comfortable,
+    assert(global:setPreferences({grid_density = "standard"}))
+    assert(sizes.compact > sizes.standard and sizes.standard > sizes.comfortable,
         string.format("density does not change the grid: %d %d %d", sizes.compact, sizes.standard, sizes.comfortable))
+    screens:more(); paint()
     my_row(screens.library, "书架网格").callback(); paint()
     top_view().buttons[3][1].callback(); paint()
     assert(global:getPreferences().grid_density == "comfortable", "grid density not saved")
     -- Sync page: the overwrite names its scope and runs only after confirmation.
     local overwrites = 0
     screens.plugin = {overwriteLocalProgress = function() overwrites = overwrites + 1 end, flushPending = function() end}
+    -- No local position: nothing to overwrite.
+    my_row(screens.library, "阅读进度同步").callback(); paint()
+    assert(my_row(top_view(), "用本机进度覆盖网站").callback == nil, "overwrite offered without any local position")
+    top_view():close(); paint()
+    -- One read book plus an unread download: the scope counts only the read one.
     assert(account:saveProgress({book_id = "41", chapter_key = "/forum/41/1.html", local_seq = 1, updated_at = os.time()}))
+    local unread = data_root .. "/unread.epub"
+    local uf = assert(io.open(unread, "wb")); uf:write("x"); uf:close()
+    assert(account:commitPublication({book_id = "42", revision = "r42", epub_path = unread, title = "未读", book_title = "未读",
+        author = "A", kind = "offline_book",
+        entries = {{chapter_key = "/forum/42/1.html", title = "一", href = "c1.xhtml", content_revision = "c", spine_index = 1}}}))
+    assert(account:saveOutbox({book_id = "41", event_id = "e1", chapter_key = "/forum/41/1.html", local_seq = 1}))
+    -- The pending count is redrawn when a send finishes.
+    screens.plugin.flushPending = function(_, _, _, _, on_done) assert(account:clearOutbox("41")); on_done() end
     my_row(screens.library, "阅读进度同步").callback(); paint()
     local sync = top_view()
+    assert(my_row(sync, "待同步").value == "1 本", "pending count")
+    my_row(sync, "立即发送待同步记录").callback(); paint()
+    assert(my_row(sync, "待同步").value == "0 本", "pending count not refreshed after the send")
     local over = my_row(sync, "用本机进度覆盖网站")
     assert(over and over.value == "1 本", "overwrite scope: " .. tostring(over and over.value))
     over.callback(); paint()
@@ -220,7 +241,7 @@ do
     store_view:close(); paint()
     store_view = assert(screens:storage()); paint()
     local held_row = row("本机作品")
-    assert(held_row.subtitle:find("离线下载 1 本 · 3 KiB", 1, true), "offline bytes: " .. tostring(held_row.subtitle))
+    assert(held_row.subtitle:find("离线下载 2 本 · 3 KiB", 1, true), "offline bytes: " .. tostring(held_row.subtitle))
     store_view:close(); paint()
     print("PASS 我的 grouped; storage clears covers and browse pages, keeps details, sweeps dead-PID temps only")
 end

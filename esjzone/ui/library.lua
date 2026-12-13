@@ -103,7 +103,9 @@ end
 -- least 96 logical px. Every page holds the same number of books: the continue card on page 1
 -- shrinks that page's cells instead of moving books between pages.
 function Library:_grid(height)
-    local cols = T.gridColumns(Screen)
+    -- Density also changes the column count, so it is visible when the rows that fit tie.
+    local cols = T.gridColumns(Screen) + (self.density == "compact" and 1 or self.density == "comfortable" and -1 or 0)
+    cols = math.max(2, cols)
     local caption_h = self.hide_meta and K.px(42) or K.px(58)
     -- Grid density preference: the smallest cover a row may hold.
     local min_cover = self.density == "compact" and 80 or self.density == "comfortable" and 124 or 96
