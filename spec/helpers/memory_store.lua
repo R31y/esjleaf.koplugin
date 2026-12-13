@@ -615,6 +615,7 @@ function M:touchCoverBlobs(keys)
     self.writes = (self.writes or 0) + 1
     return true
 end
+function M:clearCoverBlobs() self.cover_blobs = {}; return true end
 function M:deleteCoverBlob(key)
     if self.cover_blobs then self.cover_blobs[key] = nil end
     return true

@@ -116,7 +116,13 @@ do
     top_view():setInputText("回复草稿"); top_view().button_table:getButtonById("close").callback(); paint()
     screens:writeComment("第 1 章", "/forum/1/1.html", nil, nil); paint()
     assert(top_view():getInputText() == "", "a reply draft leaked into the thread draft")
+    top_view():setInputText("甲的草稿"); top_view().button_table:getButtonById("close").callback(); paint()
+    local own_account = app.account
+    app.account = function() return {account_key = "acct-other", auth_state = "AUTHENTICATED"} end
+    screens:writeComment("第 1 章", "/forum/1/1.html", nil, nil); paint()
+    assert(top_view():getInputText() == "", "a draft leaked to another account")
     UIManager:close(top_view()); paint()
+    app.account = own_account
     print("PASS comments: newest first, CJK Ext-B kept, emoji dropped, order in place, full text/reply, drafts")
 end
 
@@ -182,7 +188,7 @@ do
     assert(ok_p, host)
     Dispatcher.registerAction = orig_register
     for _, name in ipairs({"esjzone_open", "esjzone_prev_chapter", "esjzone_next_chapter", "esjzone_catalog",
-        "esjzone_back_to_detail", "esjzone_chapter_comments"}) do
+        "esjzone_back_to_detail", "esjzone_chapter_comments", "esjzone_download", "esjzone_back_to_shelf"}) do
         assert(registered[name] and host["on" .. registered[name].event], "action or handler missing: " .. name)
     end
     host:hookReader()
@@ -200,6 +206,35 @@ do
     host.screens.info = function() infos = infos + 1 end
     assert(host:openNeighbor(1) == true and toasts[#toasts] == "已是最后一章" and infos == 0, "last chapter notice")
     assert(host:openNeighbor(-1) == true and toasts[#toasts] == "已是第一章" and infos == 0, "first chapter notice")
+    host.screens:exit(); paint()
+    -- × over the reader, then a reader action: the catalog opens and marks the chapter on screen,
+    -- not the saved breakpoint that lags behind it.
+    -- More than 20 chapters, so "from the current chapter" presets would be offered if allowed.
+    local live = {}
+    for i = 1, 25 do live[i] = {kind = "chapter", chapter_key = "/forum/5/" .. i .. ".html", title = "第 " .. i .. " 章"} end
+    live[2].title = "二"
+    host.readingContext = function() return {book = {book_id = "5", title = "五", entries = live},
+        publication = {entries = live}, first = 1, last = 25} end
+    host.screens.localProgress = function() return live[1] end
+    host.currentIndex = function() return 2 end
+    assert(host.screens.exiting, "fixture: × must lock the Screens")
+    host:onESJCatalog(); paint()
+    local cat = top_view()
+    assert(cat.rows and host.screens:hasOpenWindows(), "a reader action after × did not open the catalog")
+    local marked
+    for _, r in ipairs(cat.rows) do if r.value == "读到这里" then marked = r.text end end
+    assert(marked == "二", "catalog marked the saved breakpoint, not the chapter on screen: " .. tostring(marked))
+    -- Closing the document (a switch to another EPUB) closes this host's windows.
+    host:onCloseDocument(); paint()
+    assert(not host.screens:hasOpenWindows(), "closing the document left the reader catalog open")
+    -- Unverifiable position in a multi-chapter EPUB: no "from current" presets; comments refuse.
+    host.currentIndex = function() return nil end
+    host:onESJDownload(); paint()
+    local sheet = top_view()
+    for _, label in ipairs(texts(sheet)) do assert(not label:find("当前章", 1, true), "unverified position offered " .. label) end
+    UIManager:close(sheet); paint()
+    host:onESJChapterComments()
+    assert(toasts[#toasts] == "无法确定当前章节，请从目录选择", "comments used an unverified chapter")
     host.screens:exit(); paint()
     print("PASS reader: Dispatcher actions, file-manager entry untouched, non-modal first/last notices")
 end

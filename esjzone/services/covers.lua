@@ -119,6 +119,8 @@ function Covers:clearAll()
     if not ok then return nil, e end
     self._mem, self._mem_bytes, self._touched, self._corrupt, self._failed = {}, 0, {}, {}, {}
     self._known = {}
+    -- Receipts of fetches submitted before the clear are discarded (their staged file removed).
+    self._clear_gen = (self._clear_gen or 0) + 1
     return true
 end
 
@@ -492,6 +494,7 @@ function Covers:_submit(book, target)
     self._jobs[id] = token
     self._in_flight = self._in_flight + 1
     local sync, done = true, false
+    local clear_gen = self._clear_gen or 0
     local function remember(value)
         local now_urls = self:urls()
         if now_urls and now_urls[id] ~= url_before then return true end
@@ -523,7 +526,9 @@ function Covers:_submit(book, target)
             if not remember(false) then failed = true end
         else
             if result.cover_url ~= url and not remember(result.cover_url) then failed = true end
-            if self:commit(result, self:_pinned()) then committed_key = result.cover_key else failed = true end
+            if clear_gen ~= (self._clear_gen or 0) then
+                if type(result.path) == "string" then os.remove(result.path) end
+            elseif self:commit(result, self:_pinned()) then committed_key = result.cover_key else failed = true end
         end
         -- Attempts belong to the page and URL that asked.
         local current = self._target

@@ -88,7 +88,7 @@ return function(t)
                     if after_request then after_request() end
                     return value,e
                 end}
-            local plugin=setmetatable({app=app,ui={},screens={task=function(_,fn,done) fn(); if done then done(true) end end,error=function() notices=notices+1 end,info=function() end},
+            local plugin=setmetatable({app=app,ui={},screens={dismissOverlays=function() end,task=function(_,fn,done) fn(); if done then done(true) end end,error=function() notices=notices+1 end,info=function() end},
                 port={observe=function(_,_,event) events[#events+1]=event end}}, {__index=ESJ})
             plugin.syncService=function() return sync end
             plugin.services=function()

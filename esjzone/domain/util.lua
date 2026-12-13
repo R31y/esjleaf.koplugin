@@ -20,12 +20,12 @@ function M.safeKey(value)
         and not value:find("[^%w_/%-]") and not value:find("//", 1, true)
         and value:sub(1,1) ~= "/" and value:sub(-1) ~= "/"
 end
--- E-ink fonts have no emoji glyphs: drop plane-1 symbols (U+1xxxx), planes 4-16 and the
--- invisible emoji joiners/selectors, but keep planes 2-3 (CJK Extension B-H) so rare Chinese
--- characters in comments are never deleted.
+-- E-ink fonts have no emoji glyphs: drop the emoji/symbol blocks U+1F000-U+1FAFF, planes 4-16
+-- and the invisible emoji joiners/selectors. Every other character is kept, including the rest of
+-- plane 1 (Kana Supplement) and planes 2-3 (CJK Extension B-H); malformed bytes are left as is.
 function M.stripUnsupportedGlyphs(text)
     if type(text) ~= "string" then return "" end
-    text = text:gsub("\240[\144-\159][\128-\191][\128-\191]", "")
+    text = text:gsub("\240\159[\128-\171][\128-\191]", "")
     text = text:gsub("[\241-\244][\128-\191][\128-\191][\128-\191]", "")
     text = text:gsub("\239\184[\142\143]", ""):gsub("\226\128\141", ""):gsub("\226\131\163", "")
     return text

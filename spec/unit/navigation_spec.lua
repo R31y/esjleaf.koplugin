@@ -42,7 +42,7 @@ return function(t)
     t.test("Repeated end-of-book input waits for the active chapter request to finish",function()
         with_plugin(function(ESJ,timers)
             local calls,finish=0,nil
-            local p=setmetatable({screens={read=function(_,_,_,_,options) calls=calls+1; finish=options.on_complete end}},{__index=ESJ})
+            local p=setmetatable({screens={reactivate=function() end,read=function(_,_,_,_,options) calls=calls+1; finish=options.on_complete end}},{__index=ESJ})
             p.readingContext=function() return {book={entries={{kind="chapter"},{kind="chapter"}}},last=1} end
             t.ok(p:openNeighbor(1,true)); t.ok(p:openNeighbor(1,true)); t.eq(calls,1)
             t.eq(#timers,0); finish()
@@ -93,7 +93,7 @@ return function(t)
     t.test("Backward chapter boundary requests the previous end instead of its saved position",function()
         with_plugin(function(ESJ)
             local options
-            local p=setmetatable({screens={read=function(_,_,_,_,value) options=value end}}, {__index=ESJ})
+            local p=setmetatable({screens={reactivate=function() end,read=function(_,_,_,_,value) options=value end}}, {__index=ESJ})
             p.readingContext=function() return {book={entries={{kind="chapter"},{kind="chapter"}}},first=2} end
             p.currentIndex=function() return 2 end
             p:openNeighbor(-1,true); t.eq(options.start_at_end,true)

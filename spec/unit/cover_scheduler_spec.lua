@@ -50,6 +50,22 @@ return function(t)
         end
         return out
     end
+    t.test("A receipt submitted before clearAll is discarded and its staged file removed",function()
+        local bus=fake_bus()
+        local store=MemoryStore.new()
+        local covers=Covers.new{store=store,bus=bus}
+        covers:schedule(books(1),nil,function() end,"a")
+        t.eq(bus.submitted,1)
+        assert(covers:clearAll())
+        local job=bus:find("1")
+        local cb=job.cb
+        local staged
+        job.cb=function(result,err) staged=result and result.path; return cb(result,err) end
+        bus:complete("1",true)
+        t.eq(next(store.cover_blobs or {}),nil,"a pre-clear receipt recreated a cover")
+        t.ok(staged and not fs.attributes(staged),"the discarded receipt's staged file was kept")
+        t.eq(covers:token({book_id="1",cover_url="https://covers.invalid/1.png"}),nil)
+    end)
     t.test("Stored covers are not scheduled again",function()
         local bus=fake_bus()
         local covers=Covers.new{store=MemoryStore.new(),bus=bus}

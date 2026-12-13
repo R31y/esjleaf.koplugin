@@ -26,7 +26,7 @@ AccountDB.STORE_METHODS = {
     saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
     applyLibraryRemoval = true, commitJobStep = true,
     getSearchHistory = true, setSearchHistory = true, getCacheEntry = true, putCacheEntry = true,
-    getCachedCatalogRevision = true, browseCacheStats = true, clearBrowseCache = true,
+    getCachedCatalogRevision = true, browseCacheStats = true, clearBrowseCache = true, publicationHoldings = true,
 }
 
 local SCHEMA_SQL = [[
@@ -1525,6 +1525,18 @@ function AccountDB:browseCacheStats()
         "SELECT COUNT(*), COALESCE(SUM(byte_size), 0) FROM page_cache WHERE kind <> 'detail';", {})
     if err then return nil, err end
     return {count = row and row[1] or 0, bytes = row and row[2] or 0}
+end
+-- Books with an active publication, split into pinned offline downloads and online preloads.
+function AccountDB:publicationHoldings()
+    local rows, err = self.db:queryAll(
+        [[SELECT pinned, COUNT(DISTINCT book_id) FROM publications
+          WHERE active_rend_id IS NOT NULL GROUP BY pinned;]], {})
+    if not rows then return nil, err end
+    local out = {pinned_books = 0, preload_books = 0}
+    for _, r in ipairs(rows) do
+        if tonumber(r[1]) == 1 then out.pinned_books = r[2] else out.preload_books = r[2] end
+    end
+    return out
 end
 function AccountDB:clearBrowseCache()
     return self.db:run("DELETE FROM page_cache WHERE kind <> 'detail';")

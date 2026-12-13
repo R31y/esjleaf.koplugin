@@ -201,14 +201,25 @@ function ESJ:onDispatcherRegisterActions()
     Dispatcher:registerAction("esjzone_prev_chapter",{category="none",event="ESJPrevChapter",title="ESJReader：上一章",reader=true})
     Dispatcher:registerAction("esjzone_next_chapter",{category="none",event="ESJNextChapter",title="ESJReader：下一章",reader=true})
     Dispatcher:registerAction("esjzone_catalog",{category="none",event="ESJCatalog",title="ESJReader：目录",reader=true})
+    Dispatcher:registerAction("esjzone_download",{category="none",event="ESJDownload",title="ESJReader：下载章节",reader=true})
     Dispatcher:registerAction("esjzone_back_to_detail",{category="none",event="ESJBackToDetail",title="ESJReader：返回作品详情",reader=true})
+    Dispatcher:registerAction("esjzone_back_to_shelf",{category="none",event="ESJBackToShelf",title="ESJReader：返回书架",reader=true})
     Dispatcher:registerAction("esjzone_chapter_comments",{category="none",event="ESJChapterComments",title="ESJReader：本章评论",reader=true,separator=true})
 end
 function ESJ:_withReading(fn)
+    -- An explicit reader action reopens a Screens that an earlier × closed.
+    self.screens:reactivate()
     local context=self.ui and self.ui.document and self:readingContext()
     if not context then self.screens:notify("当前不是 ESJ 作品"); return true end
     fn(context)
     return true
+end
+-- The catalog entry of the chapter on screen; nil when the position cannot be verified in a
+-- multi-chapter EPUB (a saved breakpoint or the last chapter is never substituted).
+function ESJ:liveEntry(context)
+    local idx=self:currentIndex(context)
+    if not idx and context.first and context.first==context.last then idx=context.first end
+    return idx and context.book.entries[idx] or nil
 end
 function ESJ:onESJOpen()
     if not self.screens:hasOpenWindows() then self:launch() end
@@ -216,12 +227,37 @@ function ESJ:onESJOpen()
 end
 function ESJ:onESJPrevChapter() return self:_withReading(function() self:openNeighbor(-1) end) end
 function ESJ:onESJNextChapter() return self:_withReading(function() self:openNeighbor(1) end) end
-function ESJ:onESJCatalog() return self:_withReading(function(context) self.screens:catalog(context.book) end) end
+function ESJ:onESJCatalog()
+    return self:_withReading(function(context)
+        self.screens:catalog(context.book,{live=true,current_entry=self:liveEntry(context)})
+    end)
+end
+function ESJ:onESJDownload()
+    return self:_withReading(function(context)
+        self.screens:downloadMenu(context.book,{live=true,current_entry=self:liveEntry(context)})
+    end)
+end
+function ESJ:onESJBackToShelf()
+    self.screens:reactivate()
+    local ui=self.ui
+    if not (ui and ui.document) then return true end
+    local file=ui.document.file
+    ui:onClose(); ui:showFileManager(file)
+    UIManager:nextTick(function()
+        local FileManager=require("apps/filemanager/filemanager")
+        local host=FileManager.instance and FileManager.instance.esjzone or self
+        host:launch()
+    end)
+    return true
+end
 function ESJ:onESJBackToDetail() return self:_withReading(function() self:backToDetail() end) end
 function ESJ:onESJChapterComments() return self:_withReading(function(context) self:chapterComments(context) end) end
 function ESJ:chapterComments(context)
-    local entry=context.book.entries[self:currentIndex(context) or context.last]
-    if entry and entry.chapter_key then self.screens:comments(entry.title,entry.chapter_key) end
+    local entry=self:liveEntry(context)
+    if not (entry and entry.chapter_key) then
+        return self.screens:notify("无法确定当前章节，请从目录选择")
+    end
+    self.screens:comments(entry.title,entry.chapter_key)
 end
 function ESJ:addToMainMenu(items)
     items.esjzone={text_func=function()
@@ -235,10 +271,9 @@ function ESJ:addToMainMenu(items)
             {text="上一章",callback=function() self:onESJPrevChapter() end},
             {text="下一章",callback=function() self:onESJNextChapter() end},
             {text="目录",callback=function() self:onESJCatalog() end},
-            {text="下载章节",callback=function()
-                self:_withReading(function(context) self.screens:downloadMenu(context.book) end)
-            end},
+            {text="下载章节",callback=function() self:onESJDownload() end},
             {text="本章评论",callback=function() self:onESJChapterComments() end},
+            {text="返回 ESJ 书架",callback=function() self:onESJBackToShelf() end},
         }}
     end
 end
@@ -293,6 +328,9 @@ function ESJ:_jumpInPlace(open_ui, port, chapter_key, user_initiated)
 end
 function ESJ:openNeighbor(step,from_boundary)
     if self.switching then return true end
+    -- A chapter turn is an explicit action: notices and the next chapter must not be swallowed
+    -- because ESJReader was closed with × earlier over this reader.
+    self.screens:reactivate()
     local context=self:readingContext(); if not context then return false end
     local from
     if not from_boundary then
@@ -423,7 +461,7 @@ function ESJ:hookReader()
     end
 end
 function ESJ:launch()
-    self.screens.exiting=false
+    self.screens:reactivate()
     if self.app:account() then
         local q=self:downloadQueue()
         local sum=q:refreshSummary()
@@ -1110,6 +1148,9 @@ function ESJ:onPageUpdate() self:observeReader("PageUpdate"); if self.ui._esj_ho
 function ESJ:onPosUpdate() self:observeReader("PosUpdate"); if self.ui._esj_hooked then self:schedulePreload() end end
 function ESJ:onCloseDocument()
     if self.preload_timer then UIManager:unschedule(self.preload_timer); self.preload_timer=nil end
+    -- Windows this reader host opened (catalog, comments, download menus) belong to the closing
+    -- document; other hosts' windows and the shared download queue are untouched.
+    self.screens:dismissOverlays()
     -- A view uncovered by the closing reader continues its cover queue.
     if shared_covers then shared_covers:wakeSoon() end
     if self.port then self.port:observe(self.ui,"CloseDocument") end

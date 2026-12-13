@@ -91,6 +91,11 @@ function Screens:dismissOverlays()
     end
     self.library=nil
 end
+-- A fresh, explicit user action (launch, a reader menu entry or gesture) reopens this Screens after
+-- exit(); callbacks still pending from the exited session check `exiting` before they run.
+function Screens:reactivate()
+    self.exiting=false
+end
 function Screens:exit()
     if self.exiting then return end
     self.exiting=true
@@ -527,7 +532,7 @@ function Screens:storage()
         local store=self.app:accountStore()
         local g=global.storageStats and global:storageStats()
         local a=store and store.browseCacheStats and store:browseCacheStats()
-        local pubs=store and store.listPublicationBookIds and store:listPublicationBookIds()
+        local held=store and store.publicationHoldings and store:publicationHoldings()
         local cover_value=g and (g.cover_count.." 张 · "..format_bytes(g.cover_bytes)) or "无法读取"
         local browse_value
         if g and (a or not store) then
@@ -559,15 +564,27 @@ function Screens:storage()
                         return true
                     end)
                 end},
-            {text="临时文件",subtitle="已中断的下载与写入留下的残余文件",callback=function()
-                local Epub=require("esjzone.infra.epub")
-                -- The data root holds every account's content and publications.
-                local n,bytes=Epub.sweepStaleTemps(self.app.root,8)
-                self:notify(n>0 and ("已清理 "..n.." 个临时文件（"..format_bytes(bytes).."）") or "没有需要清理的临时文件")
+            {text="临时文件",subtitle="已中断的写入留下的残余文件",callback=function()
+                -- Only the account's content directory (atomic chapter and illustration writes),
+                -- walked in a subprocess so a large library never blocks the UI thread.
+                local content=store and store.root and (store.root.."/content")
+                if not content then return self:notify("没有需要清理的临时文件") end
+                self:task(function()
+                    local result,e=self.app:run("正在清理…",function()
+                        local n,bytes=require("esjzone.infra.epub").sweepStaleTemps(content,6)
+                        return {count=n,bytes=bytes}
+                    end)
+                    if not result then return self:error(e) end
+                    self:notify(result.count>0 and ("已清理 "..result.count.." 个临时文件（"..format_bytes(result.bytes).."）")
+                        or "没有需要清理的临时文件")
+                end)
             end},
             {section=true,text="离线内容"},
-            {text="已下载作品",value=pubs and (#pubs.." 本") or (store and "无法读取" or "未登录"),
+            {text="离线下载",subtitle="按卷、整本与选章下载的作品",
+                value=held and (held.pinned_books.." 本") or (store and "无法读取" or "未登录"),
                 callback=store and function() if self.localLibrary then self:localLibrary() end end or nil},
+            {text="在线预加载",subtitle="在线阅读时自动准备的单章",
+                value=held and (held.preload_books.." 本") or (store and "无法读取" or "未登录")},
             {text="下载任务",callback=store and function() self:jobs() end or nil},
         }
     end
@@ -1365,7 +1382,10 @@ end
 function Screens:catalog(book,opts)
     if type(opts)=="string" then opts={query=opts} end
     opts=opts or {}
-    local current=self:localProgress(book)
+    -- From the reader, the chapter on screen is "current"; an unverifiable position is none
+    -- (the saved breakpoint may lag behind the page the reader shows).
+    local current
+    if opts.live then current=opts.current_entry else current=self:localProgress(book) end
     local downloaded=self:downloadedKeys(book.book_id)
     local reverse=opts.reverse==true
     local query=opts.query
@@ -1508,7 +1528,7 @@ function Screens:catalog(book,opts)
         end)
     end}
     toolbar[#toolbar+1]={key="download",text="下载 ▾",callback=function()
-        self:downloadMenu(book,{current_entry=current})
+        self:downloadMenu(book,{current_entry=current,live=opts.live})
     end}
     view=require("esjzone.ui.rows"):new{title=book.title,caption=caption_text(),back=true,
         toolbar=toolbar,rows=build_rows(),empty_text="没有匹配的章节",progress_strip=self:progressStrip()}
@@ -1579,7 +1599,8 @@ end
 function Screens:downloadMenu(book,opts)
     opts=opts or {}
     local Packaging=require("esjzone.domain.packaging")
-    local current=opts.current_entry or self:localProgress(book)
+    local current
+    if opts.live then current=opts.current_entry else current=opts.current_entry or self:localProgress(book) end
     local all_entries={}
     local start_idx=1
     for _,entry in ipairs(book.entries or {}) do
@@ -1624,7 +1645,8 @@ function Screens:downloadMenu(book,opts)
         end
         choices[#choices+1]={text="按卷下载（共 "..#vols.." 卷）",callback=function() self:pickVolume(book,vols) end}
     end
-    local remaining=#all_entries-start_idx+1
+    -- From the reader without a verified chapter there is no "current" to count from.
+    local remaining=(opts.live and not current) and 0 or #all_entries-start_idx+1
     if remaining>20 then
         local next20=slice_from(start_idx,20)
         choices[#choices+1]={text="从当前章起下载后 20 章",callback=function()
@@ -1678,18 +1700,20 @@ function Screens:showComments(title,path,page,opts)
     local items=page.items or {}
     local newest_first=opts.newest_first~=false
     local view
+    -- Row objects are built once: an order toggle reverses references, so measured comment
+    -- heights (cached per row object) are reused.
+    local base={}
+    for _,current in ipairs(items) do
+        local body=Util.stripUnsupportedGlyphs((current.quote and current.quote~="" and ("「"..current.quote.."」\n") or "")
+            ..(current.text or ""))
+        base[#base+1]={text=comment_author(current),bold=true,
+            value=((current.floor or "")~="" and current.floor.."  " or "")..(current.time or ""),
+            body=body,callback=function() self:commentActions(title,path,current,body,view) end}
+    end
     local function build()
         local rows={}
-        local from,to,step=1,#items,1
-        if newest_first then from,to,step=#items,1,-1 end
-        for n=from,to,step do
-            local current=items[n]
-            local body=Util.stripUnsupportedGlyphs((current.quote and current.quote~="" and ("「"..current.quote.."」\n") or "")
-                ..(current.text or ""))
-            rows[#rows+1]={text=comment_author(current),bold=true,
-                value=((current.floor or "")~="" and current.floor.."  " or "")..(current.time or ""),
-                body=body,callback=function() self:commentActions(title,path,current,body,view) end}
-        end
+        if not newest_first then for n=1,#base do rows[n]=base[n] end; return rows end
+        for n=#base,1,-1 do rows[#rows+1]=base[n] end
         return rows
     end
     local function order_text() return newest_first and "最新在前" or "最早在前" end
@@ -1721,7 +1745,10 @@ end
 -- confirmed. An uncertain write keeps the draft and is never resent automatically.
 function Screens:writeComment(title,path,reply_to,view)
     self.comment_drafts=self.comment_drafts or {}
-    local key=tostring(path).."\0"..tostring(reply_to and reply_to.reply_key or "")
+    -- Drafts belong to the signed-in account: the same Screens survives logout and login.
+    local account=self.app:account()
+    local owner=account and account.account_key or ""
+    local key=owner.."\0"..tostring(path).."\0"..tostring(reply_to and reply_to.reply_key or "")
     local function keep(text)
         if type(text)=="string" and not text:match("^%s*$") then self.comment_drafts[key]=text else self.comment_drafts[key]=nil end
     end
@@ -1730,6 +1757,8 @@ function Screens:writeComment(title,path,reply_to,view)
         if not self.comment_drafts[key] then return end
         self:task(function()
             local page,e=self.app:run("发送中…",function(c) return c:postComment(path,text,reply_to and reply_to.reply_key) end)
+            local now=self.app:account()
+            if (now and now.account_key or "")~=owner then return end
             if not page then
                 if e and e.code=="WRITE_UNCERTAIN" then
                     return self:info("评论可能已经发送。请先刷新评论确认；草稿已保留，确认未发送后再提交。")
