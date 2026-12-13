@@ -100,7 +100,7 @@ local function build_meta(o)
     if cat and author then return cat .. " · " .. author end
     if author then return author end
     if cat then return cat end
-    local id = o.book_id and tostring(o.book_id):match("^%s*(%d+)%s*$")
+    local id = o.book_id and tostring(o.book_id):match("^%d+$")
     if id then
         local tail = #id > 4 and id:sub(-4) or id
         return "№ " .. tail
@@ -144,8 +144,19 @@ function BunkoJacket:init()
     -- Only enable the obi band when there is room for both the band and a usable upper field.
     self._obi_h = (self.palette.obi and h >= math.max(48, px(64))) and math.floor(h * 0.30) or 0
 
+    local short_side = math.min(body_w, h - self._obi_h)
+    self._frame_pad = 0
+    if self.palette.frame and self.motif_index ~= 5 and short_side >= 24 then
+        self._frame_pad = math.max(4, math.floor(short_side * 0.06))
+    end
+
     local compact = self.small or h < px(135) or body_w < px(64)
-    local init_size = h < 48 and 10 or (compact and 15 or (h >= px(200) and 22 or 19))
+    -- Keep a gap between the seal and the surrounding motif as shelf rows shrink.
+    local field = short_side - 2 * self._frame_pad
+    local init_size = field < px(75) and 10 or field < px(100) and 13 or field < px(125) and 16
+        or field < px(150) and 19 or 22
+    if compact then init_size = math.min(15, init_size) end
+    self._seal_pad = math.min(px(5), math.floor(field * 0.03))
     local initial = first_char(self.title)
     self.initial_widget = TextWidget:new{
         text = initial,
@@ -160,11 +171,12 @@ function BunkoJacket:init()
     if not compact then
         local meta = build_meta(self)
         if meta then
+            local margin = math.max(px(7), self._frame_pad + lw + px(3))
             self.meta_widget = TextWidget:new{
                 text = meta,
                 face = Font:getFace("cfont", 10),
                 fgcolor = self.palette.meta,
-                max_width = math.max(1, body_w - px(14)),
+                max_width = math.max(1, body_w - 2 * margin),
             }
             self[2] = self.meta_widget
         end
@@ -315,14 +327,9 @@ function BunkoJacket:paintTo(bb, x, y)
     -- 4. Subtle inset frame for stone / charcoal palettes (motifs 1-4, 6; motif 5 draws its own).
     local bx = x + spine_w
     local bw = self._body_w
-    local frame_pad = 0
-    if p.frame and self.motif_index ~= 5 and bw >= 24 and upper_h >= 24 then
-        frame_pad = math.max(4, math.floor(math.min(bw, upper_h) * 0.06))
-        if bw > frame_pad * 2 + 8 and upper_h > frame_pad * 2 + 8 then
-            bb:paintBorder(bx + frame_pad, y + frame_pad, bw - 2 * frame_pad, upper_h - 2 * frame_pad, lw, p.accent)
-        else
-            frame_pad = 0
-        end
+    local frame_pad = self._frame_pad
+    if frame_pad > 0 then
+        bb:paintBorder(bx + frame_pad, y + frame_pad, bw - 2 * frame_pad, upper_h - 2 * frame_pad, lw, p.accent)
     end
 
     -- 5. Deterministic geometric motif in upper-center of the cover field.
@@ -346,7 +353,7 @@ function BunkoJacket:paintTo(bb, x, y)
         local sz = self.initial_widget:getSize()
         local max_side = math.min(bw - 2, field_h - 2)
         if max_side >= sz.w and max_side >= sz.h and max_side >= 8 then
-            local pad = math.max(1, math.min(px(5), math.floor((max_side - math.max(sz.w, sz.h)) / 2)))
+            local pad = math.max(1, math.min(self._seal_pad, math.floor((max_side - math.max(sz.w, sz.h)) / 2)))
             local side = math.min(max_side, math.max(sz.w, sz.h) + 2 * pad)
             local sx = math.max(bx, math.min(bx + bw - side, cx - math.floor(side / 2)))
             local sy = math.max(y, math.min(y + field_h - side, cy - math.floor(side / 2)))

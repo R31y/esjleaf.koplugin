@@ -79,23 +79,23 @@ do
     local n_combos = 0
     for _ in pairs(combos) do n_combos = n_combos + 1 end
     assert(n_combos >= 12, "bunko jacket hash should spread across palettes and motifs, got " .. n_combos)
-    -- Pixel-containment sentinel test: every (palette, motif) combination at constrained (24x32),
-    -- medium (120x180) and large (270x395) sizes must never paint a single pixel outside its rect.
+    -- Include the inner size of a 22×24 slot after its border and shadow.
     local BB = require("ffi/blitbuffer")
     -- Use 0xA5 (not present in any BunkoJacket palette) as the out-of-bounds pixel sentinel.
     local sentinel = BB.Color8(0xA5)
     local pad = 16
-    local seeds = {}
+    local seeds, remaining = {}, 24
     for cand = 1, 2000 do
         local j = BunkoJacket:new{width = 120, height = 180, book_id = tostring(cand), title = "勇"}
         local k = j.palette_index .. ":" .. j.motif_index
-        if not seeds[k] then seeds[k] = tostring(cand) end
+        if not seeds[k] then seeds[k], remaining = tostring(cand), remaining - 1 end
         j:free()
+        if remaining == 0 then break end
     end
     for p_idx = 1, 4 do
         for m_idx = 1, 6 do
             local bid = assert(seeds[p_idx .. ":" .. m_idx], "missing seed for " .. p_idx .. ":" .. m_idx)
-            for _, dims in ipairs({{24, 32}, {120, 180}, {270, 395}}) do
+            for _, dims in ipairs({{17, 19}, {19, 27}, {24, 32}, {120, 180}, {270, 395}}) do
                 local jw, jh = dims[1], dims[2]
                 local canvas = BB.new(jw + 2 * pad, jh + 2 * pad, BB.TYPE_BB8)
                 canvas:fill(sentinel)
@@ -117,10 +117,24 @@ do
             end
         end
     end
-    -- Non-numeric book_id must not slice UTF-8 bytes into an invalid № tail.
-    local non_num = BunkoJacket:new{width = 180, height = 270, book_id = "作品", title = "勇"}
-    assert(non_num.meta_widget == nil, "non-numeric book_id must not produce a sliced № tail")
-    non_num:free()
+    local narrow = BunkoJacket:new{width = K.px(100), height = K.px(150), book_id = seeds["3:3"], title = "我"}
+    local wide = BunkoJacket:new{width = K.px(150), height = K.px(150), book_id = seeds["3:3"], title = "我"}
+    assert(narrow.initial_widget:getSize().h < wide.initial_widget:getSize().h, "seal does not scale with width")
+    narrow:free(); wide:free()
+    for _, key in ipairs({"2:2", "3:3"}) do
+        local j = BunkoJacket:new{width = 480, height = 720, book_id = seeds[key], title = "勇",
+            category = "日轻", author = string.rep("很长的作者名\r\n", 20)}
+        local meta = assert(j.meta_widget)
+        assert(not meta.text:find("[\r\n]"), "multi-line jacket credit")
+        local inset = math.floor(j._body_w * 0.06) + j._lw
+        assert(meta:getSize().w <= j._body_w - 2 * inset, "jacket credit overlaps inset frame")
+        j:free()
+    end
+    for _, id in ipairs({"作品", " 1234 "}) do
+        local j = BunkoJacket:new{width = 480, height = 720, book_id = id, title = "勇"}
+        assert(j.meta_widget == nil, "only decimal IDs should produce a catalog number")
+        j:free()
+    end
     local lib = Library:new{title = "书架", books = books_list(4)}
     UIManager:show(lib); paint()
     local cell = lib.cells[1]
