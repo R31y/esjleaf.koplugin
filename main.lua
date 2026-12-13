@@ -429,7 +429,9 @@ function ESJ:schedulePreload()
                     if not services.reading:commit(publication) then complete=false end
                 else
                     complete=false
-                    if e and (e.code=="CANCELLED" or e.code=="BUSY") then return end
+                    -- An expired login (renewal already rejected) fails every chapter alike: stop the
+                    -- batch instead of repeating the failed renewal per chapter.
+                    if e and (e.code=="CANCELLED" or e.code=="BUSY" or e.code=="AUTH_REQUIRED") then return end
                     -- A locked/unavailable next chapter must not prevent the previous one.
                 end
                 ::continue::

@@ -384,6 +384,7 @@ return function(t)
         end}
         local client=Client.new{http=http}
         client.account={account_key="acct-a",auth_state="AUTHENTICATED"}
+        client.generation=7
         local kv={}
         local session_store={get=function(_,k,d) return kv[k] or d end,put=function(_,k,v) kv[k]=v; return true end,
             remove=function(_,k) kv[k]=nil; return true end}
@@ -392,9 +393,12 @@ return function(t)
         local store=MemoryStore.new()
         app.accountStore=function() return store end
         app.credentials=function() return {email="a@x.invalid",password="changed-elsewhere",account_key="acct-a"} end
-        app.commitSession=function() return true end
         local value,e=app:cached("favorites","nil",function(c) c:_expire(); return nil,{code="AUTH_REQUIRED",message="expired"} end)
         t.eq(value,nil); t.eq(logins,1); t.eq(e and e.code,"AUTH_REQUIRED")
         t.eq(client.account and client.account.account_key,"acct-a")
+        -- The persisted session keeps the account and generation, marked expired with no cookies.
+        local saved=kv["sessions/current"]
+        t.ok(saved and saved.account and saved.account.account_key=="acct-a","session not persisted")
+        t.eq(saved.generation,7); t.eq(saved.account.auth_state,"EXPIRED"); t.eq(next(saved.jar or {}),nil)
     end)
 end
