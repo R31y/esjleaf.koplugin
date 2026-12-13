@@ -50,7 +50,8 @@ local client = {
         return post_result()
     end,
 }
-local app = {store = global, client = client, root = data_root}
+local app = {store = global, client = client, root = data_root,
+    worker = {run = function(_, fn) return fn() end}}
 function app:account() return {account_key = "acct-ui54", auth_state = "AUTHENTICATED"} end
 function app:accountStore() return account end
 function app:run(_, fn) return fn(client) end
@@ -171,6 +172,31 @@ do
     print("PASS 我的 grouped; storage clears covers and browse pages, keeps details, sweeps dead-PID temps only")
 end
 
+-- 3b. No cached shelf page and a failed load (cleared cache offline, expired login): the shelf
+--     root still opens with a retry notice and navigation, and a retry fills it in place.
+do
+    for _, code in ipairs({"NETWORK_OFFLINE", "AUTH_REQUIRED"}) do
+        local result = {nil, {code = code}}
+        local app2 = {store = global, client = client, root = data_root, worker = app.worker}
+        function app2:account() return {account_key = "acct-ui54", auth_state = "AUTHENTICATED"} end
+        function app2:accountStore() return account end
+        function app2:readCache() return nil end
+        function app2:cached() return result[1], result[2] end
+        local s2 = Screens.new{app = app2}
+        s2.loadCovers = function() end
+        function s2:task(fn, done) local ok, e = pcall(fn); if done then done(ok) end; assert(ok, e) end
+        s2:home(); paint()
+        local shelf = s2.library
+        assert(shelf and not shelf.closed and shelf.nav and #shelf.nav.items == 4, code .. ": no navigable shelf root")
+        assert(shelf.notice and shelf.notice.callback and shelf.empty_title == "暂时无法加载书架", code .. ": no retry notice")
+        result = {{items = {{book_id = "r1", title = "恢复后的收藏"}}, fetched_at = os.time()}}
+        shelf.notice.callback(); paint()
+        assert(s2.library == shelf and #shelf.books == 1 and shelf.notice == nil, code .. ": retry did not fill the shelf")
+        s2:exit(); paint()
+    end
+    print("PASS a shelf without cache opens offline / with an expired login and recovers on retry")
+end
+
 -- 4. Reader integration through the real plugin: Dispatcher actions, file-manager entry untouched,
 --    non-ESJ documents get a notice, first/last chapter is a non-modal toast.
 do
@@ -182,8 +208,9 @@ do
     local plugin
     for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjzone" then plugin = item end end
     local fm_callback = function() end
+    local closed_docs = 0
     local ui = {menu = {registerToMainMenu = function() end, menu_items = {filemanager = {callback = fm_callback}}},
-        document = {file = evidence .. "/other.epub"}}
+        document = {file = evidence .. "/other.epub"}, onClose = function() closed_docs = closed_docs + 1 end}
     local ok_p, host = PluginLoader:createPluginInstance(assert(plugin), {ui = ui})
     assert(ok_p, host)
     Dispatcher.registerAction = orig_register
@@ -197,6 +224,18 @@ do
     host.screens.notify = function(_, text) toasts[#toasts+1] = text end
     host.readingContext = function() return nil end
     assert(host:onESJNextChapter() == true and toasts[#toasts] == "当前不是 ESJ 作品", "non-ESJ document notice")
+    assert(host:onESJBackToShelf() == true and closed_docs == 0 and toasts[#toasts] == "当前不是 ESJ 作品",
+        "返回书架 closed a document that is not an ESJ publication")
+    -- A reader opening from the FileManager retires that FileManager host's ESJ windows; a reader
+    -- host keeps its own (closing its document handles those).
+    local ok_fm, fm_host = PluginLoader:createPluginInstance(plugin, {ui = {menu = {registerToMainMenu = function() end}}})
+    assert(ok_fm, fm_host)
+    fm_host.screens:showWindow(require("esjzone.ui.rows"):new{title = "书架", rows = {{text = "a"}}}); paint()
+    host.screens:showWindow(require("esjzone.ui.rows"):new{title = "目录", rows = {{text = "b"}}}); paint()
+    fm_host:onShowingReader(); host:onShowingReader(); paint()
+    assert(not fm_host.screens:hasOpenWindows(), "the FileManager host's windows stayed under the reader")
+    assert(host.screens:hasOpenWindows(), "a reader reload closed the reader host's windows")
+    host.screens:dismissOverlays(); paint()
     -- Last chapter of the catalog: a toast, never an InfoMessage.
     local entries = {{kind = "chapter", chapter_key = "/forum/5/1.html", title = "一"}}
     host.readingContext = function() return {book = {book_id = "5", entries = entries},

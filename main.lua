@@ -237,18 +237,18 @@ function ESJ:onESJDownload()
         self.screens:downloadMenu(context.book,{live=true,current_entry=self:liveEntry(context)})
     end)
 end
+-- Only from an ESJ publication: on any other document the gesture must not close it.
 function ESJ:onESJBackToShelf()
-    self.screens:reactivate()
-    local ui=self.ui
-    if not (ui and ui.document) then return true end
-    local file=ui.document.file
-    ui:onClose(); ui:showFileManager(file)
-    UIManager:nextTick(function()
-        local FileManager=require("apps/filemanager/filemanager")
-        local host=FileManager.instance and FileManager.instance.esjzone or self
-        host:launch()
+    return self:_withReading(function()
+        local ui=self.ui
+        local file=ui.document.file
+        ui:onClose(); ui:showFileManager(file)
+        UIManager:nextTick(function()
+            local FileManager=require("apps/filemanager/filemanager")
+            local host=FileManager.instance and FileManager.instance.esjzone or self
+            host:launch()
+        end)
     end)
-    return true
 end
 function ESJ:onESJBackToDetail() return self:_withReading(function() self:backToDetail() end) end
 function ESJ:onESJChapterComments() return self:_withReading(function(context) self:chapterComments(context) end) end
@@ -1122,6 +1122,9 @@ end
 -- about to be covered).
 function ESJ:onShowingReader()
     if shared_covers then shared_covers:hold() end
+    -- KOReader destroys the FileManager when a reader opens; the ESJ windows this FileManager
+    -- host opened would stay under the reader for good (each return builds a new host).
+    if self.ui and not self.ui.document and self.screens then self.screens:dismissOverlays() end
 end
 function ESJ:onReaderReady()
     if shared_covers then shared_covers:release() end

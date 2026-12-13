@@ -153,6 +153,9 @@ function Screens:cachedView(kind,key,operation,render,options)
                 if background or options.quiet or (e and e.code=="CANCELLED") then return end
                 -- An explicit refresh of an open view keeps it and reports in its notice strip.
                 if options.on_failure and view and not view.closed then return options.on_failure(e,view) end
+                -- A first open without any cached page still needs a navigable root (offline,
+                -- expired login): the caller builds one instead of a lone error box.
+                if not view and options.on_initial_failure then return options.on_initial_failure(e) end
                 return self:error(e)
             end
             -- A stale-cache refresh that fell back offline keeps the shown data, but says so.
@@ -570,7 +573,9 @@ function Screens:storage()
                 local content=store and store.root and (store.root.."/content")
                 if not content then return self:notify("没有需要清理的临时文件") end
                 self:task(function()
-                    local result,e=self.app:run("正在清理…",function()
+                    -- The foreground worker directly: a filesystem-only task must not restore the
+                    -- session snapshot of its subprocess over newer cookies.
+                    local result,e=self.app.worker.run("正在清理…",function()
                         local n,bytes=require("esjzone.infra.epub").sweepStaleTemps(content,6)
                         return {count=n,bytes=bytes}
                     end)
@@ -580,11 +585,13 @@ function Screens:storage()
                 end)
             end},
             {section=true,text="离线内容"},
-            {text="离线下载",subtitle="按卷、整本与选章下载的作品",
-                value=held and (held.pinned_books.." 本") or (store and "无法读取" or "未登录"),
-                callback=store and function() if self.localLibrary then self:localLibrary() end end or nil},
-            {text="在线预加载",subtitle="在线阅读时自动准备的单章",
-                value=held and (held.preload_books.." 本") or (store and "无法读取" or "未登录")},
+            {text="本机作品",subtitle=held and ("离线下载 "..held.pinned_books.." 本 · 在线预加载 "..held.preload_books.." 本") or nil,
+                value=held and "管理 ›" or (store and "无法读取" or "未登录"),
+                callback=store and function()
+                    if not self.localLibrary then return end
+                    if view and not view.closed then view:close() end
+                    self:localLibrary()
+                end or nil},
             {text="下载任务",callback=store and function() self:jobs() end or nil},
         }
     end
@@ -746,8 +753,21 @@ function Screens:bookList(kind,cursor,previous_books,initial_page,refresh)
             empty_title=kind=="favorites" and "还没有收藏" or "还没有观看记录",
             empty_text="在发现页打开作品并加入收藏，就会出现在这里。"})
     end
+    -- Without a cached first page (cleared cache, first launch) a failed load still opens the
+    -- shelf root, so 已下载 and 我的 (login) stay reachable offline or with an expired session.
+    local function initial_failure(e)
+        local text=require("esjzone.ui.messages").text(e)
+        local v=render({items={},fetched_at=0},nil)
+        if not v then return self:error(e) end
+        v.empty_title="暂时无法加载书架"
+        v.empty_text="已下载的作品可在“已下载”中离线阅读；登录相关问题可在“我的”中处理。"
+        v:refreshBody()
+        v:setNotice{text=text,action="重试",callback=function() self:refreshShelf(kind,v) end}
+        return v
+    end
     return self:cachedView(kind,tostring(cursor),function(c) return c[kind](c,cursor) end,render,
-        {target=target,quiet=quiet,refresh=refresh,continuation=cursor~=nil,on_failure=target and refresh and function(_,v)
+        {target=target,quiet=quiet,refresh=refresh,continuation=cursor~=nil,
+        on_initial_failure=(not target and not cursor) and initial_failure or nil,on_failure=target and refresh and function(_,v)
             v:setNotice{text="刷新失败，显示的是之前的内容",callback=function() self:refreshShelf(kind,v) end}
         end or nil})
 end

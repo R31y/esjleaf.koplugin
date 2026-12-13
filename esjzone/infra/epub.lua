@@ -111,7 +111,10 @@ function Epub.sweepStaleTemps(root, max_depth)
             end
         end
     end
-    if lfs.attributes(root, "mode") == "directory" then walk(root, 0) end
+    -- Liveness must be decidable: without /proc nothing is deleted.
+    if lfs.attributes("/proc/self", "mode") ~= "directory" then return 0, 0 end
+    local root_attr = lfs.symlinkattributes(root)
+    if root_attr and root_attr.mode == "directory" then walk(root, 0) end
     return count, bytes
 end
 
