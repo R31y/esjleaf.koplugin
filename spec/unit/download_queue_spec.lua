@@ -460,6 +460,7 @@ return function(t)
         -- Changing cookie attributes (e.g. expires) triggers an updateCookies push.
         local p_before = pushes
         b:ensureSession("acct-3", 5, {{name = "sid", value = "a", domain = "127.0.0.1", path = "/", expires = 9999999999}})
+        t.eq(pushes, p_before + 1, "attribute change must push updated cookies")
         -- Direct configure invalidates _synced_sig so ensureSession pushes back original cookies.
         b:configure({origin = "http://127.0.0.1:9", test_mode = true, cookies = {{name = "sid", value = "c", domain = "127.0.0.1", path = "/"}}})
         b:ensureSession("acct-3", 5, {{name = "sid", value = "a", domain = "127.0.0.1", path = "/", expires = 9999999999}})
