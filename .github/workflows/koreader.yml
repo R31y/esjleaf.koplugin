@@ -48,8 +48,8 @@ jobs:
         run: python3 scripts/test-roundtrip.py
       - name: Load the install ZIP in a clean native profile
         run: |
-          python3 scripts/package.py --version 1.0.0
-          python3 scripts/test-installed-package.py dist/ESJReader-1.0.0.zip
+          python3 scripts/package.py --version 1.1.0
+          python3 scripts/test-installed-package.py dist/ESJReader-1.1.0.zip
       - name: Install fixed EPUBCheck
         run: |
           sudo apt-get install -y default-jre-headless
