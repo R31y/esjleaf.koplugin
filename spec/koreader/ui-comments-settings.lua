@@ -343,6 +343,8 @@ do
     local ok_p, host = PluginLoader:createPluginInstance(assert(plugin), {ui = ui})
     assert(ok_p, host)
     Dispatcher.registerAction = orig_register
+    assert(host.worker_bus and host.worker_bus._config.keep_alive == true and host.worker_bus._config.allow_gzip == true,
+        "the background worker must use Keep-Alive and gzip")
     for _, name in ipairs({"esjzone_open", "esjzone_prev_chapter", "esjzone_next_chapter", "esjzone_catalog",
         "esjzone_back_to_detail", "esjzone_chapter_comments", "esjzone_download", "esjzone_back_to_shelf"}) do
         assert(registered[name] and host["on" .. registered[name].event], "action or handler missing: " .. name)

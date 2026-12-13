@@ -178,7 +178,8 @@ function ESJ:init()
         shared_source=EsjDataSource.new{client=client}
         shared_bus=WorkerBus.new{
             staging_dir=data_root.."/staging",
-            config={origin=origin or "https://www.esjzone.cc",test_mode=test_mode,keep_alive=true,allow_gzip=false},
+            -- gzip verified on the real site 2026-12-13 (docs/protocol.md L5); illustrations stay identity.
+            config={origin=origin or "https://www.esjzone.cc",test_mode=test_mode,keep_alive=true,allow_gzip=true},
         }
     end
     self.app=shared_app
