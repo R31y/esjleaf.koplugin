@@ -104,7 +104,7 @@ function Screens:exit()
     self:dismissOverlays()
 end
 function Screens:closeAction()
-    return {text="×",key="close",size=24,callback=function() self:exit() end}
+    return {text="×",icon="close",key="close",callback=function() self:exit() end}
 end
 function Screens:rootActions(actions)
     local result={}

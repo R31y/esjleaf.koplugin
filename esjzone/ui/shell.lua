@@ -57,7 +57,7 @@ function Shell:renderBody() return K.vspace(0) end
 
 -- Icons shipped with the plugin (KOReader has no plain refresh icon); other names are KOReader's.
 local ICON_DIR = (debug.getinfo(1, "S").source:match("^@(.*)/[^/]*$") or ".") .. "/icons/"
-local PLUGIN_ICONS = {refresh = true}
+local PLUGIN_ICONS = {refresh = true, close = true}
 function Shell:_button(label, width, height, callback, o)
     o = o or {}
     local icon_size = o.icon and K.px(T.ICON)

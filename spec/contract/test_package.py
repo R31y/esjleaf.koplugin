@@ -25,6 +25,7 @@ class PackageContract(unittest.TestCase):
                 self.assertIn("esjzone.koplugin/main.lua", names)
                 self.assertIn("esjzone.koplugin/docs/esj-capabilities.json", names)
                 self.assertIn("esjzone.koplugin/esjzone/ui/icons/refresh.svg", names)
+                self.assertIn("esjzone.koplugin/esjzone/ui/icons/close.svg", names)
                 provenance = json.loads(zipped.read("esjzone.koplugin/build.json"))
                 self.assertEqual(provenance["version"], "0.1.0-dev")
                 self.assertEqual(provenance["release_status"], "prerelease")
@@ -53,4 +54,5 @@ class PackageContract(unittest.TestCase):
                 self.assertIn("esjzone.koplugin/scripts/test-roundtrip.py", names)
                 self.assertIn("esjzone.koplugin/tools/mock_esj.py", names)
                 self.assertIn("esjzone.koplugin/esjzone/ui/icons/refresh.svg", names)
+                self.assertIn("esjzone.koplugin/esjzone/ui/icons/close.svg", names)
                 self.assertFalse(any(part in name for name in names for part in ("/.git/", "/.work/", "/__pycache__/", "/.env")))

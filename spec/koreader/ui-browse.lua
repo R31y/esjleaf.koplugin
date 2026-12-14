@@ -439,6 +439,10 @@ do
     assert(tostring(refresh_btn.label_widget.file):match("/esjzone/ui/icons/refresh%.svg$"), "refresh icon file")
     local lfs = require("libs/libkoreader-lfs")
     assert(lfs.attributes(refresh_btn.label_widget.file, "mode") == "file", "refresh icon missing")
+    -- × is drawn with the same stroke as the other two icons, so the three read as one set.
+    local close_btn = view.action_buttons.close
+    assert(close_btn.icon and tostring(close_btn.label_widget.file):match("/esjzone/ui/icons/close%.svg$"), "close is not an icon")
+    assert(lfs.attributes(close_btn.label_widget.file, "mode") == "file", "close icon missing")
     local icons = 0
     for _, b in pairs(view.action_buttons) do if b.icon then icons = icons + 1 end end
     for _, row in ipairs(view.layout) do for _, w in ipairs(row) do
