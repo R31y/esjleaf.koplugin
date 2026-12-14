@@ -43,6 +43,7 @@ def build(version, output):
         raise ValueError("invalid version")
     files = [ROOT / name for name in sorted(ROOT_FILES)]
     files += sorted((ROOT / "esjzone").rglob("*.lua"))
+    files += sorted((ROOT / "esjzone").rglob("*.svg"))
     files += sorted((ROOT / "docs").glob("*.md"))
     files += sorted((ROOT / "docs/adr").glob("*.md"))
     files += [ROOT / "docs/esj-capabilities.json"]
@@ -71,7 +72,7 @@ def build_source(version, output):
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", version):
         raise ValueError("invalid version")
     files = [ROOT / name for name in sorted(ROOT_FILES | {".gitignore", ".gitattributes", ".luacheckrc"})]
-    allowed = {".lua", ".py", ".sh", ".ps1", ".md", ".json", ".yml", ".yaml", ".html", ".txt"}
+    allowed = {".lua", ".py", ".sh", ".ps1", ".md", ".json", ".yml", ".yaml", ".html", ".txt", ".svg"}
     for directory in ("esjzone", "scripts", "tools", "spec", "docs", ".github"):
         files.extend(path for path in (ROOT / directory).rglob("*")
                      if path.is_file() and path.suffix.lower() in allowed

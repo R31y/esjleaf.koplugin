@@ -14,6 +14,7 @@ local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
+local IconWidget = require("ui/widget/iconwidget")
 local LeftContainer = require("ui/widget/container/leftcontainer")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local RightContainer = require("ui/widget/container/rightcontainer")
@@ -54,11 +55,26 @@ end
 function Shell:pageCount() return 1 end
 function Shell:renderBody() return K.vspace(0) end
 
+-- Icons shipped with the plugin (KOReader has no plain refresh icon); other names are KOReader's.
+local ICON_DIR = (debug.getinfo(1, "S").source:match("^@(.*)/[^/]*$") or ".") .. "/icons/"
+local PLUGIN_ICONS = {refresh = true}
 function Shell:_button(label, width, height, callback, o)
     o = o or {}
-    return Button:new{text=label, width=width, height=height, bordersize=0, radius=0, margin=0, padding=0,
+    local icon_size = o.icon and K.px(T.ICON)
+    local plugin_icon = o.icon and PLUGIN_ICONS[o.icon]
+    local button = Button:new{text=not o.icon and label or nil, icon=o.icon and (plugin_icon and "check" or o.icon),
+        icon_width=icon_size, icon_height=icon_size,
+        width=width, height=height, bordersize=0, radius=0, margin=0, padding=0,
         text_font_size=o.size or 16, text_font_bold=o.bold or false, enabled=o.enabled ~= false,
         show_parent=self, callback=function() if not self.closed and callback then callback() end end}
+    if plugin_icon then
+        -- Button only resolves icon names in KOReader's directories: swap in the plugin's file.
+        local own = IconWidget:new{file=ICON_DIR .. o.icon .. ".svg", width=icon_size, height=icon_size}
+        button.label_widget:free()
+        button.label_widget = own
+        button.label_container[1] = own
+    end
+    return button
 end
 function Shell:_header(width)
     local margin = K.px(T.MARGIN)
@@ -69,7 +85,8 @@ function Shell:_header(width)
     self.action_buttons = {}
     for _, action in ipairs(self.actions or {}) do
         local size = action.size or 16
-        local label_w = K.text(action.text, {size=size}):getSize().w
+        -- Icon actions (search, refresh) take a square hit target; text actions fit their label.
+        local label_w = action.icon and 0 or K.text(action.text, {size=size}):getSize().w
         local alt_w = action.alt_text and K.text(action.alt_text, {size=size}):getSize().w or 0
         -- Dispatch through the current actions table: views replace self.actions (and their
         -- closures) without rebuilding the header, so a mounted button must not keep a stale callback.
@@ -80,7 +97,7 @@ function Shell:_header(width)
                     for _, a in ipairs(self.actions or {}) do if a.key == action.key then current = a; break end end
                 end
                 if current.callback then current.callback() end
-            end, {size=size})
+            end, {size=size, icon=action.icon})
         button.action_key = action.key
         if action.key then self.action_buttons[action.key] = button end
         actions[#actions+1] = button; focus[#focus+1] = button

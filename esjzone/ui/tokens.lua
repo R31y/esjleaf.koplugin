@@ -19,6 +19,8 @@ T.MARGIN = 18
 -- Touch targets: minimum 44, recommended 48; primary and bottom bars 52.
 T.HIT_MIN = 44
 T.HIT = 48
+-- Header icon (search, refresh) inside a T.HIT target.
+T.ICON = 30
 T.HIT_PRIMARY = 52
 
 -- Physical screen width in inches (portrait or landscape as currently shown).

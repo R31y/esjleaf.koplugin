@@ -347,7 +347,7 @@ function Screens:showRoot(view)
     return view
 end
 function Screens:searchAction()
-    return {text="搜索",callback=function() self:startSearch() end}
+    return {text="搜索",icon="appbar.search",callback=function() self:startSearch() end}
 end
 local CATEGORIES={{"0","全部类型"},{"1","日轻"},{"2","原创"},{"3","韩轻"}}
 local SORTS={"最新更新","最新上架","最高评分","最多观看","最多文章","最多讨论","最多收藏","最多字数"}
@@ -422,7 +422,7 @@ function Screens:libraryView(options)
     end
     if options.on_refresh then
         options.actions=options.actions or {}
-        options.actions[#options.actions+1]={text="刷新",key="refresh",callback=function()
+        options.actions[#options.actions+1]={text="刷新",icon="refresh",key="refresh",callback=function()
             if view and not view.closed then options.on_refresh(view) end end}
     end
     options.on_hold=options.on_hold or function(book) self:bookMenu(book,view,tab) end
@@ -1054,7 +1054,7 @@ function Screens:discovery()
     local view
     view=require("esjzone.ui.feed"):new{title="发现",caption="正在读取…",nav=self:nav("discover"),
         restore_page=(self:rootState("home") or {}).page or 1,
-        actions=self:rootActions{self:searchAction(),{text="刷新",key="refresh",callback=function()
+        actions=self:rootActions{self:searchAction(),{text="刷新",icon="refresh",key="refresh",callback=function()
             if view and not view.closed then self:loadDiscovery(view,true) end end}},
         cover_path=function(book)
             if not self:coverService():isEnabled() then return nil end
@@ -1336,7 +1336,7 @@ function Screens:showDetail(book)
     view=Detail:new{book=book,cover_path=covers:isEnabled() and covers:token(book) or nil,
         downloaded_count=downloaded_count,progress_info=progress_info,favorite_writable=writable,
         progress_strip=self:progressStrip(),
-        actions={{key="refresh",text="刷新",callback=function() self:detail(book,nil,true,{view}) end}},
+        actions={{key="refresh",text="刷新",icon="refresh",callback=function() self:detail(book,nil,true,{view}) end}},
         read_label=entry and ("继续阅读 · "..entry.title) or progress and "继续阅读" or "开始阅读",
         on_catalog=function() self:catalog(book) end,
         on_read=function() self:continueLocal(book) end,
@@ -1934,7 +1934,7 @@ function Screens:showComments(title,path,page,opts)
                 view.rows=build(); view.page=1; view:invalidateRows(); view:refreshBody()
                 view:setActionText("order",order_text())
             end},
-            {key="refresh",text="刷新",callback=function() view:close(); self:comments(title,path) end}},
+            {key="refresh",text="刷新",icon="refresh",callback=function() view:close(); self:comments(title,path) end}},
         footer={text="写评论",callback=function() self:writeComment(title,path,nil,view) end}}
     self:showWindow(view)
     return view

@@ -909,7 +909,7 @@ function ESJ:bindScreens()
         end
         view=require("esjzone.ui.rows"):new{title=title,caption="下载任务",back=true,no_progress_strip=true,
             rows=rows,footer=footer,
-            actions={{text="刷新",callback=function() view:close(); screens:jobDetail(job_id) end},
+            actions={{text="刷新",icon="refresh",callback=function() view:close(); screens:jobDetail(job_id) end},
                 {text="删除记录",callback=guarded(services,function()
                     self:downloadQueue():cancelJob(job_id)
                     local ok,re=services.download:retain(function(j) return j.job_id~=job_id end); if not ok then return screens:error(re) end
@@ -936,7 +936,7 @@ function ESJ:bindScreens()
                 callback=function() screens:jobDetail(current) end}
         end
         if screens.jobs_view and not screens.jobs_view.closed then screens.jobs_view:close() end
-        local actions={{text="刷新",callback=function() screens:jobs() end}}
+        local actions={{text="刷新",icon="refresh",callback=function() screens:jobs() end}}
         if finished>0 then
             actions[#actions+1]={text="清除已完成",callback=guarded(services,function()
                 local ok,re=services.download:retain(function(j) return j.state~="READY" end); if not ok then return screens:error(re) end

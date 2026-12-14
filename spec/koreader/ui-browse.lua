@@ -433,6 +433,17 @@ do
     assert(not table.concat(texts, ","):find("继续阅读", 1, true), "menu offers 继续阅读 without progress")
     UIManager:close(menu2); paint()
 
+    -- Search and refresh are icons in a square target; the refresh icon is the plugin's own file.
+    local refresh_btn = view.action_buttons.refresh
+    assert(refresh_btn.icon and not refresh_btn.text, "refresh is not an icon")
+    assert(tostring(refresh_btn.label_widget.file):match("/esjzone/ui/icons/refresh%.svg$"), "refresh icon file")
+    local lfs = require("libs/libkoreader-lfs")
+    assert(lfs.attributes(refresh_btn.label_widget.file, "mode") == "file", "refresh icon missing")
+    local icons = 0
+    for _, b in pairs(view.action_buttons) do if b.icon then icons = icons + 1 end end
+    for _, row in ipairs(view.layout) do for _, w in ipairs(row) do
+        if w.icon == "appbar.search" then icons = icons + 1 end end end
+    assert(icons >= 2, "search is not an icon")
     -- 7. A failed refresh keeps the shelf and its page, and says so; a retry updates in place.
     view:onNextPage(); paint()
     local page, first = view.page, view:visibleBooks()[1].book_id
