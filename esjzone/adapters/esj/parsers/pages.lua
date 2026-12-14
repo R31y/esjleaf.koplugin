@@ -210,10 +210,29 @@ function P.detailDom(source,id)
         end
     end
     for _,tag in ipairs(root:select(".widget-tags a")) do result.tags[#result.tags+1]=H.text(tag) end
-    local seen={}
-    for _,a in ipairs(catalog:select("a")) do
-        local href=H.decode(a.attributes.href or ""); local key=Routes.chapterKey(href)
-        local name=H.decode(a.attributes["data-title"] or ""):gsub("^%s+",""):gsub("%s+$","")
+    -- Anchors in document order with tag names compared case-insensitively (as the LPeg extractor).
+    local function anchors_in(node,out)
+        for _,child in ipairs(node.nodes or {}) do
+            if (child.name or ""):lower()=="a" then out[#out+1]=child end
+            anchors_in(child,out)
+        end
+        return out
+    end
+    -- Attribute names and descendant tags compared case-insensitively, like the LPeg extractor.
+    local function attr(node,name)
+        for k,v in pairs(node.attributes or {}) do if type(k)=="string" and k:lower()==name then return v end end
+    end
+    local function first_named(node,name)
+        for _,child in ipairs(node.nodes or {}) do
+            if (child.name or ""):lower()==name then return child end
+            local found=first_named(child,name)
+            if found then return found end
+        end
+    end
+    local seen,emitted={},{}
+    for _,a in ipairs(anchors_in(catalog,{})) do
+        local href=H.decode(attr(a,"href") or ""); local key=Routes.chapterKey(href)
+        local name=H.decode(attr(a,"data-title") or ""):gsub("^%s+",""):gsub("%s+$","")
         if name=="" then name=H.text(a) end
         if name~="" and not seen[key or href] then
             local entry={book_id=id,title=name,ordinal=#result.entries+1,kind=key and "chapter" or "external",
@@ -221,11 +240,48 @@ function P.detailDom(source,id)
                 access_state=key and "unknown" or "external"}
             local ancestor=a.parent
             while ancestor and ancestor~=catalog do
-                if ancestor.name=="details" then entry.volume_id="volume-"..ancestor.index; entry.volume_title=H.text(H.first(ancestor,"summary")); break end
+                if (ancestor.name or ""):lower()=="details" then entry.volume_id="volume-"..ancestor.index; entry.volume_title=H.text(first_named(ancestor,"summary")); break end
                 ancestor=ancestor.parent
             end
             result.entries[#result.entries+1]=entry; seen[key or href]=true
+            emitted[a]=true
         end
+    end
+    -- Without <details>, text-only <p class="non"> rows are volume headings (same rule as LPeg).
+    local function has_details(node)
+        for _,child in ipairs(node.nodes or {}) do
+            if (child.name or ""):lower()=="details" or has_details(child) then return true end
+        end
+        return false
+    end
+    if not has_details(catalog) then
+        local headings,count={},0
+        -- in_a: inside a link, where nested links still count but nothing is a heading.
+        local function walk(node,in_a)
+            for _,child in ipairs(node.nodes or {}) do
+                local name=(child.name or ""):lower()
+                if name=="a" then
+                    if emitted[child] then count=count+1 end
+                    walk(child,true)
+                elseif in_a then
+                    walk(child,true)
+                else
+                    local class=attr(child,"class") or ""
+                    local is_heading=name=="p" and (" "..tostring(class):gsub("%s+"," ").." "):find(" non ",1,true)
+                        and #anchors_in(child,{})==0
+                    local at=count
+                    walk(child,false)
+                    -- Recorded when the element ends, like the LPeg extractor: nested headings keep
+                    -- the outer (later) one.
+                    if is_heading then
+                        local text=H.text(child)
+                        if text~="" then headings[#headings+1]={title=text,at=at} end
+                    end
+                end
+            end
+        end
+        walk(catalog,false)
+        LpegExtract.applyHeadingVolumes(result.entries,headings)
     end
     local fav=H.first(root,".btn-favorite") or H.first(root,"#favorite") or H.first(root,"#add_favorite")
     if fav then

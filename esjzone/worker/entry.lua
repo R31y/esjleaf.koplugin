@@ -232,7 +232,7 @@ local function execute_job(task)
             body = body,
         }
         if not anonymous then
-            out.cookies = auth_jar:snapshot()
+            out.cookies = h.jar:snapshot()
         end
         -- Check ACTUAL encoded IPC envelope size (accounting for JSON escaping, headers, cookies).
         local probe = {
@@ -281,8 +281,8 @@ local function execute_job(task)
     end
 
     if op == "fetch_cover" then
-        -- Anonymous: a cover never touches the account session. Without a known URL, the public
-        -- detail page names it ("" = the book has no cover).
+        -- Image downloads are always anonymous; only an unknown-URL detail lookup uses the account
+        -- session when signed in (serialized on auth_lane_busy).
         local h = build_http({
             origin = auth_origin,
             test_mode = auth_test_mode,
@@ -292,9 +292,25 @@ local function execute_job(task)
             anonymous = true,
             max_bytes = 4 * 1024 * 1024,
         }, task)
-        return require("esjzone.worker.cover_job").run(h, payload, function(bytes)
+        local lookup
+        if task.uses_auth then
+            lookup = build_http({
+                origin = auth_origin, test_mode = auth_test_mode, cafile = payload.cafile or auth_cafile,
+                keep_alive = bool_opt(payload.keep_alive, auth_keep_alive),
+                allow_gzip = bool_opt(payload.allow_gzip, auth_allow_gzip),
+                anonymous = false, max_bytes = 4 * 1024 * 1024,
+            }, task)
+        end
+        local receipt, rerr = require("esjzone.worker.cover_job").run(h, payload, function(bytes)
             return write_staged(task.job_id, bytes)
-        end, cover_pacing)
+        end, cover_pacing, nil, lookup)
+        if lookup then
+            sync_back_auth_state(lookup, false)
+            if not receipt and auth_retry_until and type(rerr) == "table" and rerr.code == "RATE_LIMITED" then
+                rerr.retry_until = auth_retry_until
+            end
+        end
+        return receipt, rerr
     end
 
     if op == "fetch_chapter" then
@@ -337,6 +353,10 @@ end
 -- Serialize authentication by CREDENTIAL USE (not just priority label) so no two
 -- authenticated requests can ever race auth_jar or pacing state.
 local function needs_auth_slot(spec)
+    if spec.op == "fetch_cover" then
+        -- Only a detail lookup (unknown URL) with a signed-in session uses the account.
+        return type(spec.payload) == "table" and spec.payload.url == nil and #auth_jar.cookies > 0
+    end
     return (spec.op == "http_request" or spec.op == "fetch_chapter")
         and (spec.payload == nil or spec.payload.anonymous ~= true)
 end
@@ -520,15 +540,16 @@ local function handle_message(msg)
                 local cu = tonumber(p.cover_retry_until)
                 if cu and cu > (cover_pacing.retry_until or 0) then cover_pacing.retry_until = cu end
             end
-            if p.cookies then auth_jar:load(p.cookies) end
+            -- Install a fresh Jar instead of mutating in place so an in-flight request's
+            -- Client:_expire() can never wipe cookies pushed by a newer same-gen renewal.
+            if p.cookies then auth_jar = Jar.new(p.cookies) end
             if msg.gen ~= nil then current_gen = msg.gen end
         elseif op == "reset_session" then
             local new_gen = msg.gen or (current_gen + 1)
             current_gen = new_gen
             pool:closeLane("auth")
-            auth_jar:clear()
+            auth_jar = Jar.new(p.cookies)
             auth_retry_until = nil
-            if p.cookies then auth_jar:load(p.cookies) end
             cancel_all(function(item) return item.gen ~= new_gen end, "ACCOUNT_CHANGED")
         elseif op == "suspend" or op == "network_down" then
             cancel_all(nil, op == "suspend" and "SUSPENDED" or "NETWORK_OFFLINE")

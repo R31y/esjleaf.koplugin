@@ -319,7 +319,7 @@ function shelf_page2()
     for n = per + 1, per + rest do expected[#expected+1] = "synthetic-" .. n end
     verify_batch(expected)
     tap(view.cells[2])
-    for _ = 1, 4 do view:onNextPage() end
+    for _ = 1, view:pageCount() + 2 do view:onNextPage() end
     assert(view.page == view:pageCount(), "next page escaped the last page")
     while view.page > 2 do view:onPrevPage() end
     view:onPrevPage()

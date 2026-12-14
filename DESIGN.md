@@ -2,9 +2,15 @@
 
 ## 结构与决策
 
-原生 Lua 5.1/LuaJIT 插件；正文交给 CREngine。协议在 adapters/esj，HTTP/Cookie/Store/EPUB 在 infra，阅读/下载/同步在 services，设备适配在 koreader，控件在 ui，main.lua 组装。使用 value,error 返回值，公共契约见 docs/interfaces.md。
+原生 Lua 5.1/LuaJIT 插件；正文交给 CREngine。分层：`adapters/esj`（协议、解析、能力表），`infra`（HTTP/1.1、SQLite、EPUB、哈希、压缩、封面编码），`domain`（打包预算、出版物身份），`services`（阅读、下载、下载队列、同步、封面调度），`worker`（常驻后台进程），`koreader`（阅读器适配），`ui`（常驻页面骨架与各页面），`main.lua` 组装。使用 value,error 返回值，公共契约见 docs/interfaces.md。
 
-完整目标页→token→提交→读回在同一可取消 Trapper 子进程中串行运行；父进程提交 Cookie 快照，单一 busy 锁防交错。页面验证身份决定账号键；退出增加 generation 并清理会话及备份。没有证据的真实能力保持 unknown，不推测官方进度 API。
+原生能力优先：SHA-256、CRC32、gzip/deflate、JSON、ZSTD、Blitbuffer 灰度图都走 KOReader 自带的 C 库（libcrypto、libz、rapidjson、zstd、Blitbuffer），纯 Lua 只做回退；详情与正文页用有界的单遍 LPeg 提取器解析，DOM 解析器保留为等价回退，两者的结果有逐字节等价测试。
+
+网络分两条路径：界面上的交互请求（登录、书架、详情、评论、同步写回）在可取消的前台子进程中串行运行，父进程提交 Cookie 快照，单一 busy 锁防交错；后台工作（封面、后台下载的章节抓取）交给一个按需启动的常驻 worker（干净 exec 的 LuaJIT，无 UI），经非阻塞管道通信，HTTP/1.1 Keep-Alive 连接池与 gzip 在其中复用，空闲 60 秒自行退出。大结果写入独占暂存文件，只回传带 SHA-256 的小回执；SQLite 与内容目录只由父进程写入。
+
+页面验证身份决定账号键；退出增加 generation 并清理会话及备份。没有证据的真实能力保持 unknown（`adapters/esj/capabilities.lua`），不推测官方进度 API。
+
+界面是常驻骨架（页头、导航、翻页栏）加中间内容区：翻页只重建内容区，列表只构建当前页，只有显示封面的区域请求抖动刷新；内容区只接收起点落在自身已绘制矩形内的手势，避免超高的行抢走翻页栏的点按。视觉常量与中文错误文案集中在 `ui/tokens.lua` 与 `ui/messages.lua`。
 
 ## 持久化与恢复
 
@@ -41,6 +47,8 @@ HTML、资源 URL、导入文件、ZIP 路径均不可信。正文去脚本/表�
 默认记住密码，以明文保存在 `credentials/current.json` 并绑定账号，只用于同一账号自动重新登录；关闭记住密码、退出登录或导入会话时清除。日志不输出任意网络异常或账号页面。会话导入验证身份后才提交，源导入文件由用户清理。白名单打包防止工作目录秘密进入 ZIP。USB 存储不是加密保险箱；旧标注和正文缓存不随代码回滚删除。
 
 ## 变更历史
+
+2026-12-13：重构完成并发布 1.1.0（不迁移 1.0.0 的数据）。存储改为 SQLite（单写者、按设备选择日志模式、读失败不写回）；封面改为常驻 worker 下载解码、灰度 ZSTD 入库；下载改为共享的后台下载队列（常驻 worker 逐章抓取、父进程校验落盘，零模态遮罩，密码章不打断阅读，断网暂停），整本/按卷下载按设备容量自动分片，按修订锁定缓存字节；章节目录在没有 `<details>` 时以纯文字 `p.non` 行识别分卷；界面按 UX_SPEC 重做书架、发现、分类、搜索、详情、目录、评论、「我的」与存储页，并接入阅读器菜单与 Dispatcher 动作。真站匿名检查确认 Keep-Alive 复用与 gzip（约 3 倍压缩），只读登录检查通过；真机验收见 device-acceptance.md。
 
 2026-10-29：仅首页右上角显示「×」退出，书架、分类、我的不显示，子页保留返回箭头；未登录首页标题简化为「首页」。所有插件全屏页镜像 KOReader 的顶部菜单触发区域，按宿主的点击／下滑设置转发到文件管理器或阅读器菜单；页头按钮优先响应。插件窗口由 Screens 跟踪，退出时从上到下关闭子页、对话框和一级页，不取消后台下载。工具菜单入口随打开状态切换为「退出 ESJReader」。1986×2648、300 dpi 的原生退出测试通过。
 

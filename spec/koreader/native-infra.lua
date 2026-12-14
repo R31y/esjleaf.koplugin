@@ -176,6 +176,79 @@ end
 assert(lp_detail.catalog_revision == dom_detail.catalog_revision,
     "catalog_revision mismatch: " .. tostring(lp_detail.catalog_revision) .. " vs " .. tostring(dom_detail.catalog_revision))
 
+-- Catalogs without <details> mark volumes with text-only <p class="non"> rows (real site shape:
+-- headings with nested <strong>/<span>, anchors wrapping <p>). A p.non that wraps a link, a p.non
+-- inside a link and chapters before the first heading stay outside any volume; both parsers agree.
+local heading_html = [[
+<html><body><div class="book-detail"><h2>分段作品</h2></div>
+<div id="chapterList">
+  <a href="/forum/90/1.html"><p>楔子</p></a>
+  <p class="non"><strong><span>第一部</span> 王國篇</strong></p>
+  <a href="/forum/90/2.html"><p>第1話</p></a><br>
+  <a href="/forum/90/3.html"><p class="non">第2話</p></a>
+  <p class="non"><a href="/forum/90/4.html">第3話</a></p>
+  <p class="non">  </p>
+  <p class="non">第二部 &amp; 終章</p>
+  <a href="/forum/90/5.html"><p>第4話</p></a>
+</div></body></html>
+]]
+local expect = {{nil, nil}, {"heading-1", "第一部 王國篇"}, {"heading-1", "第一部 王國篇"},
+    {"heading-1", "第一部 王國篇"}, {"heading-2", "第二部 & 終章"}}
+local lp_h = assert(LpegExtract.detail(heading_html, "90"))
+local dom_h = assert(Pages.detailDom(heading_html, "90"))
+assert(#lp_h.entries == 5 and #dom_h.entries == 5, "heading fixture entry count")
+for i, want in ipairs(expect) do
+    for _, got in ipairs({lp_h.entries[i], dom_h.entries[i]}) do
+        assert(got.volume_id == want[1] and got.volume_title == want[2],
+            string.format("heading volume %d: %s / %s", i, tostring(got.volume_id), tostring(got.volume_title)))
+    end
+end
+-- Nested headings keep the outer one in both parsers; an upper-case CLASS attribute counts.
+local nested_html = [[<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">
+<p class="non">A<p class="non">B</p></p><a href="/forum/91/1.html">x</a>
+<P CLASS="non">C</P><a href="/forum/91/2.html">y</a></div></body></html>]]
+local lp_n = assert(LpegExtract.detail(nested_html, "91"))
+local dom_n = assert(Pages.detailDom(nested_html, "91"))
+for i = 1, 2 do
+    assert(lp_n.entries[i].volume_title == dom_n.entries[i].volume_title and lp_n.entries[i].volume_id == dom_n.entries[i].volume_id,
+        string.format("nested/upper-case heading %d: %s vs %s", i, tostring(lp_n.entries[i].volume_title), tostring(dom_n.entries[i].volume_title)))
+end
+assert(dom_n.entries[2].volume_title == "C", "upper-case CLASS heading: " .. tostring(dom_n.entries[2].volume_title))
+-- A p.non wrapping an upper-case <A> link is not a heading, and <A> links are chapters, in both.
+local upper_a = [[<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">
+<P CLASS="non"><A href="/forum/92/1.html">X</A></P><a href="/forum/92/2.html">Y</a></div></body></html>]]
+for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do
+    local u = assert(parse(upper_a, "92"))
+    assert(#u.entries == 2 and u.entries[2].volume_id == nil, "upper-case link: " .. #u.entries .. " " .. tostring(u.entries[2] and u.entries[2].volume_title))
+end
+-- Upper-case HREF / DETAILS / SUMMARY parse the same in both parsers.
+local upper_attrs = [[<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">
+<DETAILS><SUMMARY>第一卷</SUMMARY><A HREF="/forum/93/1.html">X</A><A HREF="/forum/93/2.html">Y</A></DETAILS></div></body></html>]]
+local lu, du = assert(LpegExtract.detail(upper_attrs, "93")), assert(Pages.detailDom(upper_attrs, "93"))
+assert(#lu.entries == 2 and #du.entries == 2, "upper-case HREF entries: " .. #lu.entries .. " / " .. #du.entries)
+for i = 1, 2 do
+    assert(du.entries[i].chapter_key == "/forum/93/" .. i .. ".html" and du.entries[i].kind == "chapter",
+        "upper-case HREF key: " .. tostring(du.entries[i].chapter_key))
+    assert(lu.entries[i].chapter_key == du.entries[i].chapter_key and du.entries[i].volume_title == "第一卷"
+        and lu.entries[i].volume_title == du.entries[i].volume_title, "upper-case SUMMARY title: " .. tostring(du.entries[i].volume_title))
+end
+-- DOM: chapters inside a nested link still count before a following heading.
+local nested_a = [[<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">
+<a href="/forum/94/1.html">a<A href="/forum/94/2.html">b</A></a><a href="/forum/94/3.html">c</a>
+<p class="non">卷二</p><a href="/forum/94/4.html">d</a></div></body></html>]]
+local dn = assert(Pages.detailDom(nested_a, "94"))
+assert(#dn.entries == 4, "nested link entries")
+for i = 1, 3 do assert(dn.entries[i].volume_id == nil, "a chapter before the heading got its volume: " .. i) end
+assert(dn.entries[4].volume_title == "卷二", "the chapter after the heading lost its volume")
+-- With <details> present, p.non rows are sub-headings inside a volume and are ignored.
+local mixed_html = heading_html:gsub('<div id="chapterList">', '<div id="chapterList"><details><summary>卷</summary><a href="/forum/90/9.html">x</a></details>')
+for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do
+    local mixed = assert(parse(mixed_html, "90"))
+    for _, e in ipairs(mixed.entries) do
+        assert(e.volume_id == nil or not e.volume_id:find("^heading"), "p.non used as volume despite <details>")
+    end
+end
+
 -- catalog_revision must distinguish catalogs whose Adler-32 + length collide: replacing "204" with
 -- "123" changes three bytes by +1/-2/+1, so the old H.digest is identical while the parsed
 -- selection drops from two chapters to one (duplicate link deduplicated).

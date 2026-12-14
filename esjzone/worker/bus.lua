@@ -489,6 +489,7 @@ end
 
 function Bus:configure(cfg)
     self._config = cfg or {}
+    self._synced_sig = Bus.cookieSignature(self._config.cookies)
     if self:isRunning() then
         local epoch = self._epoch
         local ok, err, tore_down = self:_sendCtl("configure", self:_buildConfigPayload())
@@ -615,10 +616,31 @@ function Bus:cancelLane(lane)
     return #removed_ids
 end
 
+-- Canonical fingerprint of every field that affects Jar:header() matching.
+function Bus.cookieSignature(jar)
+    local parts = {}
+    for _, c in ipairs(type(jar) == "table" and jar or {}) do
+        if type(c) == "table" then
+            parts[#parts + 1] = table.concat({
+                tostring(c.name or ""),
+                tostring(c.value or ""),
+                tostring(c.domain or ""),
+                tostring(c.path or ""),
+                tostring(c.expires or ""),
+                c.secure == false and "0" or "1",
+                c.host_only == false and "0" or "1",
+            }, "\31")
+        end
+    end
+    table.sort(parts)
+    return table.concat(parts, "\30")
+end
+
 -- Refresh cookies for the SAME generation without clearing Retry-After or resetting the pool.
 function Bus:updateCookies(cookies)
     self._config = self._config or {}
     self._config.cookies = cookies or {}
+    self._synced_sig = Bus.cookieSignature(self._config.cookies)
     if self:isRunning() then
         local epoch = self._epoch
         local ok, err, tore_down = self:_sendCtl("configure", self:_buildConfigPayload())
@@ -632,8 +654,40 @@ function Bus:updateCookies(cookies)
     return true
 end
 
-function Bus:onSessionChanged(new_gen, cookies)
-    self._session_gen = tonumber(new_gen) or (self._session_gen + 1)
+-- Bring the worker session in line with the foreground session: another account or foreground
+-- generation resets it (strictly advancing the worker generation so queued jobs are always fenced,
+-- even if the foreground generation reused the same number); new cookies of the same session are
+-- pushed without a reset; an unchanged session costs nothing.
+function Bus:ensureSession(account_key, fg_gen, cookies)
+    fg_gen = tonumber(fg_gen) or 0
+    local sig = Bus.cookieSignature(cookies)
+    if not self._session_synced or self._synced_account ~= account_key or self._synced_fg_gen ~= fg_gen then
+        -- Publish synchronization state BEFORE onSessionChanged fires re-entrant callbacks.
+        self._session_synced = true
+        self._synced_account = account_key
+        self._synced_fg_gen = fg_gen
+        self._synced_sig = sig
+        self:onSessionChanged(math.max(fg_gen, self._session_gen + 1), cookies or {}, true)
+    elseif self._synced_sig ~= sig then
+        self:updateCookies(cookies or {})
+    end
+    return sig
+end
+
+function Bus:onSessionChanged(new_gen, cookies, keep_sync_meta)
+    if not keep_sync_meta then
+        -- Direct reset invalidates ensureSession identity so a subsequent ensureSession re-syncs.
+        self._session_synced = false
+        self._synced_account = nil
+        self._synced_fg_gen = nil
+        self._synced_sig = Bus.cookieSignature(cookies)
+    end
+    local target_gen = tonumber(new_gen)
+    if not target_gen or target_gen <= self._session_gen then
+        target_gen = self._session_gen + 1
+    end
+    self._session_gen = target_gen
+    self._config = self._config or {}
     self._config.cookies = cookies
     -- Scope learned Retry-After strictly to the session that received it.
     self._retry_until = nil

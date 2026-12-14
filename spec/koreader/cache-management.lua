@@ -93,11 +93,17 @@ later(0.1,function()
         local overwrite_calls=0
         screens.plugin={overwriteLocalProgress=function() overwrite_calls=overwrite_calls+1 end}
         app.sync_status={account_key=account.account_key,state="pending_confirmation"}
-        screens:more(); paint()
-        local row=screens.library.rows[3]
-        assert(row.button and row.text=="用本机进度覆盖网站" and row.value==nil)
-        tap(screens.library.pages[1][4].widget)
+        assert(store:saveProgress({book_id="301",chapter_key="/forum/301/1.html",local_seq=1,updated_at=os.time()}))
+        local sync=screens:syncCenter(); paint()
+        local row
+        for _,r in ipairs(sync.rows) do if r.key=="sync_progress" then row=r end end
+        assert(row and row.text=="用本机进度覆盖网站" and row.callback,"sync page lacks the overwrite action")
+        row.callback(); paint()
+        local box=UIManager._window_stack[#UIManager._window_stack].widget
+        assert(box.ok_callback and overwrite_calls==0,"overwrite ran without confirmation")
+        UIManager:close(box); box.ok_callback()
         assert(overwrite_calls==1,"overwrite button did not dispatch its action")
+        sync:close()
         Device.screen:shot(evidence.."/local-overwrite-button.png")
         print("PASS native My-page overwrite button replaces the persistent pending status")
         complete=true; UIManager:quit(0)

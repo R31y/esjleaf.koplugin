@@ -3,9 +3,10 @@
 local ImageProbe = {}
 
 ImageProbe.SOURCE_LIMIT = 16 * 1024 * 1024
--- MuPDF decodes the full source raster before scaling, so this bounds the worker's transient
--- memory: 9 Mi pixels is at most 36 MiB as RGBA (an A4 scan at 300 dpi, 2480x3508, still fits).
-ImageProbe.PIXEL_LIMIT = 9 * 1024 * 1024
+-- MuPDF and libwebp decode the source raster before scaling, so this bounds the worker's transient
+-- memory: 16 Mi pixels covers 3500x3500 Novelpia PNGs and 2900x4215 WebPs (~80 MiB peak working
+-- memory for still WebP RGBA + BB8 before freeing) while rejecting decompression bombs.
+ImageProbe.PIXEL_LIMIT = 16 * 1024 * 1024
 ImageProbe.SIDE_LIMIT = 8192
 
 local function u16(s,p) local a,b=s:byte(p,p+1); return b and a*256+b or 0 end
@@ -14,11 +15,19 @@ local function dimensions(bytes, mime)
     if mime=="image/png" and bytes:sub(1,8)=="\137PNG\13\10\26\10"
         and #bytes>=33 and u32(bytes,9)==13 and bytes:sub(13,16)=="IHDR" then
         local cursor=9
+        local saw_iend=false
         while cursor+11<=#bytes do
             local size=u32(bytes,cursor)
-            if cursor+size+11>#bytes or bytes:sub(cursor+4,cursor+7)=="acTL" then return nil end
+            local chunk_type=bytes:sub(cursor+4,cursor+7)
+            if cursor+size+11>#bytes or chunk_type=="acTL" then return nil end
+            if chunk_type=="IEND" then
+                if size~=0 then return nil end
+                saw_iend=true
+                break
+            end
             cursor=cursor+size+12
         end
+        if not saw_iend then return nil end
         return u32(bytes,17),u32(bytes,21)
     elseif mime=="image/webp" and #bytes>=30 and bytes:sub(1,4)=="RIFF" and bytes:sub(9,12)=="WEBP" then
         local function le(p,n) local v=0; for i=n-1,0,-1 do v=v*256+bytes:byte(p+i) end; return v end

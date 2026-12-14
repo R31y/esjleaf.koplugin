@@ -53,10 +53,20 @@ local function cookie_sig(jar)
     local parts = {}
     for i = 1, #jar do
         local c = jar[i]
-        if type(c) == "table" then parts[#parts + 1] = tostring(c.name) .. "=" .. tostring(c.value) end
+        if type(c) == "table" then
+            parts[#parts + 1] = table.concat({
+                tostring(c.name or ""),
+                tostring(c.value or ""),
+                tostring(c.domain or ""),
+                tostring(c.path or ""),
+                tostring(c.expires or ""),
+                c.secure == false and "0" or "1",
+                c.host_only == false and "0" or "1",
+            }, "\31")
+        end
     end
     table.sort(parts)
-    return table.concat(parts, ";")
+    return table.concat(parts, "\30")
 end
 
 local function secret_key(account_key, job_id, chapter_key)
@@ -349,6 +359,10 @@ function Queue:_ensureWorkerSession(ctx)
     local snap = ctx.snapshot
     local key = snap and snap.account and snap.account.account_key
     local gen = snap and snap.generation or 0
+    if type(self.bus.ensureSession) == "function" then
+        -- The bus keeps one record of what the worker holds, shared with cover lookups.
+        return self.bus:ensureSession(key, gen, snap and snap.jar or {})
+    end
     local sig = cookie_sig(snap and snap.jar)
     if self._synced_account ~= key or self._synced_gen ~= gen then
         self.bus:onSessionChanged(gen, snap and snap.jar or {})

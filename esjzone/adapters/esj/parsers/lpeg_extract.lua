@@ -58,6 +58,21 @@ local function has_class(class_attr, target)
     return false
 end
 
+-- Catalogs without <details> mark volumes with text-only <p class="non"> rows: each chapter after
+-- such a heading (until the next one) belongs to it. `headings` = {{title, at}} where `at` is the
+-- number of catalog entries emitted before the heading. Shared by the LPeg and DOM parsers.
+function M.applyHeadingVolumes(entries, headings)
+    if #headings == 0 then return end
+    local h = 0
+    for i = 1, #entries do
+        while headings[h + 1] and headings[h + 1].at < i do h = h + 1 end
+        if h > 0 then
+            entries[i].volume_id = "heading-" .. h
+            entries[i].volume_title = headings[h].title
+        end
+    end
+end
+
 local function clean_text(raw)
     return (H.decode(raw or ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -643,7 +658,9 @@ function M.detail(source, id, limits)
         card_other = 0,
         widget_tags = 0,
         chapter_list = 0,
+        in_chapter_a = 0,
     }
+    local headings, chapter_a_opened, details_seen = {}, 0, false
     local details_stack = {}
 
     local function pick_cover(priority, attrs)
@@ -680,6 +697,10 @@ function M.detail(source, id, limits)
         elseif cap.kind == "fav" then
             if txt:find("取消", 1, true) or txt:find("已收藏", 1, true) then cap.slot.state = true
             elseif txt:find("收藏", 1, true) then cap.slot.state = false end
+        elseif cap.kind == "heading" then
+            if chapter_a_opened == cap.anchors_before and txt ~= "" then
+                headings[#headings + 1] = {title = txt, at = cap.at}
+            end
         elseif cap.kind == "summary" and cap.details_ref and cap.details_ref.title == nil then
             cap.details_ref.title = txt
         elseif cap.kind == "chapter_a" then
@@ -802,6 +823,7 @@ function M.detail(source, id, limits)
 
                 -- Evaluate descendant selectors against ANCESTOR ctx BEFORE incrementing for current element!
                 local is_details = false
+                if tag == "details" and ctx.chapter_list > 0 then details_seen = true end
                 if tag == "details" and ctx.chapter_list > 0 and not is_void then
                     is_details = true
                     details_stack[#details_stack + 1] = {id = "volume-" .. elem_index, title = nil}
@@ -877,7 +899,11 @@ function M.detail(source, id, limits)
                 if tag == "summary" and #details_stack > 0 then
                     add_cap({kind = "summary", details_ref = details_stack[#details_stack]})
                 end
+                if tag == "p" and has_class(cls, "non") and ctx.chapter_list > 0 and ctx.in_chapter_a == 0 then
+                    add_cap({kind = "heading", at = #entries, anchors_before = chapter_a_opened})
+                end
                 if tag == "a" and ctx.chapter_list > 0 then
+                    chapter_a_opened = chapter_a_opened + 1
                     add_cap({
                         kind = "chapter_a",
                         href = attrs.href,
@@ -905,6 +931,7 @@ function M.detail(source, id, limits)
                 if has_class(cls, "card-ep") then inc("card_ep") end
                 if has_class(cls, "card-other") then inc("card_other") end
                 if has_class(cls, "widget-tags") then inc("widget_tags") end
+                if tag == "a" and ctx.chapter_list > 0 and not is_void then inc("in_chapter_a") end
 
                 local is_chapter_list = false
                 if aid == "chapterList" and not catalog_found then
@@ -977,6 +1004,7 @@ function M.detail(source, id, limits)
             e._details_ref = nil
         end
     end
+    if not details_seen then M.applyHeadingVolumes(entries, headings) end
 
     local cover_url
     for p = 1, 6 do

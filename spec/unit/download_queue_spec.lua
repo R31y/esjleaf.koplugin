@@ -430,6 +430,43 @@ return function(t)
         t.eq(h.download:list()[1].state, "FAILED", "exhausted storage retries must terminate job")
     end)
 
+    t.test("Bus:ensureSession resets on a new account or generation, pushes new cookies, else does nothing", function()
+        local Bus = require("esjzone.worker.bus")
+        local b = Bus.new{staging_dir = tmpdir(), config = {origin = "http://127.0.0.1:9", test_mode = true}}
+        local resets, pushes = 0, 0
+        local on_changed, update = b.onSessionChanged, b.updateCookies
+        b.onSessionChanged = function(...) resets = resets + 1; return on_changed(...) end
+        b.updateCookies = function(...) pushes = pushes + 1; return update(...) end
+        local jar = {{name = "sid", value = "a"}}
+        b:ensureSession("acct-1", 3, jar)
+        t.eq(resets, 1, "the first sync resets the worker session")
+        b._retry_until = 9999
+        b:ensureSession("acct-1", 3, {{name = "sid", value = "a"}})
+        t.eq(resets + pushes, 1, "an unchanged session costs nothing")
+        b:ensureSession("acct-1", 3, {{name = "sid", value = "b"}})
+        t.eq(pushes, 1); t.eq(b._retry_until, 9999, "new cookies of the same session keep Retry-After")
+        t.eq(b:_buildConfigPayload().cookies[1].value, "b")
+        b:ensureSession("acct-2", 3, {})
+        t.eq(resets, 2, "another account resets"); t.eq(b._retry_until, nil)
+        b:ensureSession("acct-2", 4, {})
+        t.eq(resets, 3, "another generation resets")
+        -- Direct onSessionChanged invalidates ensureSession cache so re-syncing does not drift.
+        b:ensureSession("acct-3", 5, {{name = "sid", value = "a", domain = "127.0.0.1", path = "/"}})
+        local r_before = resets
+        b:onSessionChanged(5, {{name = "sid", value = "b", domain = "127.0.0.1", path = "/"}})
+        t.eq(resets, r_before + 1)
+        b:ensureSession("acct-3", 5, {{name = "sid", value = "a", domain = "127.0.0.1", path = "/"}})
+        t.eq(b:_buildConfigPayload().cookies[1].value, "a", "ensureSession after direct reset must not drift")
+        -- Changing cookie attributes (e.g. expires) triggers an updateCookies push.
+        local p_before = pushes
+        b:ensureSession("acct-3", 5, {{name = "sid", value = "a", domain = "127.0.0.1", path = "/", expires = 9999999999}})
+        t.eq(pushes, p_before + 1, "attribute change must push updated cookies")
+        -- Direct configure invalidates _synced_sig so ensureSession pushes back original cookies.
+        b:configure({origin = "http://127.0.0.1:9", test_mode = true, cookies = {{name = "sid", value = "c", domain = "127.0.0.1", path = "/"}}})
+        b:ensureSession("acct-3", 5, {{name = "sid", value = "a", domain = "127.0.0.1", path = "/", expires = 9999999999}})
+        t.eq(b:_buildConfigPayload().cookies[1].value, "a", "ensureSession after direct configure must not drift")
+    end)
+
     t.test("Bus:updateCookies updates _config.cookies without resetting Retry-After", function()
         local Bus = require("esjzone.worker.bus")
         local b = Bus.new{staging_dir = tmpdir(), config = {origin = "http://127.0.0.1:9", test_mode = true}}

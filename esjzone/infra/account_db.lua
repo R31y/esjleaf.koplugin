@@ -620,6 +620,13 @@ local function bump_family_gen(self, book_id, kind, volume_key)
         ON CONFLICT(family_key) DO UPDATE SET gen = gen + 1;]], fk)
 end
 
+local function file_size(path)
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok then ok, lfs = pcall(require, "lfs") end
+    if not ok or type(path) ~= "string" then return nil end
+    return lfs.attributes(path, "size")
+end
+
 local function pub_identity(record)
     local kind = record.kind or "custom_selection"
     local volume_key = record.volume_key
@@ -720,7 +727,9 @@ function AccountDB:commitPublication(record, opts)
                 {pub_id = pub_id, book_id = record.book_id, kind = kind, volume_key = volume_key, pinned = pinned},
                 {rend_id = new_rend_id, revision = tostring(record.revision or ""),
                     epub_path = record.epub_path, title = record.title, book_title = record.book_title,
-                    author = record.author, source_url = record.source_url},
+                    author = record.author, source_url = record.source_url,
+                    -- Recorded once here, so storage totals never stat every EPUB on the UI thread.
+                    epub_size = tonumber(record.epub_size) or file_size(record.epub_path)},
                 record.entries)
             if not uok then return nil, ue end
         end
@@ -1527,14 +1536,20 @@ function AccountDB:browseCacheStats()
     return {count = row and row[1] or 0, bytes = row and row[2] or 0}
 end
 -- Books with an active publication, split into pinned offline downloads and online preloads.
+-- Active offline downloads (pinned) and online preloads: distinct books and EPUB bytes as
+-- recorded at registration; `*_unknown` counts files whose size was not recorded.
 function AccountDB:publicationHoldings()
     local rows, err = self.db:queryAll(
-        [[SELECT pinned, COUNT(DISTINCT book_id) FROM publications
-          WHERE active_rend_id IS NOT NULL GROUP BY pinned;]], {})
+        [[SELECT p.pinned, COUNT(DISTINCT p.book_id), COALESCE(SUM(r.epub_size), 0),
+                 SUM(CASE WHEN r.epub_size IS NULL THEN 1 ELSE 0 END)
+          FROM publications p JOIN publication_renditions r ON r.rend_id = p.active_rend_id
+          WHERE r.archived = 0 GROUP BY p.pinned;]], {})
     if not rows then return nil, err end
-    local out = {pinned_books = 0, preload_books = 0}
+    local out = {pinned_books = 0, preload_books = 0, pinned_bytes = 0, preload_bytes = 0,
+        pinned_unknown = 0, preload_unknown = 0}
     for _, r in ipairs(rows) do
-        if tonumber(r[1]) == 1 then out.pinned_books = r[2] else out.preload_books = r[2] end
+        local k = tonumber(r[1]) == 1 and "pinned" or "preload"
+        out[k .. "_books"], out[k .. "_bytes"], out[k .. "_unknown"] = r[2], r[3], r[4]
     end
     return out
 end

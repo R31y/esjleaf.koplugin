@@ -19,7 +19,7 @@ local function neighbor(entries,from,step)
         i=i+step
     end
 end
-local ESJ=WidgetContainer:extend{name="esjzone",is_doc_only=false,version="0.2.0-dev"}
+local ESJ=WidgetContainer:extend{name="esjzone",is_doc_only=false,version="1.1.0"}
 local shared_covers
 local shared_downloads
 local shared_flush_missed
@@ -61,6 +61,12 @@ function ESJ:coverService()
     if not shared_covers then
         local Covers=require("esjzone.services.covers")
         shared_covers=Covers.new{store=shared_app.store,bus=shared_bus,http=shared_app.client and shared_app.client.http,
+            -- Shelves carry no cover URLs and ESJ Zone shows book details only when signed in.
+            ensure_session=function()
+                local snap=shared_app.client:snapshot()
+                local key=snap.account and snap.account.account_key
+                if key then shared_bus:ensureSession(key,snap.generation,snap.jar) end
+            end,
             schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end,
             unschedule=function(fn) UIManager:unschedule(fn) end}
         require("esjzone.ui.kit").setCoverLoader(function(token) return shared_covers:image(token) end)
@@ -160,7 +166,9 @@ function ESJ:downloadSummary()
 end
 function ESJ:onAccountChanged()
     local snap=self.app.client:snapshot()
-    if shared_bus then shared_bus:onSessionChanged(snap.generation or 0, snap.jar or {}) end
+    if shared_bus then
+        shared_bus:ensureSession(snap.account and snap.account.account_key,snap.generation or 0,snap.jar or {})
+    end
     if shared_downloads then shared_downloads:onAccountChanged() end
     broadcast_strip(nil)
 end
@@ -178,7 +186,8 @@ function ESJ:init()
         shared_source=EsjDataSource.new{client=client}
         shared_bus=WorkerBus.new{
             staging_dir=data_root.."/staging",
-            config={origin=origin or "https://www.esjzone.cc",test_mode=test_mode,keep_alive=true,allow_gzip=false},
+            -- gzip verified on the real site 2026-12-13 (docs/protocol.md L5); illustrations stay identity.
+            config={origin=origin or "https://www.esjzone.cc",test_mode=test_mode,keep_alive=true,allow_gzip=true},
         }
     end
     self.app=shared_app
@@ -402,7 +411,8 @@ function ESJ:schedulePreload()
         self.preload_timer=nil
         if self.suspended or self.preloaded or not (self.ui and self.ui.document) then return end
         local context=self:readingContext(); if not context then return end
-        local count=tonumber(self.screens:preferences().preload) or 1
+        -- 0, 1 or 2 chapters in each direction (older stored values above 2 act as 2).
+        local count=math.max(0,math.min(2,tonumber(self.screens:preferences().preload) or 1))
         local pending,bounds={},{context.last,context.first}
         for _=1,count do
             for direction,step in ipairs({1,-1}) do
@@ -1000,8 +1010,9 @@ function ESJ:rememberSyncStatus(result,e,id)
             {account_key=account and account.account_key,generation=snapshot.generation,retry_at=os.time()+60} or nil
     end
 end
-function ESJ:overwriteLocalProgress(book_id) return self:flushPending(true,true,book_id) end
-function ESJ:flushPending(explicit,overwrite_local,book_id)
+function ESJ:overwriteLocalProgress(book_id,on_done) return self:flushPending(true,true,book_id,on_done) end
+-- on_done runs after the sends finished (or failed) and when there was nothing to send.
+function ESJ:flushPending(explicit,overwrite_local,book_id,on_done)
     if self.suspended then return end
     if self.sync_flushing then if explicit then self.screens:info("正在同步，请稍候") end; return end
     local snapshot=self.app.client:snapshot()
@@ -1028,10 +1039,16 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
     local services,e=self:services(); if not services then if explicit then self.screens:error(e) end; return end
     local publication_ids,pe=services.store:listPublicationBookIds()
     if not publication_ids then if explicit then self.screens:error(pe) end; return end
+    -- book_id: one id, or a set {[id]=true} confirmed by the user (nothing outside it is sent).
+    local function allowed(id)
+        if not book_id then return true end
+        if type(book_id)=="table" then return book_id[id]==true end
+        return id==tostring(book_id)
+    end
     local ids,seen={},{}
     local function add(id)
         id=tostring(id)
-        if id:match("^%d+$") and not seen[id] and (not book_id or id==tostring(book_id)) then ids[#ids+1]=id; seen[id]=true end
+        if id:match("^%d+$") and not seen[id] and allowed(id) then ids[#ids+1]=id; seen[id]=true end
     end
     for _,id in ipairs(publication_ids) do add(id) end
     -- Reading records outlive deleted downloads, so enumerate them from the account store.
@@ -1041,7 +1058,7 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
         if not names then if explicit then self.screens:error(ke) end; return end
         for _,name in ipairs(names) do add(name) end
     end
-    if book_id then add(book_id) end
+    if book_id and type(book_id)~="table" then add(book_id) end
     table.sort(ids)
     local pending={}
     for _,id in ipairs(ids) do
@@ -1052,6 +1069,7 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
     end
     if #pending==0 then
         if explicit then self:rememberSyncStatus({state="idle"}); self.screens:info(overwrite_local and "还没有本机阅读记录" or "没有需要同步的进度") end
+        if on_done then on_done() end
         return
     end
     self.sync_flushing=true
@@ -1078,7 +1096,7 @@ function ESJ:flushPending(explicit,overwrite_local,book_id)
             if still_pending then self:rememberSyncStatus({state=still_pending}) end
             if explicit then self.screens:info(still_pending and "已尝试写入，但网站记录尚未更新；本机进度已保留，可再次点击重试。"
                 or overwrite_local and "已用本机进度覆盖网站" or "同步完成") end
-        end,function() self.sync_flushing=nil end)
+        end,function() self.sync_flushing=nil; if on_done then on_done() end end)
     end)
 end
 function ESJ:resumeCovers()

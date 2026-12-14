@@ -20,7 +20,7 @@ local function failure(code, retryable) return nil, {code = code, message = code
 function Covers.new(opts)
     assert(type(opts) == "table" and opts.store, "Covers needs the global store")
     return setmetatable({
-        store = opts.store, bus = opts.bus, http = opts.http,
+        store = opts.store, bus = opts.bus, http = opts.http, ensure_session = opts.ensure_session,
         -- schedule(delay_s, fn): one-shot timer, used only while rate limited or the bus is full.
         timer = opts.schedule, unschedule = opts.unschedule,
         clock = opts.clock or os.time,
@@ -510,8 +510,8 @@ function Covers:_submit(book, target)
             local code = err and err.code
             if LIFECYCLE[code] and self.bus.isPaused and self.bus:isPaused() then
                 self._paused = true
-            elseif err and err.lifecycle or code == "SUSPENDED" or code == "CANCELLED" then
-                failed = false -- a cancellation from an earlier suspend/disconnect: no attempt used
+            elseif err and err.lifecycle or code == "SUSPENDED" or code == "CANCELLED" or code == "ACCOUNT_CHANGED" then
+                failed = false -- lifecycle/session rollover cancellation: no attempt used
             elseif code == "IPC_BACKPRESSURE" then
                 stalled = true
             elseif code == "RATE_LIMITED" then
@@ -553,6 +553,8 @@ function Covers:_submit(book, target)
         self._stalled = false
         self:_pump()
     end
+    -- A lookup reads the detail page with the session, so the worker gets the current one first.
+    if url == nil and self.ensure_session then self.ensure_session() end
     local payload = {book_id = id, url = url, variant = self.variant, max_w = CoverCodec.MAX_W, max_h = CoverCodec.MAX_H}
     local job, e = self.bus:submit("fetch_cover", payload, {lane = "cover"}, finish)
     sync = false

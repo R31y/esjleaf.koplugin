@@ -559,6 +559,12 @@ local function execute_once(entry, method, req_bytes, opts, deadline, clock, sel
             encoding = "gzip"
         elseif ce_raw == "deflate" and allow_gzip then
             encoding = "deflate"
+        elseif opts.allow_raw_unknown_encoding == true and not allow_gzip
+            and ce_raw ~= "gzip" and ce_raw ~= "x-gzip" and ce_raw ~= "deflate" then
+            -- Some image hosts (e.g. meee.com.tw) send spurious Content-Encoding headers like
+            -- "base64" on raw JPEG bytes even for Accept-Encoding: identity; callers must verify
+            -- the image file signature afterward.
+            encoding = "identity"
         else
             return nil, {code = "UNSUPPORTED_ENCODING", message = "不支援的回應壓縮格式：" .. ce_raw, retryable = false}, false
         end

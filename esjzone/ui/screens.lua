@@ -372,9 +372,14 @@ local SHELF_TABS={{"favorites","收藏"},{"history","记录"},{"local","已下�
 function Screens:libraryView(options)
     local Library=require("esjzone.ui.library")
     local view
+    options.density=options.density or self:preferences().grid_density
+    -- The download strip is part of the first layout, so a restored anchor is resolved with it.
+    if options.progress_strip==nil then options.progress_strip=self:progressStrip() end
     local state=options.restore_state and options.state_key and self:rootState(options.state_key)
     if state and state.fetched_at and os.time()-state.fetched_at<CACHE_MAX_AGE then
         options.books,options.page,options.on_next,options.total_books=state.books,state.page,state.on_next,state.total_books
+        -- The first visible book, not the page number: a density change repacks the pages.
+        options.anchor=state.anchor
         options.extended=state.extended
         options.fetched_at=state.fetched_at
     end
@@ -449,7 +454,7 @@ function Screens:libraryView(options)
         local current=self.app:account()
         if options.state_key and owner==(current and current.account_key) then self:rootState(options.state_key,
             {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at,
-                extended=view.extended}) end
+                extended=view.extended,anchor=(view:visibleBooks()[1] or {}).book_id}) end
         if self.library==view then self.library=nil end
     end
     view=Library:new(options)
@@ -466,6 +471,7 @@ function Screens:home()
         empty_text="登录 ESJ Zone，浏览推荐、收藏与观看记录。\n已下载的小说可以离线继续阅读。",
         empty_action={text="登录 ESJ Zone",callback=function() self:login() end}}
 end
+local DENSITY_LABEL={compact="紧凑",standard="标准",comfortable="舒适"}
 function Screens:more()
     local prefs,prefs_err=self:preferences()
     local prefs_committed=require("esjzone.domain.util").copy(prefs)
@@ -479,46 +485,163 @@ function Screens:more()
             K.text(name,{size=26,bold=true,title=true,width=width}),K.vspace(K.px(4)),
             K.text(state,{size=14,color=K.MUTED,width=width}),K.vspace(K.px(14)),K.rule(width,{color=K.BLACK})}
     end
+    -- One preference change: save, apply, and rebuild from a fresh read (a transient read error
+    -- must not outlive this screen).
+    local function set_pref(key,value,apply)
+        prefs[key]=value
+        local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,key)
+        if ok and apply then apply() end
+        self:more()
+        if not ok then return self:error(e) end
+    end
+    local preload=math.min(2,tonumber(prefs.preload) or 1)
+    local preload_label=preload==0 and "关闭" or ("前后 "..preload.." 章")
+    local density=DENSITY_LABEL[prefs.grid_density] and prefs.grid_density or "standard"
     local view
     view=require("esjzone.ui.rows"):new{title="我的",card=card,nav=self:nav("me"),actions=self:rootActions{},rows={
-        {section=true,text="阅读"},
-        {text="下载任务",callback=function() self:jobs() end},
-        {key="sync_progress",text="用本机进度覆盖网站",button=true,callback=function() self.plugin:overwriteLocalProgress() end},
-        {section=true,text="显示"},
-        {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
-            prefs.covers=prefs.covers==false
-            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"covers")
-            if ok then
-                local enabled=prefs.covers~=false
-                self:coverService():setEnabled(enabled)
-                if enabled then self:requeueOpenCovers() end
-            end
-            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
-            if not ok then self:more(); return self:error(e) end
-            self:more()
-        end},
-        {text="预加载章节",value="前后各 "..(tonumber(prefs.preload) or 1).." 章",callback=function()
-            prefs.preload=((tonumber(prefs.preload) or 1)+1)%4
-            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"preload")
-            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
-            if not ok then self:more(); return self:error(e) end
-            self:more()
-        end},
         {section=true,text="账号"},
         {text=account and "账号" or "登录 ESJ Zone",value=account and (account.auth_state=="EXPIRED" and "已过期" or "已登录") or nil,
             callback=function() if account then self:account() else self:login() end end},
         {text="记住密码",value=prefs.remember_password==false and "关" or "开",callback=function()
-            prefs.remember_password=prefs.remember_password==false
-            local ok,e=self:savePreferences(prefs,prefs_err,prefs_committed,"remember_password")
-            -- Rebuild from a fresh read, so a transient read error does not outlive this screen.
-            if not ok then self:more(); return self:error(e) end
-            if not prefs.remember_password then self.app:clearCredentials() end
-            self:more()
+            set_pref("remember_password",prefs.remember_password==false,function()
+                if not prefs.remember_password then self.app:clearCredentials() end
+            end)
         end},
-        {section=true,text="存储"},
+        {section=true,text="阅读与同步"},
+        {text="预加载章节",value=preload_label,callback=function()
+            local choices={}
+            for _,n in ipairs({0,1,2}) do
+                choices[#choices+1]={text=n==0 and "关闭" or ("前后各 "..n.." 章"),checked=n==preload,
+                    callback=function() set_pref("preload",n) end}
+            end
+            self:choose("预加载章节",choices)
+        end},
+        {text="阅读进度同步",callback=function() self:syncCenter() end},
+        {section=true,text="下载与存储"},
+        {text="下载任务",callback=function() self:jobs() end},
         {text="存储与缓存",callback=function() self:storage() end},
+        {section=true,text="外观与诊断"},
+        {text="封面",value=prefs.covers==false and "已隐藏" or "显示",callback=function()
+            set_pref("covers",prefs.covers==false,function()
+                local enabled=prefs.covers~=false
+                self:coverService():setEnabled(enabled)
+                if enabled then self:requeueOpenCovers() end
+            end)
+        end},
+        {text="书架网格",value=DENSITY_LABEL[density],callback=function()
+            local choices={}
+            for _,key in ipairs({"compact","standard","comfortable"}) do
+                choices[#choices+1]={text=DENSITY_LABEL[key],checked=key==density,callback=function()
+                    set_pref("grid_density",key)
+                end}
+            end
+            self:choose("书架网格",choices)
+        end},
+        {text="关于与诊断",callback=function() self:diagnostics() end},
     },on_close=function() if self.library==view then self.library=nil end end}
     return self:showRoot(view)
+end
+-- Reading-progress sync (UX_SPEC §3.9): pending records, a manual send, and the overwrite of the
+-- website by local positions behind a confirmation that names its scope.
+function Screens:syncCenter()
+    local view,rows
+    local account=self.app:account()
+    local owner=account and account.account_key
+    -- Called when a send finishes: redraw only if this page is still open for the same account.
+    local function refresh()
+        local now=self.app:account()
+        if view and not view.closed and (now and now.account_key)==owner then
+            view.rows=rows(); view:invalidateRows(); view:refreshBody()
+        end
+    end
+    rows=function()
+        local store=self.app:accountStore()
+        if not store then
+            return {{text="登录后才能同步阅读进度",callback=function() self:login() end}}
+        end
+        local outbox=store.listOutboxBookIds and store:listOutboxBookIds()
+        local progress=store.listProgressBookIds and store:listProgressBookIds()
+        -- The overwrite writes only books with a local reading position (ESJ:flushPending reads
+        -- getProgress for each candidate); downloads that were never read are not counted.
+        local function eligible(list)
+            local set,n={},0
+            for _,id in ipairs(list or {}) do
+                id=tostring(id)
+                if id:match("^%d+$") and not set[id] then set[id]=true; n=n+1 end
+            end
+            return set,n
+        end
+        local scope_set,scope
+        if progress then scope_set,scope=eligible(progress) end
+        local list={
+            {section=true,text="状态"},
+            {text="待同步",value=outbox and (#outbox.." 本") or "无法读取"},
+            {text="立即发送待同步记录",callback=outbox and #outbox>0 and function()
+                if self.plugin and self.plugin.flushPending then self.plugin:flushPending(true,false,nil,refresh) end
+            end or nil},
+            {section=true,text="覆盖网站"},
+            {key="sync_progress",text="用本机进度覆盖网站",subtitle="网站上较新的阅读位置会被替换",
+                value=scope and (scope.." 本") or "无法读取",callback=scope and scope>0 and function()
+                self:showWindow(ConfirmBox:new{
+                    text="把本机 "..scope.." 本作品的阅读位置写到网站？\n网站的「最後觀看」会改为本机的章节，网站上较新的位置会被替换。",
+                    ok_text="覆盖网站",ok_callback=function()
+                        -- Exactly the confirmed books: if a position appeared or went away meanwhile
+                        -- (e.g. a save on suspend), the page is redrawn and asks again.
+                        local now_account=self.app:account()
+                        local current=(now_account and now_account.account_key)==owner and store:listProgressBookIds()
+                        local now_set,now_n=eligible(current)
+                        local same=current and now_n==scope
+                        if same then for id in pairs(scope_set) do if not now_set[id] then same=false end end end
+                        if not same then
+                            refresh()
+                            return self:notify("阅读记录有变化，请重新确认")
+                        end
+                        if self.plugin and self.plugin.overwriteLocalProgress then self.plugin:overwriteLocalProgress(scope_set,refresh) end
+                    end})
+            end or nil},
+        }
+        return list
+    end
+    view=require("esjzone.ui.rows"):new{title="阅读进度同步",back=true,rows=rows()}
+    self:showWindow(view)
+    return view
+end
+-- About and diagnostics (UX_SPEC §3.9): versions, device, and an export of an allowlisted
+-- summary (no account, cookies, titles or paths).
+function Screens:diagnostics()
+    local Device=require("device")
+    local meta_ok,meta=pcall(dofile,(self.plugin and self.plugin.path or ".").."/_meta.lua")
+    local version=meta_ok and type(meta)=="table" and meta.version or "unknown"
+    local ko_ok,ko=pcall(function() return require("version"):getCurrentRevision() end)
+    local ko_version=ko_ok and ko or "unknown"
+    local Telemetry=require("esjzone.infra.telemetry")
+    local screen=Device.screen and string.format("%d×%d @%d dpi",Device.screen:getWidth(),Device.screen:getHeight(),
+        Device.screen:getDPI()) or "unknown"
+    local view
+    local function export()
+        local Codec=require("esjzone.infra.codec")
+        local summary={plugin_version=version,koreader_version=ko_version,device=Device.model or "unknown",screen=screen,
+            telemetry=Telemetry.enabled() and Telemetry.snapshot() or nil,generated_at=os.time()}
+        local path=self.app.root.."/diagnostics.json"
+        local f=io.open(path,"wb")
+        if not f then return self:error{code="DISK_FULL",message="无法写入诊断文件"} end
+        local wrote=f:write(Codec.encode(summary))
+        local closed=f:close()
+        if not wrote or not closed then return self:error{code="DISK_FULL",message="无法写入诊断文件"} end
+        self:info("诊断信息已保存到：\n"..path.."\n不含账号、Cookie、书名或阅读记录。")
+    end
+    view=require("esjzone.ui.rows"):new{title="关于与诊断",back=true,rows={
+        {section=true,text="版本"},
+        {text="ESJReader",value=version},
+        {text="KOReader",value=ko_version},
+        {text="设备",value=Device.model or "unknown"},
+        {text="屏幕",value=screen},
+        {section=true,text="诊断"},
+        {text="性能计数",value=Telemetry.enabled() and "开启" or "关闭",subtitle="以 ESJ_BENCH=1 启动 KOReader 时开启，只记录在本机"},
+        {text="导出诊断信息",callback=export},
+    }}
+    self:showWindow(view)
+    return view
 end
 local function format_bytes(n)
     n=tonumber(n) or 0
@@ -536,6 +659,9 @@ function Screens:storage()
         local g=global.storageStats and global:storageStats()
         local a=store and store.browseCacheStats and store:browseCacheStats()
         local held=store and store.publicationHoldings and store:publicationHoldings()
+        local function size_of(kind)
+            return format_bytes(held[kind.."_bytes"])..((held[kind.."_unknown"] or 0)>0 and "+" or "")
+        end
         local cover_value=g and (g.cover_count.." 张 · "..format_bytes(g.cover_bytes)) or "无法读取"
         local browse_value
         if g and (a or not store) then
@@ -585,7 +711,8 @@ function Screens:storage()
                 end)
             end},
             {section=true,text="离线内容"},
-            {text="本机作品",subtitle=held and ("离线下载 "..held.pinned_books.." 本 · 在线预加载 "..held.preload_books.." 本") or nil,
+            {text="本机作品",subtitle=held and ("离线下载 "..held.pinned_books.." 本 · "..size_of("pinned")
+                    .."　在线预加载 "..held.preload_books.." 本 · "..size_of("preload")) or nil,
                 value=held and "管理" or (store and "无法读取" or "未登录"),
                 callback=store and function()
                     if not self.localLibrary then return end

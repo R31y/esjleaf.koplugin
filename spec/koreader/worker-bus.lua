@@ -96,6 +96,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path == "/detail/7003.html":
+            # Like ESJ Zone: book details only for a signed-in reader, a login page otherwise.
+            hdr = self.headers.get("Cookie")
+            signed_in = hdr is not None and "sid=reader" in hdr
+            if signed_in:
+                body = '<div class="book-detail"><h2>登录可见</h2></div><ul class="book-detail"><li>作者：作家</li></ul><div id="chapterList"></div>'
+            elif hdr:
+                self.send_response(400)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            else:
+                body = '<html><body><form action="/my/login">登入</form></body></html>'
+            body = body.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/forum/7004/1.html":
+            # Delayed 401/login-page response to simulate an old chapter expiring after same-gen cookie refresh.
+            time.sleep(0.25)
+            body = b'<html><body><form action="/my/login">login</form></body></html>'
+            self.send_response(401)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/echo-cookie":
             body = (self.headers.get("Cookie") or "NONE").encode("utf-8")
             self.send_response(200)
@@ -244,6 +274,55 @@ UIManager:scheduleIn(0.05, function()
         end
         assert(leftovers == 0, "a failed cover must not leave staged files")
         print("PASS worker fetch_cover: anonymous detail resolution, missing cover, failure without staging (" .. tostring(cerr.code) .. ")")
+
+        -- 2C. Details visible only when signed in: clear earlier cookies first so the anonymous
+        -- check truly sends no Cookie header; then verify signed-in lookup works.
+        bus:onSessionChanged(10, {})
+        local anon_cover, anon_err = run_sync("fetch_cover", {book_id = "7003"}, {lane = "cover"})
+        assert(anon_cover == nil and anon_err and anon_err.code == "PARSE_CHANGED",
+            "fixture: cookie-free lookup must fail with PARSE_CHANGED, got " .. tostring(anon_err and anon_err.code))
+        bus:ensureSession("acct-signed", 11, {{name = "sid", value = "reader", domain = "127.0.0.1", path = "/", secure = false}})
+        local signed = assert(run_sync("fetch_cover", {book_id = "7003"}, {lane = "cover"}),
+            "a signed-in session must resolve covers of books visible only when signed in")
+        assert(signed.missing == true and signed.cover_url == "", "signed-in lookup result")
+
+        -- 2D. Same-generation account switch MUST still fence queued lookups so account A's job
+        -- never executes with account B's cookies.
+        bus:ensureSession("acct-A", 20, {{name = "sid", value = "oldA", domain = "127.0.0.1", path = "/", secure = false}})
+        local slow_err, queued_val, queued_err
+        bus:submit("http_request", {path = "/slow"}, {lane = "interactive"}, function(_, e) slow_err = e end)
+        bus:submit("fetch_cover", {book_id = "7003"}, {lane = "cover"}, function(v, e) queued_val, queued_err = v, e end)
+        socket.sleep(0.05)
+        -- Account B with the EXACT SAME foreground generation (20)!
+        bus:ensureSession("acct-B", 20, {{name = "sid", value = "reader", domain = "127.0.0.1", path = "/", secure = false}})
+        local fence_dl = Telemetry.now() + 5
+        while (not slow_err or (not queued_val and not queued_err)) and Telemetry.now() < fence_dl do
+            bus:_pollOnce(); socket.sleep(0.02)
+        end
+        assert(queued_val == nil and queued_err and queued_err.code == "ACCOUNT_CHANGED",
+            "same-generation account switch must fence queued cover lookup, got val="
+                .. tostring(queued_val ~= nil) .. " err=" .. tostring(queued_err and queued_err.code))
+
+        -- 2E. Same-generation cookie refresh while an old authenticated chapter request is in flight:
+        -- when the old request receives 401 and calls Client:_expire(), it must NOT wipe the renewed cookies!
+        bus:ensureSession("acct-C", 30, {{name = "sid", value = "expired-old", domain = "127.0.0.1", path = "/", secure = false}})
+        local ch_done, ch_err = false, nil
+        bus:submit("fetch_chapter", {entry = {chapter_key = "/forum/7004/1.html", source_url = "/forum/7004/1.html", title = "一", kind = "chapter"}},
+            {lane = "background"}, function(_, e) ch_done = true; ch_err = e end)
+        socket.sleep(0.05)
+        -- Foreground silent renewal pushes fresh cookies under the SAME generation 30 while /forum/7004/1.html is in flight.
+        bus:ensureSession("acct-C", 30, {{name = "sid", value = "reader", domain = "127.0.0.1", path = "/", secure = false}})
+        local ch_dl = Telemetry.now() + 5
+        while not ch_done and Telemetry.now() < ch_dl do
+            bus:_pollOnce(); socket.sleep(0.02)
+        end
+        assert(ch_done and ch_err and ch_err.code == "AUTH_REQUIRED",
+            "old in-flight chapter should fail with AUTH_REQUIRED, got " .. tostring(ch_err and ch_err.code))
+        -- Subsequent lookup must still hold the renewed `sid=reader` cookies!
+        local after_expire = assert(run_sync("fetch_cover", {book_id = "7003"}, {lane = "cover"}),
+            "old request _expire() wiped renewed same-generation cookies!")
+        assert(after_expire.missing == true and after_expire.cover_url == "")
+        print("PASS worker fetch_cover: signed-in lookup, same-gen account fence, same-gen renewal survives old 401")
 
         -- 3. Zero timers when idle.
         assert(bus:inFlightCount() == 0 and not bus:hasActiveTimer(), "bus must have ZERO active timers when idle")

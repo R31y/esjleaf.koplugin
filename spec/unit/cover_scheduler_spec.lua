@@ -66,6 +66,20 @@ return function(t)
         t.ok(staged and not fs.attributes(staged),"the discarded receipt's staged file was kept")
         t.eq(covers:token({book_id="1",cover_url="https://covers.invalid/1.png"}),nil)
     end)
+    t.test("A cover lookup (unknown URL) brings the worker session up to date first; a known URL does not",function()
+        local synced,at_submit=0,{}
+        local bus=fake_bus{on_submit=function() at_submit[#at_submit+1]=synced end}
+        local covers=Covers.new{store=MemoryStore.new(),bus=bus,ensure_session=function() synced=synced+1 end}
+        covers:schedule({{book_id="1"},{book_id="2",cover_url="https://covers.invalid/2.png"}},nil,function() end,"a")
+        t.eq(bus.submitted,2)
+        local lookup_first=bus.jobs[1].payload.url==nil
+        t.eq(synced,1,"exactly one sync, for the lookup")
+        t.eq(at_submit[lookup_first and 1 or 2],1,"the session was synced before the lookup was submitted")
+        t.eq(at_submit[lookup_first and 2 or 1],lookup_first and 1 or 0)
+        -- ACCOUNT_CHANGED is a lifecycle rollover and must not charge a failed retry attempt.
+        bus:complete("2",false,nil,"ACCOUNT_CHANGED")
+        t.eq(failures(covers,"2"),nil,"ACCOUNT_CHANGED must not charge a cover failure attempt")
+    end)
     t.test("Stored covers are not scheduled again",function()
         local bus=fake_bus()
         local covers=Covers.new{store=MemoryStore.new(),bus=bus}

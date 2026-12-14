@@ -73,6 +73,20 @@ do
         {author = "乙", floor = "#2", time = "1 小时前", text = "生僻字" .. ext_b .. "保留", reply_key = "r2"},
     }}
     local view = assert(screens:showComments("第 1 章", "/forum/1/1.html", page)); paint()
+    assert(view._pager_h == 0, "single-page comments should collapse the empty pager strip")
+    -- Consistent two-pass geometry: rebuild() and refreshBody() use the exact same _body_h.
+    local bh_before, pc_before = view._body_h, view:pageCount()
+    view:refreshBody(); paint()
+    assert(view._body_h == bh_before and view._pager_h == 0 and view:pageCount() == pc_before,
+        "refreshBody changed collapsed single-page geometry")
+    -- If rows later grow past 1 page, refreshBody() rebuilds once to restore the pager.
+    local saved_rows = view.rows
+    local many = {}
+    for i = 1, 40 do many[i] = {text = "长评 " .. i, body = "第 " .. i .. " 条评论正文"} end
+    view.rows = many; view:invalidateRows(); view:refreshBody(); paint()
+    assert(view:pageCount() > 1 and view._pager_h > 0, "growing past 1 page did not restore pager")
+    view.rows = saved_rows; view:invalidateRows(); view:refreshBody(); paint()
+    assert(view:pageCount() == 1 and view._pager_h == 0, "shrinking back to 1 page via refreshBody did not collapse pager")
     assert(view.rows[1].text == "乙" and view.rows[2].text == "甲", "comments are not newest first")
     assert(view.rows[1].body == "生僻字" .. ext_b .. "保留", "a rare CJK character was dropped")
     assert(view.rows[2].body == "最早的评论", "emoji or variation selector kept: " .. view.rows[2].body)
@@ -132,8 +146,120 @@ do
     local view = assert(screens:more()); paint()
     local sections = {}
     for _, row in ipairs(view.rows) do if row.section then sections[#sections+1] = row.text end end
-    assert(table.concat(sections, ",") == "阅读,显示,账号,存储", "我的 sections: " .. table.concat(sections, ","))
-    assert(view.rows[3].text == "用本机进度覆盖网站", "the reading group changed order")
+    assert(table.concat(sections, ",") == "账号,阅读与同步,下载与存储,外观与诊断", "我的 sections: " .. table.concat(sections, ","))
+    local function my_row(v, text) for _, r in ipairs(v.rows) do if r.text == text then return r end end end
+    for _, r in ipairs(view.rows) do assert(r.text ~= "用本机进度覆盖网站", "overwrite is still a direct button on 我的") end
+    -- Preload is a choice of 关闭 / 前后 1 章 / 前后 2 章; the choice is saved.
+    my_row(view, "预加载章节").callback(); paint()
+    local sheet = top_view()
+    assert(table.concat(texts(sheet), ",") == "关闭,✓ 前后各 1 章,前后各 2 章", "preload sheet: " .. table.concat(texts(sheet), ","))
+    sheet.buttons[3][1].callback(); paint()
+    assert(global:getPreferences().preload == 2 and my_row(screens.library, "预加载章节").value == "前后 2 章", "preload not saved")
+    -- Grid density changes the real shelf root (tabs, navigation, notice strip) at every size.
+    local sizes = {}
+    local sample = {}
+    for i = 1, 60 do sample[i] = {book_id = "d" .. i, title = "书 " .. i} end
+    for _, d in ipairs({"compact", "standard", "comfortable"}) do
+        assert(global:setPreferences({grid_density = d}))
+        local shelf = assert(screens:libraryView{tab = "local", books = sample, notice = {text = "离线快照"}}); paint()
+        sizes[d] = shelf.page_size
+        shelf:close(); paint()
+    end
+    -- A density change keeps the first visible book of a restored shelf on screen.
+    local shelf = assert(screens:libraryView{tab = "local", books = sample, state_key = "density-test", restore_state = true,
+        fetched_at = os.time()}); paint()
+    shelf:goToPage(3); paint()
+    local first = shelf:visibleBooks()[1].book_id
+    shelf:close(); paint()
+    assert(global:setPreferences({grid_density = "compact"}))
+    shelf = assert(screens:libraryView{tab = "local", books = {}, state_key = "density-test", restore_state = true}); paint()
+    local kept = false
+    for _, b in ipairs(shelf:visibleBooks()) do if b.book_id == first then kept = true end end
+    assert(kept, "a density change lost the shelf position")
+    shelf:close(); paint()
+    -- An anchor on the trailing short screen of a list with more website pages stays visible.
+    local Library = require("esjzone.ui.library")
+    local probe = Library:new{title = "书架", books = {}}
+    local per = probe.page_size; probe:free()
+    local long = {}
+    for i = 1, 3 * per + 2 do long[i] = {book_id = "t" .. i, title = "书 " .. i} end
+    local tail = Library:new{title = "书架", books = long, on_next = function() end, anchor = "t" .. (3 * per + 2)}
+    UIManager:show(tail); paint()
+    local last_seen = false
+    for _, b in ipairs(tail:visibleBooks()) do if b.book_id == "t" .. (3 * per + 2) then last_seen = true end end
+    assert(last_seen, "an anchor on the trailing short screen was clamped away")
+    tail:close(); paint()
+    -- With a download running, the strip is part of the first layout: a shelf saved with the
+    -- strip on page 2 reopens on the same books.
+    local plugin_before = screens.plugin
+    screens.plugin = {downloadSummary = function() return {text = "下载中 · 测试 1/5 章"} end}
+    shelf = assert(screens:libraryView{tab = "local", books = sample, state_key = "strip-test", restore_state = true,
+        fetched_at = os.time()}); paint()
+    assert(shelf.progress_strip, "the shelf opened without the running download strip")
+    shelf:goToPage(2); paint()
+    local strip_first = shelf:visibleBooks()[1].book_id
+    shelf:close(); paint()
+    shelf = assert(screens:libraryView{tab = "local", books = {}, state_key = "strip-test", restore_state = true}); paint()
+    kept = false
+    for _, b in ipairs(shelf:visibleBooks()) do if b.book_id == strip_first then kept = true end end
+    assert(kept, "the download strip moved the restored shelf position")
+    shelf:close(); paint()
+    screens.plugin = plugin_before
+    assert(global:setPreferences({grid_density = "standard"}))
+    assert(sizes.compact > sizes.standard and sizes.standard > sizes.comfortable,
+        string.format("density does not change the grid: %d %d %d", sizes.compact, sizes.standard, sizes.comfortable))
+    screens:more(); paint()
+    my_row(screens.library, "书架网格").callback(); paint()
+    top_view().buttons[3][1].callback(); paint()
+    assert(global:getPreferences().grid_density == "comfortable", "grid density not saved")
+    -- Sync page: the overwrite names its scope and runs only after confirmation.
+    local overwrites = 0
+    local sent_set
+    screens.plugin = {overwriteLocalProgress = function(_, set) overwrites = overwrites + 1; sent_set = set end, flushPending = function() end}
+    -- No local position: nothing to overwrite.
+    my_row(screens.library, "阅读进度同步").callback(); paint()
+    assert(my_row(top_view(), "用本机进度覆盖网站").callback == nil, "overwrite offered without any local position")
+    top_view():close(); paint()
+    -- One read book plus an unread download: the scope counts only the read one.
+    assert(account:saveProgress({book_id = "41", chapter_key = "/forum/41/1.html", local_seq = 1, updated_at = os.time()}))
+    local unread = data_root .. "/unread.epub"
+    local uf = assert(io.open(unread, "wb")); uf:write("x"); uf:close()
+    assert(account:commitPublication({book_id = "42", revision = "r42", epub_path = unread, title = "未读", book_title = "未读",
+        author = "A", kind = "offline_book",
+        entries = {{chapter_key = "/forum/42/1.html", title = "一", href = "c1.xhtml", content_revision = "c", spine_index = 1}}}))
+    assert(account:saveOutbox({book_id = "41", event_id = "e1", chapter_key = "/forum/41/1.html", local_seq = 1}))
+    -- The pending count is redrawn when a send finishes.
+    screens.plugin.flushPending = function(_, _, _, _, on_done) assert(account:clearOutbox("41")); on_done() end
+    my_row(screens.library, "阅读进度同步").callback(); paint()
+    local sync = top_view()
+    assert(my_row(sync, "待同步").value == "1 本", "pending count")
+    my_row(sync, "立即发送待同步记录").callback(); paint()
+    assert(my_row(sync, "待同步").value == "0 本", "pending count not refreshed after the send")
+    local over = my_row(sync, "用本机进度覆盖网站")
+    assert(over and over.value == "1 本", "overwrite scope: " .. tostring(over and over.value))
+    over.callback(); paint()
+    local box = top_view()
+    assert(box.text and box.text:find("1 本作品", 1, true) and overwrites == 0, "overwrite ran without confirmation")
+    -- A position saved while the box is open (suspend) changes the scope: nothing is sent, ask again.
+    assert(account:saveProgress({book_id = "43", chapter_key = "/forum/43/1.html", local_seq = 1, updated_at = os.time()}))
+    UIManager:close(box); box.ok_callback(); paint()
+    assert(overwrites == 0, "a changed scope was sent without a new confirmation")
+    assert(my_row(sync, "用本机进度覆盖网站").value == "2 本", "the page did not show the new scope")
+    my_row(sync, "用本机进度覆盖网站").callback(); paint()
+    box = top_view()
+    UIManager:close(box); box.ok_callback(); paint()
+    assert(overwrites == 1 and sent_set["41"] and sent_set["43"] and not sent_set["42"], "confirmed overwrite did not send the shown set")
+    sync:close(); paint()
+    -- Diagnostics: versions shown; the export carries no account data.
+    my_row(screens.library, "关于与诊断").callback(); paint()
+    local diag = top_view()
+    assert(my_row(diag, "KOReader").value ~= "unknown", "KOReader version missing")
+    my_row(diag, "导出诊断信息").callback(); paint()
+    UIManager:close(top_view()); paint()
+    local fh = assert(io.open(data_root .. "/diagnostics.json", "rb")); local exported = fh:read("*a"); fh:close()
+    assert(exported:find("koreader_version", 1, true) and not exported:find("acct", 1, true), "diagnostics export content")
+    diag:close(); paint()
+    screens.plugin = nil
     screens:exit(); paint(); screens.exiting = false
 
     assert(global:putCoverBlob({cover_key = "k1", variant = "grid", w = 10, h = 15, bb_type = 1, stride = 10,
@@ -168,6 +294,16 @@ do
     for _, keep in ipairs({"b.xhtml.tmp." .. pid .. ".1", "c.xhtml.tmp.0.1", "d.xhtml", "e.xhtml.tmp.999998.1"}) do
         assert(require("libs/libkoreader-lfs").symlinkattributes(dir .. "/" .. keep), "sweep removed " .. keep)
     end
+    -- Offline and preload byte totals come from the active EPUB files.
+    local pin_path = data_root .. "/pinned.epub"
+    fh = assert(io.open(pin_path, "wb")); fh:write(string.rep("x", 3000)); fh:close()
+    assert(account:commitPublication({book_id = "61", revision = "r61", epub_path = pin_path, title = "钉住", book_title = "钉住",
+        author = "A", kind = "offline_book", pinned = true,
+        entries = {{chapter_key = "/forum/61/1.html", title = "一", href = "c1.xhtml", content_revision = "c", spine_index = 1}}}))
+    store_view:close(); paint()
+    store_view = assert(screens:storage()); paint()
+    local held_row = row("本机作品")
+    assert(held_row.subtitle:find("离线下载 2 本 · 3 KiB", 1, true), "offline bytes: " .. tostring(held_row.subtitle))
     store_view:close(); paint()
     print("PASS 我的 grouped; storage clears covers and browse pages, keeps details, sweeps dead-PID temps only")
 end
@@ -221,6 +357,8 @@ do
     local ok_p, host = PluginLoader:createPluginInstance(assert(plugin), {ui = ui})
     assert(ok_p, host)
     Dispatcher.registerAction = orig_register
+    assert(host.worker_bus and host.worker_bus._config.keep_alive == true and host.worker_bus._config.allow_gzip == true,
+        "the background worker must use Keep-Alive and gzip")
     for _, name in ipairs({"esjzone_open", "esjzone_prev_chapter", "esjzone_next_chapter", "esjzone_catalog",
         "esjzone_back_to_detail", "esjzone_chapter_comments", "esjzone_download", "esjzone_back_to_shelf"}) do
         assert(registered[name] and host["on" .. registered[name].event], "action or handler missing: " .. name)

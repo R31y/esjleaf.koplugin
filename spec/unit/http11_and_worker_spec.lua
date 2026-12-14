@@ -675,4 +675,48 @@ return function(t)
         bus._suspended = false
         t.eq(bus:reconcileNetwork(function() return true end), true); t.eq(bus:isNetworkDown(), false)
     end)
+
+    t.test("Http11 ignores spurious unknown Content-Encoding only when allow_raw_unknown_encoding is set for assets", function()
+        local jpeg = "\255\216\255\224raw-jpeg-bytes"
+        local raw = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Encoding: base64\r\nContent-Length: "
+            .. #jpeg .. "\r\nConnection: close\r\n\r\n" .. jpeg
+        local env1 = make_mock_env({{raw = raw}}, {san = {"i.meee.com.tw"}})
+        local r1, e1 = Http11.request{
+            url = "https://i.meee.com.tw/x.jpg", method = "GET", allow_gzip = false, keep_alive = false,
+            socket_mod = env1.socket_mod, ssl_mod = env1.ssl_mod, clock = env1.get_clock,
+        }
+        t.eq(r1, nil)
+        t.eq(e1 and e1.code, "UNSUPPORTED_ENCODING", "HTML/API requests must still reject unknown Content-Encoding")
+
+        local env2 = make_mock_env({{raw = raw}}, {san = {"i.meee.com.tw"}})
+        local r2, e2 = Http11.request{
+            url = "https://i.meee.com.tw/x.jpg", method = "GET", allow_gzip = false, allow_raw_unknown_encoding = true,
+            keep_alive = false, socket_mod = env2.socket_mod, ssl_mod = env2.ssl_mod, clock = env2.get_clock,
+        }
+        t.eq(e2, nil)
+        t.eq(r2 and r2.body, jpeg, "asset fetch must receive raw bytes for signature check")
+
+        -- Production worker path: Http.new{use_http11=true, allow_gzip=true}:fetchAsset must forward
+        -- allow_gzip=false (explicit false, not swallowed by Lua and/or) and allow_raw_unknown_encoding=true.
+        local orig_socket = package.loaded.socket
+        local orig_req = Http11.request
+        local captured_opts
+        package.loaded.socket = {dns = {getaddrinfo = function() return {{addr = "93.184.216.34"}} end}}
+        Http11.request = function(req_opts)
+            captured_opts = req_opts
+            local env3 = make_mock_env({{raw = raw}}, {san = {"i.meee.com.tw"}})
+            req_opts.socket_mod, req_opts.ssl_mod, req_opts.clock = env3.socket_mod, env3.ssl_mod, env3.get_clock
+            return orig_req(req_opts)
+        end
+        local client_http = Http.new{use_http11 = true, allow_gzip = true, keep_alive = true, min_interval = 0}
+        local ok_call, asset, aerr = pcall(client_http.fetchAsset, client_http, "https://i.meee.com.tw/IZwTh7C.jpeg", {allow_webp = true})
+        package.loaded.socket = orig_socket
+        Http11.request = orig_req
+        t.ok(ok_call, asset)
+        t.eq(aerr, nil, "gzip-enabled Http:fetchAsset must accept raw JPEG despite spurious Content-Encoding: base64")
+        t.eq(captured_opts and captured_opts.allow_gzip, false, "fetchAsset must forward explicit allow_gzip=false")
+        t.eq(captured_opts and captured_opts.allow_raw_unknown_encoding, true)
+        t.eq(asset and asset.mime, "image/jpeg")
+        t.eq(asset and asset.body, jpeg)
+    end)
 end
