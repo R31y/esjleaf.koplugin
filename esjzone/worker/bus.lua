@@ -77,6 +77,7 @@ function Bus.new(opts)
         _in_flight = 0,
         _cancelled_acks = {}, -- job_id -> true (for current worker epoch only)
         _poll_timer = nil,
+        _poll_due = nil,
         _poll_step = 1,
         _suspended = false,
         _network_down = false,
@@ -170,6 +171,7 @@ function Bus:_stopTimer()
     if self._poll_timer then
         self._unschedule(self._poll_timer)
         self._poll_timer = nil
+        self._poll_due = nil
     end
 end
 
@@ -196,12 +198,19 @@ function Bus:_schedulePoll(reset_backoff)
         return
     end
     if reset_backoff then self._poll_step = 1 end
-    if self._poll_timer then return end
+    if self._poll_timer and not reset_backoff then return end
 
     local steps = self:_hasInteractiveInFlight() and INTERACTIVE_STEPS or BACKGROUND_STEPS
     local delay = steps[math.min(self._poll_step, #steps)]
+    local due = Telemetry.now() + delay
+    if self._poll_timer then
+        if self._poll_due <= due then return end
+        self:_stopTimer()
+    end
+    self._poll_due = due
     self._poll_timer = function()
         self._poll_timer = nil
+        self._poll_due = nil
         self:_pollOnce()
     end
     self._schedule(delay, self._poll_timer)

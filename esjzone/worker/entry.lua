@@ -636,7 +636,7 @@ while not shutdown_requested do
     local min_wake_ms = has_any_work() and 1000 or math.max(50, math.floor((idle_timeout_s - (now - last_activity)) * 1000))
     for _, task in pairs(active_tasks) do
         if task.wake_at then
-            local rem_ms = math.floor((task.wake_at - now) * 1000)
+            local rem_ms = math.ceil((task.wake_at - now) * 1000)
             if rem_ms <= 0 then min_wake_ms = 0
             elseif rem_ms < min_wake_ms then min_wake_ms = rem_ms end
         end
