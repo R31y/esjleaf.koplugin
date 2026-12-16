@@ -75,6 +75,7 @@ local last_activity = clock_now()
 local shutdown_requested = false
 local shutdown_reason = nil
 local stage_seq = 0
+local wake_reasons = {zero = 0, timeout = 0, ipc = 0, task_fd = 0}
 
 local function drain_pending_results()
     while pr_head <= pr_tail do
@@ -201,6 +202,10 @@ local function execute_job(task)
             rss_kb = PosixIpc.readRssKb(),
             pool = pool:stats(),
             gen = current_gen,
+            wake_reasons = {
+                zero = wake_reasons.zero, timeout = wake_reasons.timeout,
+                ipc = wake_reasons.ipc, task_fd = wake_reasons.task_fd,
+            },
         }
     end
 
@@ -656,6 +661,16 @@ while not shutdown_requested do
     if not rc then break end
 
     local in_rev = poll_list[1].revents
+    if min_wake_ms == 0 then
+        wake_reasons.zero = wake_reasons.zero + 1
+    elseif rc == 0 then
+        wake_reasons.timeout = wake_reasons.timeout + 1
+    elseif in_rev ~= 0 or (out_idx and poll_list[out_idx].revents ~= 0) then
+        wake_reasons.ipc = wake_reasons.ipc + 1
+    else
+        wake_reasons.task_fd = wake_reasons.task_fd + 1
+    end
+
     if bit.band(in_rev, PosixIpc.POLLIN) ~= 0 then
         while true do
             local chunk, rerr = PosixIpc.readNonBlocking(FD_IN, 16384)

@@ -57,6 +57,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         stats["requests"] += 1
         save_stats()
+        if self.path.startswith("/paced/") and self.path != "/paced/0":
+            remaining = int(self.path.rsplit("/", 1)[1])
+            self.send_response(302)
+            self.send_header("Location", f"/paced/{remaining - 1}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/slow":
             time.sleep(2.0)
             body = b"slow-done"
@@ -442,6 +449,50 @@ UIManager:scheduleIn(0.05, function()
         local sbytes = sf:read("*a"); sf:close()
         assert(sbytes == expected_large)
         os.remove(u1_val.body_path)
+
+        local before = assert(run_sync("ping", {}))
+        -- Shorter waits at different phases expose rounding even when long polls oversleep.
+        for _, interval in ipairs({0.50075, 0.05025, 0.05075}) do
+            local paced = assert(run_sync("http_request", {
+                path = "/paced/4", anonymous = true, min_interval = interval,
+            }, {lane = "interactive"}))
+            assert(paced.status == 200 and paced.body:find("^ok:/paced/0:"))
+        end
+        local after = assert(run_sync("ping", {}))
+        assert(after.pid == before.pid, "worker recycled during paced requests")
+        local wakes = after.wake_reasons
+        local zero = wakes.zero - before.wake_reasons.zero
+        local timeouts = wakes.timeout - before.wake_reasons.timeout
+        local ipc = wakes.ipc - before.wake_reasons.ipc
+        local task_fd = wakes.task_fd - before.wake_reasons.task_fd
+        print(string.format("Worker paced redirects: zero=%d timeout=%d ipc=%d task_fd=%d", zero, timeouts, ipc, task_fd))
+        assert(timeouts >= 8 and ipc > 0 and task_fd > 0, "paced redirects must exercise timer, IPC and socket wakes")
+        assert(zero <= 2, "worker spun on sub-millisecond deadlines: " .. zero .. " zero-timeout polls")
+
+        local function timed_ping()
+            local started = Telemetry.now()
+            local elapsed, result
+            assert(bus:submit("ping", {}, {lane = "interactive"}, function(value)
+                elapsed, result = Telemetry.now() - started, value
+            end))
+            while not elapsed and Telemetry.now() - started < 3 do
+                socket.sleep(0.005)
+                UIManager:_checkTasks()
+            end
+            assert(result and result.pid == after.pid, "timed ping did not complete on the same worker")
+            return elapsed
+        end
+        assert(not bus:hasActiveTimer() and bus:inFlightCount() == 0)
+        local idle = timed_ping()
+        local background = assert(bus:submit("http_request", {path = "/slow"}, {lane = "background"}))
+        socket.sleep(0.55)
+        UIManager:_checkTasks()
+        assert(bus:hasActiveTimer() and bus._poll_step == 2, "expected one-second background poll")
+        socket.sleep(0.20)
+        local busy = timed_ping()
+        print(string.format("Worker foreground ping: idle=%.1f ms background=%.1f ms", idle * 1000, busy * 1000))
+        assert(busy <= idle * 1.5 and busy < 0.5, "foreground ping delayed by background poll")
+        assert(bus:cancel(background), "background request must still be running")
 
         -- Verify exclusive private staging directory lives inside staging base and is removed cleanly on shutdown.
         local pstage = bus:stagingDir()
