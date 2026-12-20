@@ -455,10 +455,20 @@ function ESJ:hookReader()
     local ui=self.ui
     if ui._esj_hooked then return end
     ui._esj_hooked=true
-    -- Ahead of ReaderStatus so the end-of-document dialog never appears for ESJ chapters.
-    local listener=WidgetContainer:new{}
-    listener.onEndOfBook=function() return self:openNeighbor(1,true) end
-    table.insert(ui,2,listener)
+    -- Inserting while ReaderReady walks the children would shift this plugin
+    -- forward and deliver the same event to it twice.
+    local document=ui.document
+    if document then
+        UIManager:nextTick(function()
+            local ReaderUI=require("apps/reader/readerui")
+            if ReaderUI.instance~=ui or ui.document~=document or ui._esj_listener then return end
+            -- Handle the chapter boundary before ReaderStatus opens its dialog.
+            local listener=WidgetContainer:new{}
+            listener.onEndOfBook=function() return self:openNeighbor(1,true) end
+            table.insert(ui,2,listener)
+            ui._esj_listener=listener
+        end)
+    end
     -- CREngine has no BeginningOfBook event. Both taps and swipes reach this
     -- instance method after core has resolved the configured reading direction.
     local rolling=ui.rolling

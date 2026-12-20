@@ -53,6 +53,12 @@ local shelf_paints=0
 function shelf:paintTo(bb) shelf_paints=shelf_paints+1; bb:paintRect(0,0,Device.screen:getWidth(),Device.screen:getHeight(),require("ffi/blitbuffer").COLOR_WHITE) end
 UIManager:show(shelf)
 local before_paints,started
+-- Count real ReaderReady deliveries per instance, not across chapter switches.
+local ready_calls,on_ready={},plugin.onReaderReady
+function plugin:onReaderReady(...)
+    ready_calls[self]=(ready_calls[self] or 0)+1
+    return on_ready(self,...)
+end
 later(0.1,function() assert(host:readerPort():open(middle)) end)
 local function active() return assert(ReaderUI.instance).esjzone or assert(PluginLoader:getPluginInstance("esjzone")) end
 local function wait_preloaded()
@@ -62,6 +68,21 @@ local function wait_preloaded()
     assert(read:ready(book,{book.entries[1]}),"previous chapter was not prepared")
     local next_pub=assert(read:ready(book,{book.entries[3]}),"next chapter was not prepared")
     local reader=ReaderUI.instance
+    plugin.onReaderReady=on_ready
+    assert(ready_calls[current]==1,"onReaderReady calls on the same ESJ instance: "..tostring(ready_calls[current]))
+    local listener=assert(reader._esj_listener,"ESJ listener missing after ReaderReady")
+    assert(reader[2]==listener,"ESJ listener must precede ReaderStatus")
+    local listeners=0
+    for _,child in ipairs(reader) do
+        if child==reader.status then break end
+        if child.onEndOfBook then listeners=listeners+1 end
+    end
+    assert(listeners==1,"expected one ESJ listener insertion, got "..listeners)
+    local end_calls,on_end=0,listener.onEndOfBook
+    function listener:onEndOfBook(...)
+        end_calls=end_calls+1
+        return on_end(self,...)
+    end
     reader.rolling:onGotoPage(reader.document:getPageCount())
     UIManager:forceRePaint()
     Device.screen:shot(evidence.."/last-page.png")
@@ -73,6 +94,8 @@ local function wait_preloaded()
     started=clock()
     -- Exercise the actual end-of-book listener via the reader's page-turn event.
     reader.rolling:onGotoViewRel(1)
+    assert(end_calls==1,"the ESJ listener must receive EndOfBook once")
+    print("PASS one ReaderReady per ESJ instance, one listener, one native EndOfBook")
     local function verify_next()
         local next_reader=ReaderUI.instance
         if not next_reader or next_reader.document.file~=next_pub.epub_path then return later(0.01,verify_next) end
