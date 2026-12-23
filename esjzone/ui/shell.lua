@@ -119,16 +119,6 @@ function Shell:_header(width)
     local left = HorizontalGroup:new{align="center"}
     if back then left[#left+1] = back end
     left[#left+1] = titles
-    -- A single chip row sits beside the title instead of on its own line.
-    if self.inline_chips and self.chip_rows and self.chip_rows[1] then
-        left[#left+1] = K.hspace(K.px(14))
-        for n, item in ipairs(self.chip_rows[1]) do
-            if n > 1 then left[#left+1] = K.hspace(K.px(6)) end
-            local chip = K.chip(item.text, item.active, item.callback and function()
-                if not self.closed then item.callback() end end, 14)
-            left[#left+1] = chip; focus[#focus+1] = chip
-        end
-    end
     left:resetLayout()
     local height = math.max(K.px(56), titles:getSize().h + K.px(10))
     if #focus > 0 then self.layout[#self.layout+1] = focus end
@@ -147,10 +137,9 @@ function Shell:_filterBar(width)
     self.filter_buttons = {}
     for n, item in ipairs(self.filters) do
         if n > 1 then line[#line+1] = K.hspace(gap) end
-        local label = K.text(item.text .. " ▾", {size=T.FONT.small, bold=true})
-        local frame = FrameContainer:new{padding=0, padding_left=K.px(10), padding_right=K.px(10), margin=0,
-            bordersize=K.px(1), color=K.BLACK, radius=K.px(4),
-            CenterContainer:new{dimen=Geom:new{w=label:getSize().w, h=h - 2 * K.px(1)}, label}}
+        local label = K.text(item.text .. " ▾", {size=15})
+        local frame = FrameContainer:new{padding=0, padding_right=K.px(T.SPACE.l), margin=0, bordersize=0,
+            CenterContainer:new{dimen=Geom:new{w=label:getSize().w, h=h}, label}}
         local button = K.tap(frame, function() if not self.closed and item.callback then item.callback() end end)
         button.filter_key = item.key
         if item.key then self.filter_buttons[item.key] = button end
@@ -159,7 +148,7 @@ function Shell:_filterBar(width)
     self.filter_note_widget = K.text(self.filter_note or "", {size=T.FONT.meta, color=K.MUTED,
         width=math.max(K.px(40), inner - line:getSize().w - gap)})
     self.layout[#self.layout+1] = focus
-    return FrameContainer:new{padding=0, padding_left=margin, padding_bottom=K.px(T.SPACE.xs), margin=0, bordersize=0,
+    return FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0,
         OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
             LeftContainer:new{dimen=Geom:new{w=inner, h=h}, line},
             RightContainer:new{dimen=Geom:new{w=inner, h=h}, self.filter_note_widget}}}
@@ -226,7 +215,7 @@ function Shell:_toolbar(width)
         line[#line+1] = button; focus[#focus+1] = button
     end
     self.layout[#self.layout+1] = focus
-    return FrameContainer:new{padding=0, padding_left=margin, padding_bottom=K.px(T.SPACE.xs), margin=0, bordersize=0, line}
+    return FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0, line}
 end
 function Shell:setToolbarText(key, text)
     for _, item in ipairs(self.toolbar or {}) do if item.key == key then item.text = text end end
@@ -249,9 +238,10 @@ function Shell:_progressStrip(width)
     local action = K.text((strip.action or "查看") .. " ›", {size=T.FONT.meta, bold=true})
     self.progress_strip_widget = K.text(strip.text or "", {size=T.FONT.meta,
         width=inner - action:getSize().w - K.px(T.SPACE.m)})
-    local row = VerticalGroup:new{align="left", K.rule(width),
+    self.progress_gauge = K.gauge(width, strip.ratio)
+    local row = VerticalGroup:new{align="left", self.progress_gauge,
         FrameContainer:new{padding=0, padding_left=margin, padding_right=margin, margin=0, bordersize=0,
-            background=K.PAPER, OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
+            OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
                 LeftContainer:new{dimen=Geom:new{w=inner, h=h}, self.progress_strip_widget},
                 RightContainer:new{dimen=Geom:new{w=inner, h=h}, action}}}}
     local tap = K.tap(row, function()
@@ -271,7 +261,9 @@ function Shell:setProgressStrip(strip)
     if self.closed or not self._viewport then return end
     if had ~= (strip ~= nil) or (strip and not self.progress_strip_widget) then return self:refresh() end
     if not strip then return end
-    if self.progress_strip_widget.text == (strip.text or "") then return end
+    local ratio = self.progress_gauge.ratio
+    self.progress_gauge:setRatio(strip.ratio)
+    if self.progress_strip_widget.text == (strip.text or "") and self.progress_gauge.ratio == ratio then return end
     self.progress_strip_widget:setText(strip.text or "")
     local d = self.progress_strip_tap and self.progress_strip_tap.dimen
     if d and d.x and d.y and d.w and d.h then
@@ -281,20 +273,28 @@ function Shell:setProgressStrip(strip)
             h=self._strip_h or K.px(T.HIT_MIN)})
     end
 end
--- Chips flow into as many lines as needed.
+-- The line under the page head, inset to the margins: black below filters and toolbars, a hairline
+-- below tabs and plain titles. Pages whose content opens with its own heading have none (flat_header).
+function Shell:_headRule(width, chips)
+    if not chips and self.flat_header then return nil end
+    local strong = chips and (self.filters or (self.toolbar and #self.toolbar > 0))
+    local margin = K.px(T.MARGIN)
+    return FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0,
+        K.rule(width - 2 * margin, {color=strong and K.BLACK or K.RULE})}
+end
+-- Tabs flow into as many lines as needed.
 function Shell:_chips(width)
-    local margin, gap = K.px(T.MARGIN), K.px(6)
+    local margin = K.px(T.MARGIN)
     if self.toolbar and #self.toolbar > 0 then return self:_toolbar(width) end
     if self.filters then return self:_filterBar(width) end
-    if self.inline_chips then return nil end
     local group = VerticalGroup:new{align="left"}
     for _, row in ipairs(self.chip_rows or {}) do
         local line, used, focus = HorizontalGroup:new{}, 0, {}
         local function flush()
             if #line > 0 then
                 if self.chip_action and #group == 0 then
-                    local action = K.chip(self.chip_action.text, false, function()
-                        if not self.closed then self.chip_action.callback() end end, 14)
+                    local action = K.tab(self.chip_action.text, false, function()
+                        if not self.closed then self.chip_action.callback() end end)
                     focus[#focus+1] = action
                     local inner = width - 2 * margin
                     local h = math.max(line:getSize().h, action:getSize().h)
@@ -302,23 +302,22 @@ function Shell:_chips(width)
                         LeftContainer:new{dimen=Geom:new{w=inner, h=h}, line},
                         RightContainer:new{dimen=Geom:new{w=inner, h=h}, action}}
                 end
-                group[#group+1] = line; group[#group+1] = K.vspace(gap)
+                group[#group+1] = line
                 self.layout[#self.layout+1] = focus
             end
             line, used, focus = HorizontalGroup:new{}, 0, {}
         end
         for _, item in ipairs(row) do
-            local chip = K.chip(item.text, item.active, item.callback and function()
-                if not self.closed then item.callback() end end, 14)
+            local chip = K.tab(item.text, item.active, item.callback and function()
+                if not self.closed then item.callback() end end)
             local w = chip:getSize().w
             if used > 0 and used + w > width - 2 * margin then flush() end
-            if used > 0 then line[#line+1] = K.hspace(gap); used = used + gap end
             line[#line+1] = chip; focus[#focus+1] = chip; used = used + w
         end
         flush()
     end
     if #group == 0 then return nil end
-    return FrameContainer:new{padding=0, padding_left=margin, padding_top=K.px(2), margin=0, bordersize=0, group}
+    return FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0, group}
 end
 function Shell:_hasPager()
     return not self.no_pager and (self:pageCount() > 1 or self.on_next ~= nil)
@@ -416,9 +415,11 @@ function Shell:_nav(width)
         local active = item.key == self.nav.active
         local button = self:_button(item.text, w, h - K.px(3), function()
             if not active then item.callback() end end, {size=17, bold=active})
+        if not active then button.label_widget.fgcolor = K.MUTED end
         focus[#focus+1] = button
         row[#row+1] = VerticalGroup:new{align="center",
-            K.rule(w, {color=active and K.BLACK or K.WHITE, h=K.px(3)}), button}
+            CenterContainer:new{dimen=Geom:new{w=w, h=K.px(3)},
+                K.rule(K.px(34), {color=active and K.BLACK or K.WHITE, h=K.px(3)})}, button}
     end
     self.nav_buttons = focus
     return VerticalGroup:new{align="left", K.rule(width, {color=K.BLACK}), row}
@@ -461,7 +462,7 @@ function Shell:rebuild()
     local top = VerticalGroup:new{align="left", self:_header(width)}
     local chips = self:_chips(width)
     if chips then top[#top+1] = chips end
-    top[#top+1] = K.rule(width)
+    top[#top+1] = self:_headRule(width, chips)
     self.notice_widget = nil
     if self.notice then top[#top+1] = self:_notice(width) end
     self._chrome_top = copy_list(self.layout)

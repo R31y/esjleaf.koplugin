@@ -13,12 +13,14 @@ local LineWidget = require("ui/widget/linewidget")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
+local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
+local T = require("esjzone.ui.tokens")
 local Screen = Device.screen
 
 local K = {
-    BLACK=Blitbuffer.COLOR_BLACK, WHITE=Blitbuffer.COLOR_WHITE, MUTED=Blitbuffer.COLOR_DARK_GRAY,
-    RULE=Blitbuffer.COLOR_LIGHT_GRAY, PAPER=Blitbuffer.COLOR_GRAY_E, SHADOW=Blitbuffer.COLOR_GRAY_9,
+    BLACK=Blitbuffer.COLOR_BLACK, WHITE=Blitbuffer.COLOR_WHITE, MUTED=Blitbuffer.COLOR_GRAY_6,
+    RULE=Blitbuffer.COLOR_GRAY_B, PAPER=Blitbuffer.COLOR_GRAY_E, EDGE=Blitbuffer.COLOR_GRAY_5,
 }
 function K.px(n) return Screen:scaleBySize(n) end
 function K.face(size, title) return Font:getFace(title and "tfont" or "cfont", size) end
@@ -36,9 +38,32 @@ function K.box(value, o)
         height=o.lines and math.ceil(face.size * 1.35) * o.lines or nil,
         height_adjust=not o.fixed, height_overflow_show_ellipsis=true}
 end
+-- Two thirds of a logical pixel: a line that separates without drawing attention.
+function K.hairline() return math.max(1, math.floor(K.px(1) * 2 / 3 + 0.5)) end
 function K.rule(width, o)
     o = o or {}
-    return LineWidget:new{dimen=Geom:new{w=width, h=o.h or K.px(1)}, background=o.color or K.RULE}
+    return LineWidget:new{dimen=Geom:new{w=width, h=o.h or K.hairline()}, background=o.color or K.RULE}
+end
+-- Thin progress line: a hairline track with a solid part. setRatio() changes it in place.
+function K.gauge(width, ratio)
+    local h, track_h = K.px(3), K.hairline()
+    local track = K.rule(width, {h=track_h})
+    track.overlap_offset = {0, math.floor((h - track_h) / 2)}
+    local bar = K.rule(0, {h=h, color=K.BLACK})
+    local group = OverlapGroup:new{dimen=Geom:new{w=width, h=h}, allow_mirroring=false, track, bar}
+    function group:setRatio(value)
+        self.ratio = math.max(0, math.min(1, tonumber(value) or 0))
+        bar.dimen.w = math.floor(width * self.ratio)
+    end
+    group:setRatio(ratio)
+    return group
+end
+-- 94289 -> "9.4万".
+function K.count(n)
+    n = tonumber(n)
+    if not n then return nil end
+    if n >= 10000 then return (string.format("%.1f万", n / 10000):gsub("%.0万", "万")) end
+    return tostring(n)
 end
 function K.vspace(h) return VerticalSpan:new{width=math.max(0, h)} end
 function K.hspace(w) return HorizontalSpan:new{width=math.max(0, w)} end
@@ -71,13 +96,15 @@ function K.tap(child, callback, hold, o)
 end
 K.FOCUS_BORDER = function() return K.px(2) end
 
--- Pill filter: the active state is inverted, readable without colour.
-function K.chip(label, active, callback, size)
-    local inner = K.text(label, {size=size or 15, bold=active, color=active and K.WHITE or K.BLACK})
-    local frame = FrameContainer:new{padding_left=K.px(10), padding_right=K.px(10), padding_top=K.px(1),
-        padding_bottom=K.px(1), margin=0, bordersize=K.px(1), color=active and K.BLACK or K.SHADOW,
-        radius=K.px(12), background=active and K.BLACK or K.WHITE, inner}
-    return K.tap(frame, callback)
+-- Text tab: the active one is bold with a bar on the line below. The label starts at the left edge,
+-- so the first tab lines up with the page margin; the space after it belongs to the target.
+function K.tab(label, active, callback)
+    local text = K.text(label, {size=16, bold=active, color=active and K.BLACK or K.MUTED})
+    local w, bar = text:getSize().w, K.px(3)
+    return K.tap(FrameContainer:new{padding=0, padding_right=K.px(26), margin=0, bordersize=0,
+        VerticalGroup:new{align="left",
+            CenterContainer:new{dimen=Geom:new{w=w, h=K.px(T.HIT_MIN) - bar}, text},
+            K.rule(w, {h=bar, color=active and K.BLACK or K.WHITE})}}, callback)
 end
 -- Square checkbox: an inverted box with a check mark when selected.
 function K.checkbox(checked, size)
@@ -108,11 +135,6 @@ function K.primaryButton(o)
 end
 K.stylePrimary = style_primary
 
-function K.badge(label)
-    return FrameContainer:new{padding_left=K.px(5), padding_right=K.px(5), padding_top=0, padding_bottom=0,
-        margin=0, bordersize=0, background=K.BLACK, K.text(label, {size=11, bold=true, color=K.WHITE})}
-end
-
 -- Stored covers are shown through display tokens ("esjcover:<key>"); the loader returns a fresh
 -- BB8 that the ImageWidget owns and frees. Without an image, a typographic jacket is drawn.
 local cover_loader
@@ -125,39 +147,28 @@ local function valid_image(token, w, h)
     if type(token) ~= "string" or token == "" or not cover_loader then return nil end
     local ok, bb = pcall(cover_loader, token)
     if not ok or not bb then return nil end
-    return ImageWidget:new{image=bb, image_disposable=true, width=w, height=h, scale_factor=0, alpha=false}
+    -- Fill the frame and trim the overhang; an image that would lose more than a fifth (square or
+    -- landscape covers) is shown whole instead.
+    local bw, bh = bb:getWidth(), bb:getHeight()
+    local fill = math.max((w + 0.5) / bw, (h + 0.5) / bh)
+    local kept = math.min(w / (bw * fill), h / (bh * fill))
+    return ImageWidget:new{image=bb, image_disposable=true, width=w, height=h,
+        scale_factor=kept >= 0.8 and fill or 0, alpha=false}
 end
--- Book cover with an offset shadow. Without an image, a typographic jacket.
+-- Flat book cover inside a hairline. Without an image, a typographic cover.
 local function cover_widget(o)
-    local w, h, depth = o.width, o.height, math.max(2, K.px(3))
-    local inner_w, inner_h = w - depth - 2, h - depth - 2
+    local inner_w, inner_h = o.width - 2, o.height - 2
     local content = valid_image(o.path, inner_w, inner_h)
     o.loaded = content ~= nil
-    -- The 「更新」 badge sits in the top right corner. On a cover too small to keep most of itself
-    -- visible next to it, the badge is left out rather than hiding the cover.
-    local badge = o.badge and K.badge(o.badge)
-    if badge and (badge:getSize().w > inner_w * 0.6 or badge:getSize().h > inner_h * 0.3) then
-        badge:free(); badge = nil
-    end
     if not content then
-        -- Text covers start below the badge.
         content = require("esjzone.ui.title_jacket"):new{
-            width = inner_w, height = inner_h, style = jacket_style, top_inset = badge and badge:getSize().h or 0,
+            width = inner_w, height = inner_h, style = jacket_style,
             book_id = o.book_id, title = o.title, author = o.author, category = o.category,
         }
     end
-    local jacket = FrameContainer:new{width=inner_w + 2, height=inner_h + 2, padding=0, margin=0, bordersize=1,
-        color=K.BLACK, background=K.WHITE,
+    return FrameContainer:new{width=o.width, height=o.height, padding=0, margin=0, bordersize=1,
+        color=K.EDGE, background=K.PAPER,
         CenterContainer:new{dimen=Geom:new{w=inner_w, h=inner_h}, content}}
-    local shadow = FrameContainer:new{width=inner_w + 2, height=inner_h + 2, padding=0, margin=0, bordersize=0,
-        background=K.SHADOW, overlap_offset={depth, depth}, K.vspace(0)}
-    local group = OverlapGroup:new{dimen=Geom:new{w=w, h=h}, allow_mirroring=false, shadow, jacket}
-    if badge then
-        badge.overlap_offset = {inner_w + 2 - badge:getSize().w, 0}
-        group[#group+1] = badge
-        group.badge = badge
-    end
-    return group
 end
 -- Keep a fixed-size cover slot so an arriving image cannot rebuild its row,
 -- replace tap targets or alter focus. Each slot owns and frees its own image.

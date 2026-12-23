@@ -75,22 +75,30 @@ do
         slot:free()
     end
     K.setJacketStyle("page")
-    -- The 「更新」 badge sits in the top right corner: no text part starts above it.
-    for _, style in ipairs(TitleJacket.STYLES) do
-        local j = TitleJacket:new{width = K.px(120), height = K.px(180), style = style, book_id = "8",
-            title = long_title, author = "青柳 澪", category = "日轻", top_inset = K.px(24)}
-        for _, part in ipairs(j._parts) do
-            assert(part.y >= K.px(24), style .. " text runs under the update badge")
+    -- Images fill the frame edge to edge; one that would lose more than a fifth is shown whole.
+    do
+        local BB = require("ffi/blitbuffer")
+        local size
+        K.setCoverLoader(function()
+            local bb = BB.new(size[1], size[2], BB.TYPE_BB8); bb:fill(BB.COLOR_BLACK); return bb
+        end)
+        local function edges(w, h)
+            size = {w, h}
+            local slot = K.cover{path = "esjcover:x", title = "书", width = 122, height = 182}
+            local canvas = BB.new(122, 182, BB.TYPE_BB8); canvas:fill(BB.COLOR_WHITE)
+            slot:paintTo(canvas, 0, 0)
+            local left, top_px = canvas:getPixel(1, 90):getColor8().a, canvas:getPixel(60, 1):getColor8().a
+            slot:free(); canvas:free()
+            return left, top_px
         end
-        j:free()
+        for _, dims in ipairs({{300, 450}, {300, 433}, {280, 450}, {60, 90}}) do
+            local left, top_px = edges(dims[1], dims[2])
+            assert(left < 0x20 and top_px < 0x20, string.format("a %dx%d cover leaves bars: %x %x", dims[1], dims[2], left, top_px))
+        end
+        local _, square_top = edges(300, 300)
+        assert(square_top > 0xC0, "a square cover was cropped instead of shown whole")
+        K.setCoverLoader(nil)
     end
-    -- On a cover too small for it, the 「更新」 badge is left out instead of covering the title.
-    local tiny = K.cover{book_id = "8", title = "书", badge = "更新", width = K.px(30), height = K.px(40)}
-    assert(tiny[1].badge == nil, "update badge covers a tiny cover")
-    tiny:free()
-    local normal = K.cover{book_id = "8", title = "书", badge = "更新", width = K.px(150), height = K.px(220)}
-    assert(normal[1].badge, "update badge missing on a normal cover")
-    normal:free()
     -- Latin letters, digits and full-width punctuation in a vertical title are kept, not dropped.
     local mixed = TitleJacket:new{width = K.px(150), height = K.px(220), style = "vertical", book_id = "9", title = "Re：从零W1⸺"}
     local drawn = {}
@@ -106,13 +114,12 @@ do
     local pad = 16
     for _, style in ipairs(TitleJacket.STYLES) do
         for _, dims in ipairs({{17, 19}, {24, 32}, {44, 60}, {60, 90}, {120, 180}, {220, 320}, {270, 395}, {480, 720}}) do
-            for _, meta in ipairs({{}, {author = string.rep("很长的作者名\r\n", 12), category = "日轻 · 很长的分类名称"},
-                {author = "青柳 澪", category = "日轻", top_inset = K.px(24)}}) do
+            for _, meta in ipairs({{}, {author = string.rep("很长的作者名\r\n", 12), category = "日轻 · 很长的分类名称"}}) do
                 local jw, jh = dims[1], dims[2]
                 local canvas = BB.new(jw + 2 * pad, jh + 2 * pad, BB.TYPE_BB8)
                 canvas:fill(sentinel)
                 local j = TitleJacket:new{width = jw, height = jh, style = style, book_id = "7", title = long_title,
-                    author = meta.author, category = meta.category, top_inset = meta.top_inset}
+                    author = meta.author, category = meta.category}
                 assert(j:getSize().w == jw and j:getSize().h == jh, "cover expanded past requested size")
                 j:paintTo(canvas, pad, pad)
                 for yy = 0, jh + 2 * pad - 1 do
@@ -133,7 +140,7 @@ do
                         and part.x + ps.w <= jw and part.y + ps.h <= jh then titled = true end
                 end
                 assert(jw < 40 or jh < 56 or titled, string.format("%s %dx%d %s shows no title", style, jw, jh,
-                    meta.top_inset and "with badge" or meta.author and "with credits" or "plain"))
+                    meta.author and "with credits" or "plain"))
                 for _, part in ipairs(j._parts) do
                     assert(not tostring(part.widget.text):find("[\r\n]"), "multi-line author or category")
                 end
@@ -151,17 +158,17 @@ do
     assert(cell:getSize().w == size.w and cell:getSize().h == size.h, "focus changes the card size")
     cell:onUnfocus()
     lib:close(); paint()
-    print("PASS text covers (书名页/竖排/左下对齐) show the title inside the cover and clear of the update badge; cover cards take an outline focus without inversion")
+    print("PASS text covers (书名页/竖排/左下对齐) show the title inside the cover; images fill the frame; cover cards take an outline focus without inversion")
 end
 
 -- 2. The continue card sits on page 1 only, keeps the page size, and opens the book.
 do
     local opened = 0
-    local plain = Library:new{title = "书架", books = books_list(1)}
+    local plain = Library:new{title = "书架", books = books_list(1), reserve_lead = true}
     local per = plain.page_size
     plain:free()
-    local lib = Library:new{title = "书架", books = books_list(3 * per),
-        lead = {title = "继续阅读 · 合成作品 7", subtitle = "第 3 章 · 本机离线", callback = function() opened = opened + 1 end}}
+    local lib = Library:new{title = "书架", books = books_list(3 * per), reserve_lead = true,
+        lead = {title = "合成作品 7", subtitle = "第 3 章 · 本机离线", ratio = 0.5, callback = function() opened = opened + 1 end}}
     UIManager:show(lib); paint()
     assert(lib.page_size == per, "the continue card changed the page size")
     print(string.format("METRIC %dx%d grid=%dx%d per_page=%d", Device.screen:getWidth(), Device.screen:getHeight(),
@@ -172,19 +179,78 @@ do
     for _, c in ipairs(lib.cells) do
         assert(inside(c.dimen, vp), "a card leaves the viewport on the continue page")
         assert(c.dimen.y >= lib.lead_widget.dimen.y + lib.lead_widget.dimen.h, "a card overlaps the continue card")
-        -- Inner content must fit inside the top-aligned container without painting past its cell.
-        local container = c.child
-        assert(container and container.align == "top", "cell container must center horizontally (align=top)")
-        local content_h = container[1]:getSize().h
-        assert(content_h <= container.dimen.h,
-            string.format("card content (%d) overflows cell inner height (%d)", content_h, container.dimen.h))
+        for _, other in ipairs(lib.cells) do
+            assert(other == c or not (c.dimen.x < other.dimen.x + other.dimen.w and other.dimen.x < c.dimen.x + c.dimen.w
+                and c.dimen.y < other.dimen.y + other.dimen.h and other.dimen.y < c.dimen.y + c.dimen.h), "cards overlap")
+        end
     end
+    -- Every part of the card lies inside it; a normal window shows the position in the book.
+    local side = lib.lead_widget.child[3]
+    local side_h = side.dimen.h
+    for _, part in ipairs(side) do
+        local top_px = part.overlap_offset and part.overlap_offset[2] or 0
+        assert(top_px >= 0 and top_px + part:getSize().h <= side_h, "a part of the continue card leaves it")
+    end
+    assert(lib._body_h < K.px(320) or (lib.lead_gauge and lib.lead_gauge.ratio == 0.5), "position in the book not shown")
     tap(lib.lead_widget)
     assert(opened == 1, "continue card did not open the book")
     lib:onNextPage(); paint()
     assert(lib.page == 2 and lib.lead_widget == nil and #lib:visibleBooks() == per, "card shown beyond page 1")
     lib:close(); paint()
+    -- The same book in the card and the grid resolves its cover from one record.
+    local same = books_list(4)
+    same[2].cover_url = "https://a.example/own.png"
+    lib = Library:new{title = "书架", books = same, lead = {title = "x", book = {book_id = same[2].book_id, title = "x"}},
+        cover_path = function() end}
+    assert(lib.cover_widgets[1].book == same[2], "card and grid resolve different covers for one book")
+    lib:free()
+    -- Very short bodies: the card is complete or left out, and the books stay on screen.
+    for _, logical in ipairs({120, 150, 190, 210, 240, 280}) do
+        local short = Library:new{title = "书架", books = books_list(3), reserve_lead = true,
+            lead = {title = "合成作品 7", subtitle = "第 3 章", ratio = 0.5, callback = function() end}}
+        local body = short:renderBody(Device.screen:getWidth(), K.px(logical))
+        assert(body:getSize().h <= K.px(logical), "body of " .. logical .. " px overflows: " .. body:getSize().h)
+        if short.lead_widget then
+            local parts = short.lead_widget.child[3]
+            for _, part in ipairs(parts) do
+                local top_px = part.overlap_offset and part.overlap_offset[2] or 0
+                assert(top_px >= 0 and top_px + part:getSize().h <= parts.dimen.h, "continue card cut off at " .. logical)
+            end
+        end
+        for _, cell in ipairs(short.cells) do
+            local box = cell.child[3]
+            assert(box[1]:getSize().h + box[2]:getSize().h <= cell.child[1]:getSize().h, "card text cut off at " .. logical)
+        end
+        body:free(); short:free()
+    end
     print("PASS continue card: page 1 only, same page size, inside the viewport, opens the book")
+end
+
+-- 2a. What a card shows: position against the newest chapter on shelves; author, newest chapter and
+--     views on listings; a long title keeps its lines inside the cover height.
+do
+    local list = {
+        {book_id = "1", title = "有更新的书", last_viewed_title = "第 80 话", latest_title = "第 86 话", has_update = true},
+        {book_id = "2", title = "读完的书", last_viewed_title = "第 26 话", latest_title = "第 26 话"},
+        {book_id = "3", title = string.rep("被勇者小队除名的我开了面包店", 6), author = "藤宫 结", latest_title = "第 56 话", views = 53468},
+        {book_id = "4", title = "已下载的书", meta = "已下载 24 章", author = "作者"},
+        {book_id = "5", title = "记录", chapter_title = "第 3 话", precision = "chapter"},
+        {book_id = "6", title = "收藏", chapter_title = "第 9 话"},
+    }
+    local want = {{"看到 第 80 话", "有更新 · 第 86 话"}, {"看到 第 26 话", "最新 第 26 话"}, {"第 56 话"}, {"已下载 24 章"},
+        {"看到 第 3 话"}, {"第 9 话"}}
+    for i, book in ipairs(list) do
+        local lib = Library:new{title = "书架", books = {book}}
+        UIManager:show(lib); paint()
+        local cell = lib.cells[1]
+        for _, text in ipairs(want[i]) do
+            assert(find(cell, function(w) return w.text == text end), "card lacks " .. text)
+        end
+        local cover, texts = cell.child[1], cell.child[3]
+        assert(texts[1]:getSize().h + texts[2]:getSize().h <= cover:getSize().h, "card text runs into its bottom lines")
+        lib:close(); paint()
+    end
+    print("PASS cards: position, newest chapter, stored chapters; long titles stay inside")
 end
 
 -- 3. A prefetched website page appended after the visible screen repaints only the pager;
@@ -278,10 +344,10 @@ do
     local grid = Library._grid
     local rlib = Library:new{title = "书架", books = books_list(80)}
     rlib._grid = function(self, height)
-        local cols, _, caption_h = grid(self, height)
+        local cols = grid(self, height)
         local rows = self.notice and 2 or 3
         self.rows, self.page_size = rows, cols * rows
-        return cols, rows, caption_h
+        return cols, rows
     end
     rlib:refresh()
     UIManager:show(rlib); paint()
@@ -351,9 +417,16 @@ do
     for _, id in ipairs({"8", "9", "10"}) do
         assert(real:saveProgress({book_id = id, chapter_key = "/forum/" .. id .. "/1.html", local_seq = 9, updated_at = t + 50}))
     end
-    local lead_screens = Screens.new{app = {store = App.globalStore(evidence), accountStore = function() return real end}}
+    local catalog
+    local lead_screens = Screens.new{app = {store = App.globalStore(evidence), accountStore = function() return real end,
+        readCache = function() return catalog end}}
     local lead = assert(lead_screens:continueLead(), "no continue card with the production store")
-    assert(lead.title == "继续阅读 · 合成作品 7" and lead.subtitle == "第 3 章 旅途 · 本机离线", "lead: " .. lead.subtitle)
+    assert(lead.title == "合成作品 7" and lead.subtitle == "第 3 章 旅途 · 本机离线", "lead: " .. lead.subtitle)
+    assert(lead.ratio == nil and lead.book.book_id == "7", "position shown without a saved catalog")
+    catalog = {entries = {{kind = "volume", title = "卷"}, {chapter_key = "/forum/7/1.html"}, {chapter_key = "/forum/7/2.html"},
+        {chapter_key = "/forum/7/3.html"}, {chapter_key = "/forum/7/4.html"}}}
+    assert(lead_screens:continueLead().ratio == 0.75, "position in the whole book")
+    catalog = nil
     -- Two local books saved in the same second: the later save is the most recent.
     local path12 = evidence .. "/lead-12.epub"
     fh = assert(io.open(path12, "wb")); fh:write("synthetic"); fh:close()
@@ -363,7 +436,7 @@ do
     assert(real:saveProgress({book_id = "12", chapter_key = "/forum/12/1.html", local_seq = 5, updated_at = t + 60}))
     assert(real:saveProgress({book_id = "7", chapter_key = "/forum/7/3.html", local_seq = 2, updated_at = t + 60}))
     lead = assert(lead_screens:continueLead())
-    assert(lead.title == "继续阅读 · 合成作品 7", "equal-second tie did not follow save order: " .. lead.title)
+    assert(lead.title == "合成作品 7", "equal-second tie did not follow save order: " .. lead.title)
     -- Newer breakpoints whose chapter was removed (other chapters still downloaded) are skipped.
     for _, id in ipairs({"20", "21", "22"}) do
         local pth = evidence .. "/lead-" .. id .. ".epub"
@@ -374,7 +447,7 @@ do
         assert(real:saveProgress({book_id = id, chapter_key = "/forum/" .. id .. "/1.html", local_seq = 1, updated_at = t + 90}))
     end
     lead = assert(lead_screens:continueLead(), "removed chapters hid the continue card")
-    assert(lead.title == "继续阅读 · 合成作品 7", "a breakpoint without its chapter was offered: " .. lead.title)
+    assert(lead.title == "合成作品 7", "a breakpoint without its chapter was offered: " .. lead.title)
     print("PASS continue card reads the production account store (bounded recent progress)")
 end
 
@@ -416,8 +489,27 @@ do
     local keys = {}
     for _, a in ipairs(view.actions) do keys[#keys+1] = a.key or a.text end
     assert(table.concat(keys, ",") == "搜索,refresh,close", "shelf actions: " .. table.concat(keys, ","))
-    assert(view.lead and view.lead.title == "继续阅读 · 合成作品 7" and view.lead.subtitle:find("第 3 章 旅途", 1, true),
+    assert(view.lead and view.lead.title == "合成作品 7" and view.lead.subtitle:find("第 3 章 旅途", 1, true),
         "continue card does not show the local breakpoint")
+    -- A continue book listed on the next page is fetched once, with the visible books; its cover
+    -- follows the live URL index, like the grid.
+    do
+        local lead_before, load_before = view.lead, screens.loadCovers
+        local ahead = view.books[view.page_size + 1]
+        view.lead = {title = ahead.title, book = {book_id = ahead.book_id, title = ahead.title}}
+        local pending, priorities
+        screens.loadCovers = function(_, list, _, _, tiers) pending, priorities = list, tiers end
+        view.on_load_covers(view:visibleBooks(), view)
+        local times = 0
+        for _, b in ipairs(pending) do if b.book_id == ahead.book_id then times = times + 1 end end
+        assert(times == 1 and priorities[ahead.book_id] == 1, "the continue cover lost its place among visible covers")
+        local covers = screens:coverService()
+        covers:rememberUrls({[ahead.book_id] = "https://a.example/1.png"})
+        view.cover_path(view.lead.book)
+        covers:rememberUrls({[ahead.book_id] = "https://b.example/2.png"})
+        assert(covers:urlFor(view.lead.book) == "https://b.example/2.png", "the continue cover kept an old URL")
+        view.lead, screens.loadCovers = lead_before, load_before
+    end
     local detail_opened
     view.on_select = function(book) detail_opened = book.book_id end
     local menu = screens:bookMenu({book_id = "7", title = "合成作品 7", has_update = true}, view, "favorites")
@@ -666,7 +758,7 @@ do
     results["cache:favorites"] = nil
     results.favorites = function() return {items = shelf, fetched_at = os.time()} end
     view.action_buttons.refresh.callback(); paint()
-    assert(view.lead and view.lead.title == "继续阅读 · 合成作品 7", "a refresh did not recompute the continue card")
+    assert(view.lead and view.lead.title == "合成作品 7", "a refresh did not recompute the continue card")
     screens:exit(); paint(); screens.exiting = false
     results.favorites = nil
     print("PASS reused records with cleared badges rebuild; refresh recomputes the continue card")

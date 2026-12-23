@@ -298,7 +298,7 @@ later(0.25, function()
     for n = 1, per do expected[n] = "synthetic-" .. n end
     verify_batch(expected)
     local caption=assert(find_text(view.cells[1],long_title), "long title caption is missing")
-    assert(caption:getVisLineCount() == 2, "long Chinese title is not bounded to two visible lines")
+    assert(caption:getVisLineCount() >= 2 and caption:getVisLineCount() <= 3, "long Chinese title is not bounded to three visible lines")
     tap(view.cells[1])
     -- Exercise the actual native control gestures without any network service.
     tap(view.nav_buttons[2])

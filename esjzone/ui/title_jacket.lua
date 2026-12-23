@@ -104,14 +104,12 @@ function TitleJacket:_build_page(w, h)
     local author_px = clamp(math.floor(w * 0.064), 8, 24)
     local rule_w, rule_h, gap = math.max(8, math.floor(w * 0.13)), math.max(1, math.floor(w / 110)), math.floor(w * 0.07)
     local author = self.author_text and single(self.author_text, author_px, inner, MUTED)
-    -- The title comes first: without room for one line, drop the author, then the rule, and last
-    -- the space kept clear of the 「更新」 badge.
-    local title, tail, first
-    for _, try in ipairs({{true, true, true}, {false, true, true}, {false, false, true}, {false, false, false}}) do
-        local with_author, with_rule, clear_badge = try[1] and author, try[2], try[3]
+    -- The title comes first: without room for one line, drop the author, then the rule.
+    local title, tail
+    for _, try in ipairs({{true, true}, {false, true}, {false, false}}) do
+        local with_author, with_rule = try[1] and author, try[2]
         tail = (with_rule and (rule_h + gap) or 0) + (with_author and (gap + author:getSize().h) or 0)
-        first = clear_badge and self:_top(pad) or pad
-        title = textbox(self.title_text, title_px, inner, math.min(4 * title_px * 1.25, h - first - pad - tail),
+        title = textbox(self.title_text, title_px, inner, math.min(4 * title_px * 1.25, h - 2 * pad - tail),
             "center", true, self.bg)
         if title then
             if not with_author and author then author:free(); author = nil end
@@ -124,7 +122,7 @@ function TitleJacket:_build_page(w, h)
         return
     end
     local th = title:getSize().h
-    local top = math.max(first, math.floor(h * 0.42 - th / 2))
+    local top = math.max(pad, math.floor(h * 0.42 - th / 2))
     top = math.min(top, h - pad - th - tail)
     self:_add(title, pad, top)
     if rule_h > 0 then
@@ -135,7 +133,7 @@ end
 
 function TitleJacket:_build_vertical(w, h)
     local pad = math.max(4, math.floor(w * 0.12))
-    local top = self:_top(pad)
+    local top = pad
     local size = clamp(math.floor(w * 0.109), 9, 44)
     -- Measured in the weight it is drawn in: bold CJK from a fallback font is wider.
     local probe = TextWidget:new{text = "国", face = face(size), bold = true}
@@ -187,9 +185,8 @@ function TitleJacket:_build_corner(w, h)
     local cat = self.category_text and single(self.category_text, small_px, inner, MUTED)
     local author = self.author_text and single(self.author_text, small_px, inner, MUTED)
     local line_px = math.floor((1 + 0.2) * face(title_px).size + 0.5)
-    local clear_badge = true
     local function room()
-        local top = (clear_badge and self:_top(pad) or pad) + (cat and (cat:getSize().h + math.floor(w * 0.05)) or 0)
+        local top = pad + (cat and (cat:getSize().h + math.floor(w * 0.05)) or 0)
         local bottom = h - pad - (author and (author:getSize().h + math.floor(w * 0.03)) or 0)
         return top, bottom, bottom - top - bar_h - bar_gap
     end
@@ -197,24 +194,17 @@ function TitleJacket:_build_corner(w, h)
     local _, bottom, avail = room()
     if avail < line_px and cat then cat:free(); cat = nil; _, bottom, avail = room() end
     if avail < line_px and author then author:free(); author = nil; _, bottom, avail = room() end
-    if avail < line_px then clear_badge = false; _, bottom, avail = room() end
     local title = textbox(self.title_text, title_px, inner, math.min(4 * title_px * 1.25, avail), "left", true, self.bg)
     if not title then
         if cat then cat:free() end
         if author then author:free() end
         return
     end
-    if cat then self:_add(cat, pad, clear_badge and self:_top(pad) or pad) end
+    if cat then self:_add(cat, pad, pad) end
     if author then self:_add(author, pad, h - pad - author:getSize().h) end
     local th = title:getSize().h
     self:_add(title, pad, bottom - th)
     self._rule = {x = pad, y = bottom - th - bar_gap - bar_h, w = math.max(8, math.floor(w * 0.14)), h = bar_h, color = INK}
-end
-
--- First usable row: below the 「更新」 badge when the cover carries one.
-function TitleJacket:_top(pad)
-    local inset = tonumber(self.top_inset) or 0
-    return inset > 0 and math.max(pad, inset + math.floor(pad / 2)) or pad
 end
 
 function TitleJacket:getSize()

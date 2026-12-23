@@ -15,12 +15,6 @@ local T = require("esjzone.ui.tokens")
 local Shell = require("esjzone.ui.shell")
 local Screen = require("device").screen
 
-local function compact(n)
-    if not n then return nil end
-    if n >= 10000 then return (string.format("%.1f万", n / 10000):gsub("%.0万", "万")) end
-    return tostring(n)
-end
-
 local Feed = Shell:extend{__esj_library=true, name="esjzone_feed", rank_size=4, list_size=4}
 function Feed:init()
     self.sections = self.sections or {}
@@ -39,7 +33,7 @@ function Feed:_metrics(width, height)
     m.head_h = K.px(T.SPACE.s) + m.head_row
     m.line_h = K.px(T.HIT_MIN)
     m.list_h = K.px(56)
-    m.rule = K.px(1)
+    m.rule = K.hairline()
     m.cols = T.gridColumns(Screen)
     m.cell_w = math.floor(m.inner / m.cols)
     -- One sample of the fixed two-line title box (its height does not depend on the text).
@@ -122,7 +116,7 @@ function Feed:_line(unit, m)
         line[1] = LeftContainer:new{dimen=Geom:new{w=m.inner, h=h}, HorizontalGroup:new{align="center",
             CenterContainer:new{dimen=Geom:new{w=K.px(30), h=h}, number}, K.hspace(K.px(T.SPACE.s)),
             K.text(book.title, {size=16, width=m.inner - K.px(110)})}}
-        local heat = compact(book.views)
+        local heat = K.count(book.views)
         if heat then line[2] = RightContainer:new{dimen=Geom:new{w=m.inner, h=h}, K.text(heat, {size=12, color=K.MUTED})} end
     else
         line[1] = LeftContainer:new{dimen=Geom:new{w=m.inner, h=h}, VerticalGroup:new{align="left",

@@ -190,6 +190,7 @@ function Queue:_computeSummary(jobs)
         offline = offline,
         done = done,
         total = total,
+        ratio = total > 0 and done / total or 0,
         text = text,
     }
 end

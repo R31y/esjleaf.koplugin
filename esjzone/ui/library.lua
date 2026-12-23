@@ -1,9 +1,9 @@
--- Cover grid page. Rendering never performs a network request.
+-- Book cards: cover left, title and position right (shelves, categories, search). Rendering never performs a network request.
 local CenterContainer = require("ui/widget/container/centercontainer")
-local TopContainer = require("ui/widget/container/topcontainer")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
+local OverlapGroup = require("ui/widget/overlapgroup")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local Button = require("ui/widget/button")
@@ -12,12 +12,22 @@ local T = require("esjzone.ui.tokens")
 local Shell = require("esjzone.ui.shell")
 local Screen = require("device").screen
 
-local function meta_line(book)
-    if book.meta then return book.meta end
-    if book.last_viewed_title then return book.last_viewed_title end
-    if book.chapter_title then return book.chapter_title end
-    if book.latest_title then return "最新 " .. book.latest_title end
-    return book.author or book.status or ""
+-- What a card says about a book, from the fields its listing carries: the author, and up to two
+-- lines at the bottom. Shelves show the reader's position against the newest chapter; listings show
+-- the newest chapter and the number of views; the download shelf says what is stored (book.meta).
+local function card_lines(book)
+    if book.meta then return {{text = book.meta, ink = true}}, book.author end
+    local lines = {}
+    local viewed = book.last_viewed_title or (book.precision == "chapter" and book.chapter_title) or nil
+    local latest = book.latest_title or (not viewed and book.chapter_title) or nil
+    if viewed then lines[#lines+1] = {text = "看到 " .. viewed} end
+    if latest and book.has_update then lines[#lines+1] = {text = "有更新 · " .. latest, strong = true}
+    elseif latest and viewed then lines[#lines+1] = {text = "最新 " .. latest}
+    elseif latest then lines[#lines+1] = {text = latest, ink = true} end
+    local views = #lines < 2 and K.count(book.views)
+    if views then lines[#lines+1] = {text = views .. " 阅读"} end
+    if #lines == 0 and book.status and book.status ~= "" then lines[1] = {text = book.status} end
+    return lines, not viewed and book.author or nil
 end
 
 local Library = Shell:extend{__esj_library=true, name="esjzone_library", page_size=12}
@@ -41,18 +51,18 @@ end
 -- The notice strip changes the grid height, and with it the rows per page.
 function Library:setNotice(notice)
     local first = (self:visibleBooks()[1] or {}).book_id
-    local page, size = self.page, self.page_size
+    local page, size, lead = self.page, self.page_size, self.lead_widget ~= nil
     Shell.setNotice(self, notice)
     self:_restoreAnchor(first)
-    if self.page ~= page or self.page_size ~= size then self:queueCovers() end
+    if self.page ~= page or self.page_size ~= size or lead ~= (self.lead_widget ~= nil) then self:queueCovers() end
 end
 -- The background download strip also changes the grid height when it appears or disappears.
 function Library:setProgressStrip(strip)
     local first = (self:visibleBooks()[1] or {}).book_id
-    local page, size = self.page, self.page_size
+    local page, size, lead = self.page, self.page_size, self.lead_widget ~= nil
     Shell.setProgressStrip(self, strip)
     self:_restoreAnchor(first)
-    if self.page ~= page or self.page_size ~= size then self:queueCovers() end
+    if self.page ~= page or self.page_size ~= size or lead ~= (self.lead_widget ~= nil) then self:queueCovers() end
 end
 -- While more website pages exist, only full screens are shown; the remainder waits
 -- for the next page so no screen is ever half empty.
@@ -100,49 +110,119 @@ function Library:_empty(width, height)
     end
     return CenterContainer:new{dimen=Geom:new{w=width, h=height}, group}
 end
--- Columns follow the physical width (UX_SPEC §1.3); rows are as many as fit with a cover of at
--- least 96 logical px. Every page holds the same number of books: the continue card on page 1
--- shrinks that page's cells instead of moving books between pages.
+-- Smallest card row per density, in logical px. On portrait Kindles standard gives 4 rows on shelves
+-- and 5 on listings, and keeps the 4 when a notice or download strip takes one line.
+local ROW_MIN = {compact = 84, standard = 99, comfortable = 140}
+-- Columns follow the physical width; rows are as many as fit. Every page holds the same number of
+-- books: shelves reserve the continue card's height on all pages, so neither the card nor its
+-- absence moves books between pages.
 function Library:_grid(height)
-    -- Density also changes the column count, so it is visible when the rows that fit tie.
-    local cols = T.gridColumns(Screen) + (self.density == "compact" and 1 or self.density == "comfortable" and -1 or 0)
-    cols = math.max(2, cols)
-    local caption_h = self.hide_meta and K.px(42) or K.px(56)
-    -- Grid density preference: standard favours large readable covers (2 rows on Paperwhite),
-    -- compact fits an extra row/column, comfortable enlarges further with one fewer column.
-    local min_cover = self.density == "compact" and 100 or self.density == "comfortable" and 210 or 170
-    local min_cell = caption_h + K.px(10) + K.px(min_cover)
-    local rows = math.max(2, math.min(4, math.floor((height - K.px(8)) / min_cell)))
+    local lead_h = (self.reserve_lead or self.lead) and self:_leadHeight(height) or 0
+    local room = height - lead_h - K.px(T.SPACE.m)
+    local function rows_for(density) return math.max(1, math.min(8, math.floor(room / K.px(ROW_MIN[density])))) end
+    local cols, rows = T.cardColumns(Screen), rows_for("standard")
+    -- A density whose rows tie with the standard ones changes the columns instead.
+    if self.density == "compact" or self.density == "comfortable" then
+        local own = rows_for(self.density)
+        if own == rows then cols = math.max(1, cols + (self.density == "compact" and 1 or -1)) end
+        rows = own
+    end
     self.cols, self.rows, self.page_size = cols, rows, cols * rows
-    return cols, rows, caption_h
+    return cols, rows
 end
-function Library:_lead(width)
+-- 0 in windows too short for the card: it is left out rather than cut off.
+function Library:_leadHeight(height)
+    local h = math.min(K.px(134), math.floor(height * 0.42))
+    return h >= K.px(84) and h or 0
+end
+-- The continue card: cover, position and one solid button; the whole block is the tap target.
+function Library:_lead(width, height)
     local lead = self.lead
-    local margin = K.px(T.MARGIN)
+    local margin, gap, border = K.px(T.MARGIN), K.px(T.SPACE.l), K.FOCUS_BORDER()
     local inner = width - 2 * margin
-    local go = K.text("继续 ›", {size=T.FONT.body, bold=true})
-    local text_w = inner - go:getSize().w - K.px(T.SPACE.l) - 2 * K.px(T.SPACE.m)
-    local texts = VerticalGroup:new{align="left",
-        K.text(lead.title, {size=T.FONT.body, bold=true, width=text_w}),
-        K.text(lead.subtitle or "", {size=T.FONT.meta, color=K.MUTED, width=text_w})}
-    local h = math.max(K.px(T.HIT_PRIMARY), texts:getSize().h + K.px(T.SPACE.m))
-    local box = FrameContainer:new{width=inner, height=h + 2 * K.px(1), padding=0, padding_left=K.px(T.SPACE.m),
-        padding_right=K.px(T.SPACE.m), margin=0, bordersize=K.px(1), color=K.BLACK,
-        require("ui/widget/overlapgroup"):new{dimen=Geom:new{w=inner - 2 * K.px(T.SPACE.m) - 2 * K.px(1), h=h},
-            allow_mirroring=false,
-            require("ui/widget/container/leftcontainer"):new{dimen=Geom:new{w=inner - 2 * K.px(T.SPACE.m) - 2 * K.px(1), h=h}, texts},
-            require("ui/widget/container/rightcontainer"):new{dimen=Geom:new{w=inner - 2 * K.px(T.SPACE.m) - 2 * K.px(1), h=h}, go}}}
-    local tap = K.tap(box, function() if not self.closed and self.lead and self.lead.callback then self.lead.callback() end end)
+    local h = height - K.hairline() - K.px(T.SPACE.m) - 2 * border
+    local cover_h = h - K.px(T.SPACE.s)
+    local cover_w = math.floor(cover_h / 1.5)
+    local book = lead.book or {title = lead.title}
+    -- The same book in the grid below: both show the cover that record resolves to.
+    for _, shown in ipairs(self:visibleBooks()) do
+        if shown.book_id and shown.book_id == book.book_id then book = shown; break end
+    end
+    local cover = K.cover{path=self.cover_path and self.cover_path(book), book_id=book.book_id, title=book.title,
+        width=cover_w, height=cover_h}
+    self.cover_widgets[#self.cover_widgets+1] = {book=book, widget=cover}
+    local text_w = inner - cover_w - gap
+    local button_w, button_h = K.px(100), math.min(K.px(38), cover_h)
+    local button = FrameContainer:new{padding=0, margin=0, bordersize=0, background=K.BLACK,
+        CenterContainer:new{dimen=Geom:new{w=button_w, h=button_h}, K.text("继续", {size=16, bold=true, color=K.WHITE})}}
+    button.overlap_offset = {text_w - button_w, cover_h - button_h}
+    -- Text stays left of the button column. The title comes first, then the position, then the label.
+    local head_w = text_w - button_w - gap
+    local title = K.text(lead.title, {size=T.FONT.section, bold=true, width=head_w})
+    local texts, used = VerticalGroup:new{align="left", title}, title:getSize().h
+    local function fit(at, widget)
+        local wh = widget:getSize().h
+        if used + wh > cover_h then widget:free(); return end
+        table.insert(texts, at, widget); used = used + wh
+    end
+    fit(2, K.text(lead.subtitle or "", {size=T.FONT.meta, color=K.MUTED, width=head_w}))
+    fit(1, K.text("继续阅读", {size=12, color=K.MUTED}))
+    local side = OverlapGroup:new{dimen=Geom:new{w=text_w, h=cover_h}, allow_mirroring=false, texts, button}
+    if lead.ratio then
+        local percent = K.text(math.floor(lead.ratio * 100 + 0.5) .. "%", {size=12, color=K.MUTED})
+        local space = K.px(T.SPACE.s)
+        local line = HorizontalGroup:new{align="center",
+            K.gauge(head_w - percent:getSize().w - space, lead.ratio), K.hspace(space), percent}
+        if used + line:getSize().h <= cover_h then
+            line.overlap_offset = {0, cover_h - line:getSize().h}
+            side[#side+1] = line
+            self.lead_gauge = line[1]
+        else line:free() end
+    end
+    local tap = K.tap(HorizontalGroup:new{align="top", cover, K.hspace(gap), side},
+        function() if not self.closed and self.lead and self.lead.callback then self.lead.callback() end end,
+        nil, {focus_border=true})
     tap.lead = true
     self.lead_widget = tap
     self.layout[#self.layout+1] = {tap}
-    return FrameContainer:new{padding=0, padding_left=margin, padding_top=K.px(T.SPACE.s), padding_bottom=K.px(T.SPACE.s),
-        margin=0, bordersize=0, tap}
+    return VerticalGroup:new{align="left", K.vspace(K.px(T.SPACE.m)),
+        FrameContainer:new{padding=0, padding_left=margin - border, margin=0, bordersize=0, tap},
+        K.vspace(K.px(T.SPACE.s)),
+        FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0, K.rule(inner)}}
+end
+function Library:_card(book, w, h)
+    local cover_w = math.floor(h / 1.5)
+    local text_w = w - cover_w - K.px(T.SPACE.m)
+    local cover = K.cover{path=self.cover_path and self.cover_path(book), book_id=book.book_id,
+        title=book.title, author=book.author, category=book.category, width=cover_w, height=h}
+    self.cover_widgets[#self.cover_widgets+1] = {book=book, widget=cover}
+    local lines, author = card_lines(book)
+    local title_line = math.ceil(K.face(15).size * 1.35)
+    local foot = VerticalGroup:new{align="left"}
+    -- The title always keeps one line; the reader's position gives way before the newest chapter.
+    for i = #lines, 1, -1 do
+        local line = lines[i]
+        local text = K.text(line.text, {size=12, bold=line.strong, width=text_w,
+            color=(line.strong or line.ink) and K.BLACK or K.MUTED})
+        if foot:getSize().h + text:getSize().h + title_line > h then text:free(); break end
+        table.insert(foot, 1, text); foot:resetLayout()
+    end
+    local room = h - foot:getSize().h
+    local title = K.box(book.title or "未命名作品", {width=text_w, size=15, bold=true,
+        lines=math.max(1, math.min(3, math.floor(room / title_line)))})
+    local texts = VerticalGroup:new{align="left", title}
+    if author and author ~= "" then
+        local text = K.text(author, {size=12, color=K.MUTED, width=text_w})
+        if title:getSize().h + text:getSize().h <= room then texts[2] = text else text:free() end
+    end
+    foot.overlap_offset = {0, h - foot:getSize().h}
+    return HorizontalGroup:new{align="top", cover, K.hspace(K.px(T.SPACE.m)),
+        OverlapGroup:new{dimen=Geom:new{w=text_w, h=h}, allow_mirroring=false, texts, foot}}
 end
 function Library:renderBody(width, height)
     self.cells = {}
     self.cover_widgets = {}
-    self.lead_widget = nil
+    self.lead_widget, self.lead_gauge = nil, nil
     local cols, rows = self:_grid(height)
     -- Reopened lists (local shelf refresh) start on the page of the book that was shown first.
     if self.anchor then
@@ -156,79 +236,39 @@ function Library:renderBody(width, height)
     end
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     local visible = self:visibleBooks()
-    local lead = self.lead and self.page == 1 and self:_lead(width) or nil
+    local lead_h = self.lead and self.page == 1 and self:_leadHeight(height) or 0
+    local lead = lead_h > 0 and self:_lead(width, lead_h) or nil
     if #visible == 0 and not lead then return self:_empty(width, height) end
-    local grid_h = height - (lead and lead:getSize().h or 0)
-    local margin = K.px(14)
-    local border = K.FOCUS_BORDER()
-    local cell_w = math.floor((width - 2 * margin) / cols)
-    local cell_h = math.floor((grid_h - K.px(8)) / rows)
-    local inner_w = cell_w - 2 * border
-    local inner_h = cell_h - 2 * border
-    local text_w = cell_w - K.px(8) - 2 * border
-    -- Measure actual worst-case 2-line title + meta heights so top-aligned cells never paint
-    -- captions past their bottom edge on short landscape screens.
-    local title_lines = 2
-    local title_sample = K.box("标\n题", {width=text_w, size=13, bold=true, lines=2, align="center", fixed=false})
-    local title_h = title_sample:getSize().h; title_sample:free()
-    local meta_h = 0
-    if not self.hide_meta then
-        local ms = K.text("最新 第 1 话", {width=text_w, size=11, color=K.MUTED})
-        meta_h = ms:getSize().h; ms:free()
-    end
-    local show_meta = not self.hide_meta
-    local top_pad, gap_title, gap_meta = K.px(4), K.px(6), show_meta and K.px(2) or 0
-    local needed_text = top_pad + gap_title + title_h + gap_meta + meta_h
-    if show_meta and inner_h - needed_text < K.px(48) then
-        show_meta, gap_meta = false, 0
-        needed_text = top_pad + gap_title + title_h
-    end
-    -- Under extreme short landscape + Large DPI, drop to a 1-line title so cover + text still fit inner_h.
-    if inner_h - needed_text < K.px(32) then
-        local t1 = K.box("标", {width=text_w, size=13, bold=true, lines=1, align="center", fixed=false})
-        title_lines, title_h = 1, t1:getSize().h; t1:free()
-        needed_text = top_pad + gap_title + title_h
-    end
-    local avail_cover_h = math.max(K.px(24), math.min(inner_h - needed_text, math.max(K.px(32), inner_h - needed_text)))
-    local cover_h = math.min(avail_cover_h, math.floor((cell_w - K.px(14)) * 1.45))
-    local cover_w = math.max(K.px(22), math.floor(cover_h / 1.45))
+    local margin, gap, border = K.px(T.MARGIN), K.px(T.SPACE.xl), K.FOCUS_BORDER()
+    local card_w = math.floor((width - 2 * margin - (cols - 1) * gap) / cols)
+    -- Row pitch from the space left; the cover stops growing at a third of the card.
+    local pitch = math.floor((height - lead_h - K.px(T.SPACE.m)) / rows)
+    local card_h = math.min(pitch - 2 * border - K.px(T.SPACE.s), math.floor(card_w * 0.32 * 1.5))
     local grid = VerticalGroup:new{align="left"}
-    if lead then grid[#grid+1] = lead end
+    if lead then grid[1] = lead end
+    grid[#grid+1] = K.vspace(K.px(T.SPACE.m) - border)
     for row = 1, rows do
         local line, focus = HorizontalGroup:new{align="top"}, {}
         for col = 1, cols do
             local book = visible[(row - 1) * cols + col]
             if book then
-                local path = self.cover_path and self.cover_path(book)
-                local cover=K.cover{path=path, book_id=book.book_id, title=book.title,
-                    author=book.author, category=book.category, width=cover_w, height=cover_h,
-                    badge=book.has_update and "更新" or nil}
-                self.cover_widgets[#self.cover_widgets+1]={book=book,widget=cover}
-                local content = VerticalGroup:new{align="center",
-                    K.vspace(top_pad),
-                    cover,
-                    K.vspace(gap_title),
-                    K.box(book.title or "未命名作品", {width=text_w, size=13, bold=true, lines=title_lines, align="center", fixed=false}),
-                    show_meta and K.vspace(gap_meta) or nil,
-                    show_meta and K.text(meta_line(book), {width=text_w, size=11, color=K.MUTED}) or nil,
-                }
-                -- Top-align and center horizontally inside each cell so covers on the same row
-                -- share a horizontal baseline without clipping captions past cell_h.
-                local cell = K.tap(TopContainer:new{dimen=Geom:new{w=inner_w, h=inner_h}, align="top", content},
+                if col > 1 then line[#line+1] = K.hspace(gap - 2 * border) end
+                local cell = K.tap(self:_card(book, card_w, card_h),
                     function() if not self.closed and self.on_select then self.on_select(book) end end,
                     function() if not self.closed then (self.on_hold or self.on_select or function() end)(book) end end,
                     {focus_border=true})
                 cell.book = book
                 line[#line+1] = cell; focus[#focus+1] = cell; self.cells[#self.cells+1] = cell
-            else line[#line+1] = K.hspace(cell_w) end
+            end
         end
         if #focus > 0 then
-            local wrapped = FrameContainer:new{padding=0, padding_left=margin, margin=0, bordersize=0, line}
-            grid[#grid+1] = wrapped; self.layout[#self.layout+1] = focus
+            grid[#grid+1] = FrameContainer:new{padding=0, padding_left=margin - border, margin=0, bordersize=0, line}
+            if row < rows then grid[#grid+1] = K.vspace(pitch - line:getSize().h) end
+            self.layout[#self.layout+1] = focus
         end
     end
     -- Top-left aligned; a short last page leaves the bottom-right empty.
-    return FrameContainer:new{padding=0, padding_top=K.px(4), margin=0, bordersize=0, grid}
+    return FrameContainer:new{padding=0, margin=0, bordersize=0, grid}
 end
 -- What the current page shows: a list update that leaves it unchanged (a prefetched website page
 -- appended after it) repaints only the pager.
@@ -236,8 +276,11 @@ function Library:_pageSignature()
     local parts = {self.page, self.lead and self.page == 1 and self.lead.title or ""}
     for _, book in ipairs(self:visibleBooks()) do
         local token = self.cover_path and self.cover_path(book)
-        parts[#parts+1] = table.concat({tostring(book.book_id), book.title or "", meta_line(book),
-            book.has_update and "u" or "", tostring(token)}, "\1")
+        local lines, author = card_lines(book)
+        local texts = {}
+        for i, line in ipairs(lines) do texts[i] = line.text end
+        parts[#parts+1] = table.concat({tostring(book.book_id), book.title or "", author or "",
+            table.concat(texts, "\3"), tostring(token)}, "\1")
     end
     return table.concat(parts, "\2")
 end

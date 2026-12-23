@@ -40,4 +40,13 @@ function T.gridColumns(screen)
     return 6
 end
 
+-- Book cards (cover left, text right) per row: 2 on a portrait 6"-7" screen, 3 on Paperwhite
+-- landscape and Scribe portrait, 4 on Scribe landscape.
+function T.cardColumns(screen)
+    local inches = T.widthInches(screen)
+    if inches < 5.0 then return 2 end
+    if inches < 7.0 then return 3 end
+    return 4
+end
+
 return T

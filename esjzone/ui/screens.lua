@@ -55,7 +55,7 @@ function Screens:progressStrip(summary)
         sum=self.plugin:downloadSummary()
     end
     if not sum or not sum.text then return nil end
-    return {text=sum.text,action="查看",callback=function()
+    return {text=sum.text,ratio=sum.ratio,action="查看",callback=function()
         if not self.exiting and self.jobs then self:jobs() end
     end}
 end
@@ -281,11 +281,6 @@ function Screens:coverService()
     end
     return self.cover_service
 end
--- Second value is false when the cache could not be read, so callers never write it back.
-function Screens:coverURLs()
-    local urls=self:coverService():urls()
-    return urls or {},urls~=nil
-end
 -- Remember cover URLs seen on any listing so shelves rarely need a detail lookup.
 function Screens:rememberCovers(books)
     local changed=nil
@@ -419,6 +414,7 @@ function Screens:libraryView(options)
     if shelf then
         options.actions=options.actions or {self:searchAction()}
         options.lead=self:continueLead()
+        options.reserve_lead=true
     end
     if options.on_refresh then
         options.actions=options.actions or {}
@@ -438,10 +434,11 @@ function Screens:libraryView(options)
         options.notice.callback=function() if view and not view.closed then options.on_refresh(view) end end
     end
     self:applySeen(options.books)
-    local urls,covers=self:coverURLs(),self:coverService()
+    local covers=self:coverService()
     options.cover_path=function(book)
         if not self:coverService():isEnabled() then return nil end
-        book.cover_url=book.cover_url or urls[book.book_id] or nil
+        -- A record without its own URL follows the live URL index; writing the URL back here would
+        -- freeze an old one (the continue card and the grid may show the same book).
         return covers:token(book)
     end
     options.on_load_covers=function(books,shown)
@@ -449,10 +446,14 @@ function Screens:libraryView(options)
         -- screen. Each tier retains bounded retries so one bad cover cannot stall all.
         local pending,priorities={},{}
         for _,book in ipairs(books) do pending[#pending+1]=book; if book.book_id then priorities[book.book_id]=1 end end
+        local lead=shown.lead_widget and shown.lead.book
+        if lead and not priorities[lead.book_id] then table.insert(pending,1,lead); priorities[lead.book_id]=1 end
         for offset=1,2 do
             for i=(shown.page+offset-1)*shown.page_size+1,math.min((shown.page+offset)*shown.page_size,#shown.books) do
                 local book=shown.books[i]
-                pending[#pending+1]=book; if book.book_id then priorities[book.book_id]=offset+1 end
+                if not (book.book_id and priorities[book.book_id]) then
+                    pending[#pending+1]=book; if book.book_id then priorities[book.book_id]=offset+1 end
+                end
             end
         end
         self:loadCovers(pending,shown,nil,priorities)
@@ -909,7 +910,9 @@ function Screens:books(title,page,on_next,options)
         if options.refresh and target.tab then
             local lead,old=self:continueLead(),target.lead
             if (lead and lead.book_id)~=(old and old.book_id) or (lead and lead.title)~=(old and old.title)
-                or (lead and lead.subtitle)~=(old and old.subtitle) then cleared=true end
+                or (lead and lead.subtitle)~=(old and old.subtitle) or (lead and lead.ratio)~=(old and old.ratio) then
+                cleared=true
+            end
             target.lead=lead
         end
         -- Shelves are deliberately captionless; only views that show a caption update it.
@@ -1020,6 +1023,18 @@ function Screens:bookMenu(book,view,tab)
 end
 -- The most recent local breakpoint that an existing offline EPUB can open (UX_SPEC §3.1):
 -- shown as a card on the first shelf page. Read errors only hide the card.
+-- Position of a chapter in the whole book (0-1), from the saved catalog; nil when unknown.
+function Screens:catalogRatio(book_id,chapter_key)
+    local detail=self.app:readCache("detail",book_id)
+    local total,at=0,nil
+    for _,entry in ipairs(detail and detail.entries or {}) do
+        if entry.chapter_key then
+            total=total+1
+            if entry.chapter_key==chapter_key then at=total end
+        end
+    end
+    return at and at/total or nil
+end
 function Screens:continueLead()
     local store=self.app:accountStore()
     if not store or not store.listRecentProgress then return nil end
@@ -1039,8 +1054,8 @@ function Screens:continueLead()
             end
             local title=pub.book_title or (pub.title and pub.title:match("^(.-) · ")) or pub.title or tostring(p.book_id)
             local book={book_id=p.book_id,title=title}
-            return {title="继续阅读 · "..title,subtitle=(chapter and chapter.." · " or "").."本机离线",
-                book_id=p.book_id,callback=function() self:continueLocal(book) end}
+            return {title=title,subtitle=(chapter and chapter.." · " or "").."本机离线",
+                book_id=p.book_id,book=book,ratio=self:catalogRatio(p.book_id,p.chapter_key),callback=function() self:continueLocal(book) end}
         end
     end
     return nil
@@ -1225,7 +1240,7 @@ function Screens:list(opts,cursor,previous_books,initial_page,refresh)
         self.extending=view
         return self:books("分类",page,function(next_cursor,books,next_page)
             self:list(opts,next_cursor,books,next_page) end,
-            {title="分类",caption="",nav_key="browse",hide_meta=true,
+            {title="分类",caption="",nav_key="browse",
              filters=self:filterChoices(opts,function(next_opts) self:browse(next_opts) end),
              state_key="list:"..opts.category..":"..opts.sort,restore_state=not refresh and not cursor,
              actions={self:searchAction()},
