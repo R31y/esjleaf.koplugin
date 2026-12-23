@@ -199,6 +199,8 @@ function test_feed()
             {title="上周最热门", kind="rank", items=books, on_more=function() end},
             {title="最新更新 · 翻译", items={books[5], books[6], books[7], books[8]}},
             {title="最新上架", kind="rank", items={books[1], books[2]}},
+            {title="热门推荐 二", items=books},
+            {title="最新更新 · 原创", kind="list", items=books},
         }}
     UIManager:show(feed)
     later(0.2, function()

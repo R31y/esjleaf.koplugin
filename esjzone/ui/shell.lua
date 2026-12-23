@@ -486,6 +486,7 @@ function Shell:rebuild()
     end
     local body_height = math.max(K.px(120), full_body_h - pager_height)
     self._top_h, self._body_h, self._strip_h, self._pager_h = top_h, body_height, strip_h, pager_height
+    self._full_body_h = full_body_h
     local body = self:renderBody(width, body_height)
     self.page = math.max(1, math.min(self.page, self:pageCount()))
     self._viewport = Viewport:new{dimen=Geom:new{w=width, h=self._body_h}, body}
@@ -530,8 +531,9 @@ function Shell:refreshBody()
     -- If an eligible view's pager requirement changed (grew past 1 page or shrank back to 1),
     -- rebuild once so the pager strip appears or collapses cleanly in both directions.
     if not self.no_pager and self.on_next == nil and self.needsPager then
-        local full_h = self._body_h + (self._pager_h or 0)
-        local want_pager = self:needsPager(self.width, full_h)
+        -- The height rebuild() asked with: in very short windows the body has a minimum height, so
+        -- adding the parts up again would answer differently and rebuild on every page turn.
+        local want_pager = self:needsPager(self.width, self._full_body_h)
         if want_pager ~= ((self._pager_h or 0) > 0) then return self:refresh() end
     end
     self.body_generation = (self.body_generation or 0) + 1

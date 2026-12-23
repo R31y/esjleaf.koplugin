@@ -798,6 +798,98 @@ do
     check_page()
     for _ = 2, feed:pageCount() do decodes = 0; feed:onNextPage(); paint(); check_page() end
     feed:close(); paint()
+    -- Whatever the page height, a heading never ends a page and no unit is lost.
+    for height = 30, 130 do
+        local units = {}
+        for n = 1, 9 do units[n] = n % 3 == 1 and {kind = "heading", h = 10, joined = true} or {kind = "list", h = 20} end
+        local count = 0
+        for _, page in ipairs(Feed:_paginate(units, height)) do
+            assert(page[#page].kind ~= "heading", "a heading ends a page at height " .. height)
+            count = count + #page
+        end
+        assert(count == 9, "pagination lost a unit at height " .. height)
+    end
+    -- Narrow, short and single-book blocks: the title always has room, nothing gets a negative size.
+    for _, w in ipairs({110, 160, 240, 400}) do
+        for _, h in ipairs({120, 200, 320, 600}) do
+            for _, amount in ipairs({1, 2, 12}) do
+                local picks = {}
+                for i = 1, amount do picks[i] = items[i] end
+                local small = Feed:new{title = "发现", sections = {{title = "热门推荐", items = picks},
+                    {title = "最新更新", kind = "list", items = items}}}
+                local body = small:renderBody(K.px(w), K.px(h))
+                local where = string.format(" at %dx%d with %d books", w, h, amount)
+                local unit = small.pages[1][2]
+                local fm = unit.metrics
+                assert(fm.cover_h > 0 and fm.right_w > 2 * small._m.border, "no room beside the featured cover" .. where)
+                assert(fm.text_h >= small._m.title_h, "the featured title has no room" .. where)
+                assert(fm.count == #unit.items - 1 and (fm.count == 0 or fm.small_w > 0), "small covers" .. where)
+                assert(unit.widget:getSize().h == unit.h, "featured height" .. where)
+                assert(find(unit.widget, function(x) return x.text == picks[1].title end), "title missing" .. where)
+                body:free(); small:free()
+            end
+        end
+    end
+    -- A strip that comes or goes repacks the pages: the shown covers are queued again.
+    do
+        local queued
+        local strip_feed = Feed:new{title = "发现", sections = {{title = "热门推荐", items = items}},
+            progress_strip = {text = "下载中", ratio = 0.5}, on_load_covers = function(list) queued = list end}
+        UIManager:show(strip_feed); paint()
+        for _, change in ipairs({function() strip_feed:setProgressStrip(nil) end,
+            function() strip_feed:setNotice{text = "离线快照"} end, function() strip_feed:setNotice(nil) end}) do
+            queued = nil
+            defer_timers(); change(); run_scheduled(); real_timers()
+            assert(queued == strip_feed:visibleBooks(), "a repacked discovery page did not queue its covers")
+        end
+        strip_feed:close(); paint()
+    end
+    -- The pager question is asked with one height, also where a high DPI setting leaves less than
+    -- the minimum body; every section still renders there.
+    do
+        local screen = Device.screen
+        local w, h = screen:getWidth(), screen:getHeight()
+        local clamped = 0
+        for logical = 160, 280, 4 do
+            screen:setDPI(math.floor((2 * h / logical - math.min(w, h) / 600) * 160))
+            local asked = {}
+            local short = Feed:new{title = "发现", sections = {{title = "热门推荐", items = items},
+                {title = "最新更新", kind = "list", items = items}, {title = "上周最热门", kind = "rank", items = items}},
+                needsPager = function(_, _, height) asked[#asked+1] = height; return true end}
+            short:refreshBody()
+            for _, height in ipairs(asked) do
+                assert(height == asked[1], "rebuild and refreshBody disagree on the page height at " .. logical)
+            end
+            if short._body_h + short._pager_h ~= short._full_body_h then clamped = clamped + 1 end
+            short:free()
+        end
+        screen:setDPI(nil)
+        assert(clamped > 0, "fixture never reached the minimum body height")
+    end
+    -- The three production sections share one screen on a portrait Kindle, also while the download
+    -- strip is shown; the small covers fill the space beside the featured one.
+    local sections = {{title = "热门推荐", items = items}, {title = "最新更新 · 翻译", kind = "list", items = items},
+        {title = "上周最热门", kind = "rank", items = items}}
+    local sw, sh = Device.screen:getWidth(), Device.screen:getHeight()
+    for _, strip in ipairs({false, {text = "下载中", ratio = 0.5}}) do
+        local one = Feed:new{title = "发现", nav = {active = "discover", items = {{key = "discover", text = "发现", callback = function() end}}},
+            progress_strip = strip or nil, sections = sections}
+        UIManager:show(one); paint()
+        if sh > sw then
+            assert(one:pageCount() == 1, "discovery needs a second page" .. (strip and " with the download strip" or ""))
+            assert(one._pager_h == 0, "a single discovery page keeps an empty pager strip")
+        end
+        local hm = one._m
+        if one:pageCount() > 1 and one._body_h >= 2 * hm.head_h + hm.list_h + K.px(150 + 16) then
+            assert(#one.pages[1] >= 4, "the featured block leaves the rest of page 1 empty")
+        end
+        local fm = one.pages[1][2].metrics
+        assert(fm.count * fm.small_w + (fm.count - 1) * K.px(8) <= fm.right_w, "small covers overrun the row")
+        local vp = one._viewport._painted
+        for _, c in ipairs(one.cells) do assert(inside(c.dimen, vp), "a discovery target leaves the viewport") end
+        assert(one.cells[1].book == items[1] and one.cells[2].book == items[2], "featured order")
+        one:close(); paint()
+    end
     K.setCoverLoader(nil)
     print("PASS discovery: row pagination, headings kept with a row, exact heights, current-page decodes only, 44 px lines")
 end

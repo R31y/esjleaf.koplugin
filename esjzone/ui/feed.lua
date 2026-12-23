@@ -1,6 +1,8 @@
--- Discovery feed (UX_SPEC §3.2): sections split into row units — a heading, one row of covers,
--- ranking lines, update lines — packed into screen pages by row. Heights are arithmetic, so only
--- the current page builds widgets or decodes covers; a heading never ends a page alone.
+-- Discovery feed: sections split into row units — a heading, a featured book with smaller covers
+-- beside it, rows of update or ranking entries in columns — packed into screen pages by row.
+-- Heights are arithmetic, so only the current page builds widgets or decodes covers; a heading
+-- never ends a page alone. The featured block takes the height the other rows leave, so all
+-- sections share one screen where they fit.
 local CenterContainer = require("ui/widget/container/centercontainer")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
@@ -15,7 +17,7 @@ local T = require("esjzone.ui.tokens")
 local Shell = require("esjzone.ui.shell")
 local Screen = require("device").screen
 
-local Feed = Shell:extend{__esj_library=true, name="esjzone_feed", rank_size=4, list_size=4}
+local Feed = Shell:extend{__esj_library=true, name="esjzone_feed", flat_header=true, rank_rows=2, list_rows=3}
 function Feed:init()
     self.sections = self.sections or {}
     Shell.init(self)
@@ -25,7 +27,7 @@ function Feed:visibleBooks() return self.visible or {} end
 function Feed:_select(book) if not self.closed and self.on_select then self.on_select(book) end end
 
 -- Geometry shared by measuring and building (one place, so they cannot disagree).
-function Feed:_metrics(width, height)
+function Feed:_metrics(width)
     local m = {}
     m.margin = K.px(T.MARGIN)
     m.inner = width - 2 * m.margin
@@ -33,40 +35,75 @@ function Feed:_metrics(width, height)
     m.head_h = K.px(T.SPACE.s) + m.head_row
     m.line_h = K.px(T.HIT_MIN)
     m.list_h = K.px(56)
-    m.rule = K.hairline()
-    m.cols = T.gridColumns(Screen)
-    m.cell_w = math.floor(m.inner / m.cols)
-    -- One sample of the fixed two-line title box (its height does not depend on the text).
-    local sample = K.box("测", {width=m.cell_w - K.px(14), size=13, bold=true, lines=2, fixed=true})
-    m.title_h = sample:getSize().h
-    sample:free()
     m.border = K.FOCUS_BORDER()
-    local space = K.px(5) + m.title_h + K.px(T.SPACE.s) + 2 * m.border
-    -- A heading plus one cover row always fits the viewport (wide, short windows).
-    m.cover_w = m.cell_w - K.px(T.SPACE.xl)
-    m.cover_h = math.max(K.px(48), math.min(math.floor(m.cover_w * 1.42), height - m.head_h - space - K.px(T.SPACE.s)))
-    m.cover_w = math.min(m.cover_w, math.floor(m.cover_h / 1.42))
-    m.covers_h = m.cover_h + space
+    m.cols = T.cardColumns(Screen)
+    m.col_gap = K.px(T.SPACE.xl)
+    m.col_w = math.floor((m.inner - (m.cols - 1) * m.col_gap) / m.cols)
+    local sample = K.text("测", {size=11})
+    m.caption_h = sample:getSize().h
+    m.title_h = math.ceil(K.face(22).size * 1.35)
+    sample:free()
     return m
+end
+-- Featured block for a cover of `cover_h`: small covers with captions take the lower part beside it.
+-- Without further books, or where they would push the title out, the text has the whole height.
+function Feed:_featuredMetrics(m, cover_h, available)
+    local f = {cover_h = cover_h, cover_w = math.floor(cover_h / 1.5), gap = K.px(T.SPACE.l)}
+    f.right_w = m.inner - f.cover_w - f.gap
+    -- As many small covers as fit at 85% of the nominal size or more, then sized to fill the row.
+    local gap, nominal = K.px(T.SPACE.m), math.floor(cover_h * 0.47 / 1.5)
+    f.count = math.max(0, math.min(available, math.max(1, math.floor((f.right_w + gap) / (nominal * 0.85 + gap)))))
+    f.text_h = cover_h + m.border
+    if f.count == 0 then return f end
+    f.small_w = math.min(nominal, math.floor((f.right_w - (f.count - 1) * gap) / f.count))
+    f.small_h = math.floor(f.small_w * 1.5)
+    local small_total = f.small_h + K.px(T.SPACE.xs) + m.caption_h + 2 * m.border
+    if f.text_h - small_total < m.title_h then f.count = 0; return f end
+    f.text_h = f.text_h - small_total
+    return f
 end
 
 -- Row units without widgets: {kind, section, items, h}. A heading is joined with the unit after it.
 function Feed:_units(width, height)
-    local m = self:_metrics(width, height)
+    local m = self:_metrics(width)
     self._m = m
-    local units = {}
+    local units, featured, used = {}, {}, 0
     for _, section in ipairs(self.sections) do
+        local items = section.items or {}
         units[#units+1] = {kind = "heading", section = section, h = m.head_h, joined = section.kind ~= "link"}
+        used = used + m.head_h
         if section.kind == "rank" or section.kind == "list" then
-            local limit = math.min(section.kind == "rank" and self.rank_size or self.list_size, #(section.items or {}))
-            for n = 1, limit do
-                units[#units+1] = {kind = section.kind, section = section, n = n, items = {section.items[n]},
-                    h = (section.kind == "rank" and m.line_h or m.list_h) + (n < limit and m.rule or 0)}
+            local rows = section.kind == "rank" and self.rank_rows or self.list_rows
+            for first = 1, math.min(rows * m.cols, #items), m.cols do
+                local row = {}
+                for n = first, math.min(first + m.cols - 1, #items) do row[#row+1] = items[n] end
+                local h = section.kind == "rank" and m.line_h or m.list_h
+                units[#units+1] = {kind = section.kind, section = section, n = first, items = row, h = h}
+                used = used + h
             end
-        elseif section.kind ~= "link" then
-            local row = {}
-            for n = 1, math.min(m.cols, #(section.items or {})) do row[n] = section.items[n] end
-            if #row > 0 then units[#units+1] = {kind = "covers", section = section, items = row, h = m.covers_h} end
+        elseif section.kind ~= "link" and #items > 0 then
+            local unit = {kind = "featured", section = section, items = items}
+            units[#units+1] = unit; featured[#featured+1] = unit
+        end
+    end
+    if #featured > 0 then
+        local extra = 2 * m.border + K.px(T.SPACE.s)
+        local low, high = K.px(150), K.px(256)
+        local share = math.floor((height - used) / #featured) - extra
+        -- Too little left for every section on one screen: the rows continue on page 2, and the
+        -- cover leaves room for the next heading and its first row where that keeps it large enough.
+        if share < low then
+            local beside = height - 2 * m.head_h - extra - m.list_h
+            share = beside >= low and math.min(beside, K.px(228)) or K.px(228)
+        end
+        -- At most 45% of the width, so the text beside the cover always has room.
+        local cover_h = math.min(math.max(K.px(60), math.min(share, high, height - m.head_h - extra)),
+            math.floor(m.inner * 0.45 * 1.5))
+        for _, unit in ipairs(featured) do
+            unit.metrics = self:_featuredMetrics(m, cover_h, #unit.items - 1)
+            local shown = {}
+            for n = 1, math.min(1 + unit.metrics.count, #unit.items) do shown[n] = unit.items[n] end
+            unit.items, unit.h = shown, unit.metrics.cover_h + extra
         end
     end
     return units
@@ -79,7 +116,7 @@ function Feed:_heading(section, m)
     local focus = {}
     if section.on_more then
         local label = K.text("全部 ›", {size=T.FONT.small, color=K.MUTED})
-        local more = K.tap(CenterContainer:new{dimen=Geom:new{w=math.max(K.px(T.HIT), label:getSize().w + K.px(16)),
+        local more = K.tap(RightContainer:new{dimen=Geom:new{w=math.max(K.px(T.HIT), label:getSize().w + K.px(16)),
             h=m.head_row}, label}, function() if not self.closed then section.on_more() end end)
         row[#row+1] = RightContainer:new{dimen=Geom:new{w=m.inner, h=m.head_row}, more}
         focus[1] = more
@@ -91,52 +128,98 @@ function Feed:_heading(section, m)
     end
     return group, #focus > 0 and {focus} or {}
 end
-function Feed:_coverRow(unit, m)
-    local row, focus = HorizontalGroup:new{align="top"}, {}
-    for _, book in ipairs(unit.items) do
-        local cover = K.cover{path=self.cover_path and self.cover_path(book), book_id=book.book_id,
-            title=book.title, author=book.author, category=book.category,
-            width=m.cover_w, height=m.cover_h, small=true}
-        local content = VerticalGroup:new{align="center", cover, K.vspace(K.px(5)),
-            K.box(book.title or "", {width=m.cell_w - K.px(14), size=13, bold=true, lines=2, fixed=true})}
-        local cell = K.tap(CenterContainer:new{dimen=Geom:new{w=m.cell_w - 2 * m.border, h=content:getSize().h}, content},
-            function() self:_select(book) end, nil, {focus_border=true})
-        cell.book, cell.cover_widget = book, cover
-        row[#row+1] = cell; focus[#focus+1] = cell
-    end
-    return VerticalGroup:new{align="left", row, K.vspace(K.px(T.SPACE.s))}, {focus}
+function Feed:_cover(book, w, h)
+    return K.cover{path=self.cover_path and self.cover_path(book), book_id=book.book_id,
+        title=book.title, author=book.author, category=book.category, width=w, height=h}
 end
-function Feed:_line(unit, m)
-    local book, n = unit.items[1], unit.n
-    local h = unit.kind == "rank" and m.line_h or m.list_h
-    local line = OverlapGroup:new{dimen=Geom:new{w=m.inner, h=h}, allow_mirroring=false}
+-- Title, author, newest chapter and counts of the featured book, as far as they fit.
+function Feed:_featuredText(book, w, h, line_h)
+    local group, used = VerticalGroup:new{align="left"}, 0
+    if h >= line_h then
+        local lines = h >= line_h * 2 + 3 * K.px(20) and 2 or 1
+        group[1] = K.box(book.title or "", {width=w, size=22, bold=true, lines=lines})
+        used = group[1]:getSize().h
+    end
+    local counts = {}
+    if K.count(book.views) then counts[1] = K.count(book.views) .. " 阅读" end
+    if K.count(book.likes) then counts[#counts+1] = K.count(book.likes) .. " 收藏" end
+    for _, line in ipairs({{book.author, K.MUTED}, {book.latest_title and "最新 " .. book.latest_title, K.BLACK},
+            {table.concat(counts, "　"), K.MUTED}}) do
+        if line[1] and line[1] ~= "" then
+            local text = K.text(line[1], {size=12, color=line[2], width=w})
+            if used + text:getSize().h > h then text:free(); break end
+            group[#group+1] = text; used = used + text:getSize().h
+        end
+    end
+    return OverlapGroup:new{dimen=Geom:new{w=w, h=h}, allow_mirroring=false, group}
+end
+function Feed:_featured(unit, m)
+    local f, lead = unit.metrics, unit.items[1]
+    local function select(book) return function() self:_select(book) end end
+    local cover = self:_cover(lead, f.cover_w, f.cover_h)
+    local cell = K.tap(cover, select(lead), nil, {focus_border=true})
+    cell.book, cell.cover_widget = lead, cover
+    local focus = {cell}
+    -- The text opens the same book as the big cover, which is the focus target for both.
+    local text = K.tap(self:_featuredText(lead, f.right_w - m.border, f.text_h, m.title_h), select(lead))
+    local small = HorizontalGroup:new{align="top"}
+    local gap = f.count > 1 and math.min(K.px(T.SPACE.xl), math.floor((f.right_w - f.count * f.small_w) / (f.count - 1))) or 0
+    for n = 2, #unit.items do
+        local book = unit.items[n]
+        local thumb = self:_cover(book, f.small_w, f.small_h)
+        local item = K.tap(VerticalGroup:new{align="left", thumb, K.vspace(K.px(T.SPACE.xs)),
+            CenterContainer:new{dimen=Geom:new{w=f.small_w, h=m.caption_h}, K.text(book.title, {size=11, width=f.small_w})}},
+            select(book), nil, {focus_border=true})
+        item.book, item.cover_widget = book, thumb
+        if n > 2 then small[#small+1] = K.hspace(gap - 2 * m.border) end
+        small[#small+1] = item; focus[#focus+1] = item
+    end
+    local right = VerticalGroup:new{align="left", K.vspace(m.border),
+        HorizontalGroup:new{K.hspace(m.border), text}, small}
+    local row = HorizontalGroup:new{align="top", cell, K.hspace(f.gap - 2 * m.border), right}
+    return VerticalGroup:new{align="left", row, K.vspace(K.px(T.SPACE.s))}, {focus}, m.margin - m.border
+end
+function Feed:_entry(unit, m, book, n)
+    local w, h = m.col_w, unit.h
+    local line = OverlapGroup:new{dimen=Geom:new{w=w, h=h}, allow_mirroring=false}
     if unit.kind == "rank" then
-        local number = K.text(tostring(n), {size=n <= 3 and 22 or 18, bold=n <= 3, title=true,
-            color=n <= 3 and K.BLACK or K.MUTED})
-        line[1] = LeftContainer:new{dimen=Geom:new{w=m.inner, h=h}, HorizontalGroup:new{align="center",
-            CenterContainer:new{dimen=Geom:new{w=K.px(30), h=h}, number}, K.hspace(K.px(T.SPACE.s)),
-            K.text(book.title, {size=16, width=m.inner - K.px(110)})}}
         local heat = K.count(book.views)
-        if heat then line[2] = RightContainer:new{dimen=Geom:new{w=m.inner, h=h}, K.text(heat, {size=12, color=K.MUTED})} end
+        local heat_w = 0
+        if heat then
+            local views = K.text(heat, {size=12, color=K.MUTED})
+            heat_w = views:getSize().w + K.px(T.SPACE.s)
+            line[1] = RightContainer:new{dimen=Geom:new{w=w, h=h}, views}
+        end
+        local number_w = K.px(24)
+        local number = K.text(tostring(n), {size=17, bold=true, color=n <= 3 and K.BLACK or K.MUTED})
+        line[#line+1] = LeftContainer:new{dimen=Geom:new{w=w, h=h}, HorizontalGroup:new{align="center",
+            LeftContainer:new{dimen=Geom:new{w=number_w, h=h}, number},
+            K.text(book.title, {size=15, width=w - number_w - heat_w})}}
     else
-        line[1] = LeftContainer:new{dimen=Geom:new{w=m.inner, h=h}, VerticalGroup:new{align="left",
-            K.text(book.title, {size=16, bold=true, width=m.inner - K.px(24)}),
-            K.text(book.latest_title and ("最新 " .. book.latest_title) or (book.author or ""),
-                {size=T.FONT.meta, color=K.MUTED, width=m.inner - K.px(24)})}}
-        line[2] = RightContainer:new{dimen=Geom:new{w=m.inner, h=h}, K.text("›", {size=16, color=K.MUTED})}
+        line[1] = K.rule(w)
+        line[2] = LeftContainer:new{dimen=Geom:new{w=w, h=h}, VerticalGroup:new{align="left",
+            K.text(book.title, {size=15, bold=true, width=w}),
+            K.text(book.latest_title or book.author or "", {size=12, color=K.MUTED, width=w})}}
     end
     local cell = K.tap(line, function() self:_select(book) end)
     cell.book = book
-    local group = VerticalGroup:new{align="left", cell}
-    if unit.h > h then group[#group+1] = K.rule(m.inner) end
-    return group, {{cell}}
+    return cell
+end
+function Feed:_entryRow(unit, m)
+    local row, focus = HorizontalGroup:new{align="top"}, {}
+    for i, book in ipairs(unit.items) do
+        if i > 1 then row[#row+1] = K.hspace(m.col_gap) end
+        local cell = self:_entry(unit, m, book, unit.n + i - 1)
+        row[#row+1] = cell; focus[i] = cell
+    end
+    return row, {focus}
 end
 function Feed:_build(unit, m)
-    local widget, focus
+    local widget, focus, inset
     if unit.kind == "heading" then widget, focus = self:_heading(unit.section, m)
-    elseif unit.kind == "covers" then widget, focus = self:_coverRow(unit, m)
-    else widget, focus = self:_line(unit, m) end
-    return FrameContainer:new{padding=0, padding_left=m.margin, margin=0, bordersize=0, widget}, focus
+    elseif unit.kind == "featured" then widget, focus, inset = self:_featured(unit, m)
+    else widget, focus = self:_entryRow(unit, m) end
+    return FrameContainer:new{padding=0, padding_left=inset or m.margin, margin=0, bordersize=0, widget}, focus
 end
 
 -- Pack units by height; a joined heading moves to the next page together with its first row.
@@ -155,6 +238,11 @@ function Feed:_paginate(units, height)
     return pages
 end
 
+-- One screen without the pager strip: the shell gives its height to the page.
+function Feed:needsPager(width, full_height)
+    if #self.sections == 0 then return false end
+    return #self:_paginate(self:_units(width, full_height), full_height) > 1
+end
 function Feed:renderBody(width, height)
     self.cells = {}
     self.cover_widgets = {}
@@ -197,4 +285,13 @@ function Feed:queueCovers()
     end)
 end
 function Feed:onPageChanged() self:queueCovers() end
+-- A notice or download strip that appears or disappears repacks the pages: the covers queued for the
+-- previous packing belong to a page that may be gone.
+local function repacked(self, method, value)
+    local generation = self.render_generation
+    Shell[method](self, value)
+    if not self.closed and self.render_generation ~= generation then self:queueCovers() end
+end
+function Feed:setNotice(notice) repacked(self, "setNotice", notice) end
+function Feed:setProgressStrip(strip) repacked(self, "setProgressStrip", strip) end
 return Feed
