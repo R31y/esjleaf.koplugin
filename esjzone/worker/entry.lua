@@ -286,8 +286,9 @@ local function execute_job(task)
     end
 
     if op == "fetch_cover" then
-        -- Image downloads are always anonymous; only an unknown-URL detail lookup uses the account
-        -- session when signed in (serialized on auth_lane_busy).
+        -- Image downloads are always anonymous; an unknown-URL detail lookup uses the account session
+        -- when signed in, else no cookies at all. Either way it is a request to the site: it takes
+        -- the auth slot and shares the pacing of the other site requests.
         local h = build_http({
             origin = auth_origin,
             test_mode = auth_test_mode,
@@ -303,8 +304,9 @@ local function execute_job(task)
                 origin = auth_origin, test_mode = auth_test_mode, cafile = payload.cafile or auth_cafile,
                 keep_alive = bool_opt(payload.keep_alive, auth_keep_alive),
                 allow_gzip = bool_opt(payload.allow_gzip, auth_allow_gzip),
-                anonymous = false, max_bytes = 4 * 1024 * 1024,
+                anonymous = #auth_jar.cookies == 0, max_bytes = 4 * 1024 * 1024,
             }, task)
+            lookup.last_request, lookup.retry_until = auth_last_request, auth_retry_until
         end
         local receipt, rerr = require("esjzone.worker.cover_job").run(h, payload, function(bytes)
             return write_staged(task.job_id, bytes)
@@ -359,8 +361,8 @@ end
 -- authenticated requests can ever race auth_jar or pacing state.
 local function needs_auth_slot(spec)
     if spec.op == "fetch_cover" then
-        -- Only a detail lookup (unknown URL) with a signed-in session uses the account.
-        return type(spec.payload) == "table" and spec.payload.url == nil and #auth_jar.cookies > 0
+        -- A detail lookup (unknown URL) goes to the site; a known URL is a third-party image host.
+        return type(spec.payload) == "table" and spec.payload.url == nil
     end
     return (spec.op == "http_request" or spec.op == "fetch_chapter")
         and (spec.payload == nil or spec.payload.anonymous ~= true)

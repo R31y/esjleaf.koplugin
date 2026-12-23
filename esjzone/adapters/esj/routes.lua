@@ -39,4 +39,6 @@ function M.search(query, opts, cursor)
         return "/" .. M.encode(query) .. "/" .. page .. ".html"
     end))
 end
+-- The site shows this picture for books without a cover.
+function M.isPlaceholderCover(url) return url:find(M.origin.."/assets/img/empty.",1,true)==1 end
 return M

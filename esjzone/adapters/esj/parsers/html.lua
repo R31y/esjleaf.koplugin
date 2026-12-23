@@ -40,6 +40,13 @@ function M.loggedOut(source)
     return source:match("location%.href%s*=%s*['\"]/my/login") or source:match("location%s*=%s*['\"]/my/login")
         or source:match("location%.replace%s*%(%s*['\"]/my/login")
 end
+-- A full site page seen by a visitor who is not signed in: the navigation offers 登入 and no 登出.
+-- Without a redirect script, an ended session shows only as such a page (the login form, the forum
+-- index, or a public page in its visitor version).
+function M.signedOut(source)
+    return type(source)=="string" and source:find("href%s*=%s*[\"']/my/login[\"']")~=nil
+        and not source:find("/my/logout",1,true)
+end
 -- Noncryptographic content identifier; never used as an authentication token.
 function M.digest(source)
     local a,b=1,0

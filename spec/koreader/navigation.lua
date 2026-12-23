@@ -59,10 +59,25 @@ function plugin:onReaderReady(...)
     ready_calls[self]=(ready_calls[self] or 0)+1
     return on_ready(self,...)
 end
+-- An expired login the site has refused: turning pages does not start another preload (each one
+-- would send the saved password again). Once renewed, preloading continues.
+local real_run,runs=host.app.run,0
+host.app.run=function(...) runs=runs+1; return real_run(...) end
+host.app.client.account.auth_state="EXPIRED"
 later(0.1,function() assert(host:readerPort():open(middle)) end)
 local function active() return assert(ReaderUI.instance).esjzone or assert(PluginLoader:getPluginInstance("esjzone")) end
+local expired_checks=0
 local function wait_preloaded()
     local current=active()
+    if host.app.client.account.auth_state=="EXPIRED" then
+        if not current.ui.document or not current.ui._esj_hooked then return later(0.1,wait_preloaded) end
+        current:schedulePreload()
+        expired_checks=expired_checks+1
+        if expired_checks<20 then return later(0.1,wait_preloaded) end
+        assert(runs==0 and not current.preloaded,"an expired login was used for preloading: "..runs)
+        host.app.client.account.auth_state="AUTHENTICATED"
+        current:schedulePreload()
+    end
     if not current.preloaded then return later(0.1,wait_preloaded) end
     local read=current:services().reading
     assert(read:ready(book,{book.entries[1]}),"previous chapter was not prepared")

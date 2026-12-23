@@ -63,7 +63,8 @@ end
 
 function Covers:urlFor(book)
     if type(book) ~= "table" then return nil end
-    if type(book.cover_url) == "string" and book.cover_url ~= "" then return book.cover_url end
+    -- "" = the site says there is no cover: neither an older saved URL nor a detail lookup.
+    if type(book.cover_url) == "string" then return book.cover_url end
     local urls = self:urls()
     local url = urls and book.book_id and urls[book.book_id]
     if type(url) == "string" and url ~= "" then return url end

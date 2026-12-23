@@ -46,6 +46,9 @@ return function(t)
     t.test("Missing card/detail covers never adopt sidebar or site logos",function()
         local html='<img src="https://sidebar.invalid/logo.png"><div class="card"><a class="card-title" href="/detail/42.html">作品</a></div>'
         t.eq(assert(Parser.list(html)).items[1].cover_url,nil)
+        -- The site's "no cover" picture means there is none: "", not unknown (nil).
+        t.eq(assert(Parser.list('<div class="card"><img class="lazyload" data-src="/assets/img/empty.jpg"/><h5 class="card-title"><a href="/detail/7.html">七</a></h5></div>')).items[1].cover_url,"")
+        t.eq(assert(Parser.detail('<div class="product-gallery"><img src="https://www.esjzone.cc/assets/img/empty.jpg"/></div><div class="book-detail"><h2>七</h2></div><div id="chapterList"></div>',"7")).cover_url,"")
         html='<img src="https://sidebar.invalid/logo.png"><div class="book-detail"><h2>作品</h2></div><ul class="book-detail"><li>作者：作家</li><li>狀態：連載中</li></ul><div id="chapterList"></div>'
         local b=assert(Parser.detail(html,"42")); t.eq(b.cover_url,nil); t.eq(b.author,"作家"); t.eq(b.status,"連載中")
     end)
@@ -122,8 +125,23 @@ return function(t)
         local covers=Covers.new{store=MemoryStore.new()}
         t.eq(covers:token({book_id="1"}),nil)
         t.eq(covers:key({book_id="2",cover_url="file:///etc/passwd"}),nil)
+        t.eq(covers:key({book_id="2",cover_url="https://www.esjzone.cc/assets/img/empty.jpg"}),nil)
         t.eq(covers:key({book_id="3",cover_url="https://a.invalid/x\\y"}),nil)
         t.eq(covers:key({book_id="4",cover_url="https://covers.invalid/4.png"}),Hash.sha256("https://covers.invalid/4.png"))
+    end)
+    t.test("A book known to have no cover is not looked up and does not fall back to an older URL",function()
+        for _,saved in ipairs({false,"https://covers.invalid/old.png"}) do
+            local store=MemoryStore.new()
+            if saved then assert(store:setCoverUrls({["7"]=saved})) end
+            local submitted=0
+            local covers=Covers.new{store=store,bus={submit=function() submitted=submitted+1; return true end},
+                clock=function() return 0 end,schedule=function() end,unschedule=function() end}
+            t.eq(covers:key({book_id="7",cover_url=""}),nil)
+            covers:schedule({{book_id="7",cover_url=""}},{["7"]=1},function() end,"page",function() return true end,"view",function() return 1 end)
+            t.eq(submitted,0)
+            covers:schedule({{book_id="8"}},{["8"]=1},function() end,"page2",function() return true end,"view",function() return 1 end)
+            t.eq(submitted,1,"fixture: an unknown cover is looked up")
+        end
     end)
     t.test("A worker receipt is stored only when size, digest and key match; the staged file always goes",function()
         local store=MemoryStore.new()

@@ -16,6 +16,8 @@ local function fail(code) return nil, {code = code, message = code, retryable = 
 
 -- Stable cache key of a cover URL; nil for a missing or unacceptable URL.
 function CoverCodec.key(url)
+    -- The site's "no cover" picture, also from URLs saved before parsers recognised it.
+    if type(url) == "string" and url:find("^https://www%.esjzone%.cc/assets/img/empty%.") then return nil end
     if type(url) ~= "string" or url == "" then return nil, {code = "COVER_MISSING", message = "COVER_MISSING"} end
     if #url > 4096 or not url:match("^https://[%w%.%-]+/") or url:find("[%z\1-\32\127\\]") then
         return fail("COVER_METADATA")

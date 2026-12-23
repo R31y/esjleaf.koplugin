@@ -73,7 +73,22 @@ function Client:_request(path,body,token,anonymous)
         self:_expire()
         return err("AUTH_REQUIRED","會話已過期，請重新登入")
     end
+    -- An account that should be signed in got a visitor's page. Chapters are judged by _parsed().
+    if not anonymous and body==nil and self.account and self.account.auth_state~="EXPIRED"
+        and path~="/my/login" and not Routes.chapterKey(path) and H.signedOut(response.body) then
+        self:_expire()
+        return err("AUTH_REQUIRED","會話已過期，請重新登入")
+    end
     return response
+end
+-- A page that does not parse because the site showed it to a visitor is an ended session, not a
+-- changed page structure.
+function Client:_parsed(response,value,e)
+    if value==nil and (not e or e.code=="PARSE_CHANGED") and H.signedOut(response.body) then
+        self:_expire()
+        return err("AUTH_REQUIRED","會話已過期，請重新登入")
+    end
+    return value,e
 end
 function Client:_token(path)
     local response,e=self:_request(path,"plxf=getAuthToken"); if not response then return nil,e end
@@ -115,7 +130,7 @@ function Client:logout()
     self.http.jar:clear(); self.account=nil; self.remember=false; self.generation=self.generation+1
     return true
 end
-function Client:home() local r,e=self:_request("/"); if not r then return nil,e end; return Parser.home(r.body) end
+function Client:home() local r,e=self:_request("/"); if not r then return nil,e end; return self:_parsed(r,Parser.home(r.body)) end
 local function cursor_path(cursor,base)
     if cursor==nil then return base end
     if type(cursor)=="number" or tostring(cursor):match("^%d+$") then return base.."/"..tostring(cursor) end
@@ -125,26 +140,26 @@ end
 function Client:favorites(cursor)
     local path=cursor_path(cursor,"/my/favorite"); if not path then return err("INVALID_CURSOR","收藏頁碼不正確") end
     local r,e=self:_request(path); if not r then return nil,e end
-    return Parser.shelf(r.body,"favorite")
+    return self:_parsed(r,Parser.shelf(r.body,"favorite"))
 end
 function Client:history(cursor)
     local path=cursor_path(cursor,"/my/view"); if not path then return err("INVALID_CURSOR","記錄頁碼不正確") end
-    local r,e=self:_request(path); if not r then return nil,e end; return Parser.shelf(r.body,"history")
+    local r,e=self:_request(path); if not r then return nil,e end; return self:_parsed(r,Parser.shelf(r.body,"history"))
 end
 function Client:list(opts,cursor)
     local path=type(cursor)=="string" and cursor:sub(1,1)=="/" and Routes.path(cursor) or Routes.list(opts,cursor)
     if not path or not path:match("^/list%-") then return err("INVALID_QUERY","分類、排序或頁碼不正確") end
-    local r,e=self:_request(path); if not r then return nil,e end; return Parser.list(r.body)
+    local r,e=self:_request(path); if not r then return nil,e end; return self:_parsed(r,Parser.list(r.body))
 end
 function Client:search(query,opts,cursor)
     local path=type(cursor)=="string" and cursor:sub(1,1)=="/" and Routes.path(cursor) or Routes.search(query,opts,cursor)
     if not path or not path:match("^/tags%-") then return err("INVALID_QUERY","請輸入搜尋詞並確認頁碼") end
-    local r,e=self:_request(path); if not r then return nil,e end; return Parser.list(r.body)
+    local r,e=self:_request(path); if not r then return nil,e end; return self:_parsed(r,Parser.list(r.body))
 end
 function Client:detail(id)
     id=tostring(id or ""); local path=Routes.detail(id)
     if not path then return err("INVALID_BOOK","作品識別不正確") end
-    local r,e=self:_request(path); if not r then return nil,e end; return Parser.detail(r.body,id)
+    local r,e=self:_request(path); if not r then return nil,e end; return self:_parsed(r,Parser.detail(r.body,id))
 end
 function Client:chapter(entry,opts)
     opts=opts or {}; local path=Routes.chapterKey(entry.source_url or entry.chapter_key)
@@ -153,7 +168,7 @@ function Client:chapter(entry,opts)
     if self.capabilities.chapter_fetch_side_effect=="unknown" then return err("UNSAFE_DOWNLOAD","尚未允許登入抓章") end
     return self:_transaction(function()
         local response,e=self:_request(path); if not response then return nil,e end
-        local chapter,pe=Parser.chapter(response.body,entry)
+        local chapter,pe=self:_parsed(response,Parser.chapter(response.body,entry))
         if not chapter and pe and pe.code=="PASSWORD_REQUIRED" and opts.password then
             if type(opts.password)~="string" or #opts.password>1024 then return err("PASSWORD_REJECTED","章節密碼格式不正確") end
             local token,te=self:_token(path); if not token then return nil,te end
@@ -175,13 +190,13 @@ function Client:visitChapter(entry)
     local path=Routes.chapterKey(entry.source_url or entry.chapter_key)
     if not path then return err("INVALID_CHAPTER","章節來源不正確") end
     local r,e=self:_request(path); if not r then return nil,e end
-    local parsed,pe=Parser.chapter(r.body,entry); if not parsed then return nil,pe end
+    local parsed,pe=self:_parsed(r,Parser.chapter(r.body,entry)); if not parsed then return nil,pe end
     return true
 end
 function Client:comments(path)
     if not Routes.chapterKey(path) and not Routes.bookID(path) then return err("INVALID_PATH","評論頁面不正確") end
     local r,e=self:_request(path); if not r then return nil,e end
-    return Parser.comments(r.body)
+    return self:_parsed(r,Parser.comments(r.body))
 end
 -- Post, then read the page back: success only when a new comment by this account appears.
 function Client:postComment(path,text,reply_key)

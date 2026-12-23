@@ -292,8 +292,8 @@ end
 function Screens:rememberCovers(books)
     local changed=nil
     for _,book in ipairs(books or {}) do
-        if book.book_id and type(book.cover_url)=="string" and book.cover_url~="" then
-            changed=changed or {}; changed[book.book_id]=book.cover_url
+        if book.book_id and type(book.cover_url)=="string" then
+            changed=changed or {}; changed[book.book_id]=book.cover_url~="" and book.cover_url or false
         end
     end
     if changed then self:coverService():rememberUrls(changed) end

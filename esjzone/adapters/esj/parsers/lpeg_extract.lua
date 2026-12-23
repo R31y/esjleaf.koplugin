@@ -307,7 +307,7 @@ local function normalize_cover_url(raw)
     if raw:sub(1, 2) == "//" then raw = "https:" .. raw
     elseif raw:sub(1, 1) == "/" then raw = Routes.origin .. raw end
     if #raw <= 4096 and raw:match("^https://[%w%.%-]+/") and not raw:find("[%z\r\n%s\\]") then
-        return raw
+        return Routes.isPlaceholderCover(raw) and "" or raw
     end
     return nil
 end

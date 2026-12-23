@@ -325,6 +325,9 @@ return function(t)
 <script>$('#page-selection').bootpag({ total: 1, page: 1, href: "/my/favorite/{{number}}" });</script>]]
         local b=assert(Parser.shelf(fav,"favorite")).items[1]
         t.eq(b.latest_title,"#9"); t.eq(b.last_viewed_title,"#8"); t.eq(b.has_update,true); t.eq(b.updated_at,"2026-10-27")
+        -- The same chapter with different spacing is not an update.
+        local same=fav:gsub(">#9<",">32. 幸运的一天(7)<"):gsub("#8","32. 幸运的一天　 (7)")
+        t.eq(assert(Parser.shelf(same,"favorite")).items[1].has_update,false)
     end)
     t.test("Comments parse with quotes and a post succeeds only after readback",function()
         local function page(comments)
@@ -374,6 +377,70 @@ return function(t)
         local client=Client.new{http=http}; client.account={display_name="合成用户",account_key="acct-x"}
         local _,e=client:postComment("/forum/99/7.html","一次")
         t.eq(e.code,"WRITE_UNCERTAIN"); t.eq(posts,1)
+    end)
+    -- The shapes the real site sends once a session has ended (2026-12-23): the login form or the
+    -- forum index with visitor navigation, and no redirect script.
+    local visitor='<html><nav><a href="/my/login">登入 / 註冊</a></nav>%s</html>'
+    local comments_page='<html><a href="/my/logout">登出</a><form class="row commentEditor"><input name="data" value="forum"/></form>'
+        ..'<div class="comment" id="comment-1"><div class="comment-title">讀者</div><div class="comment-text">好看</div></div></html>'
+    t.test("An ended session is renewed once and the comments load, whatever visitor page the site sends",function()
+        local App=require("esjzone.services.application")
+        for _,body in ipairs({visitor:format('<form class="login-box"></form>'),visitor:format('<h1>論壇</h1>'),
+            -- A public book page in its visitor version parses, but is not the reader's own.
+            visitor:format('<form class="row commentEditor"></form>')}) do
+            local logins,signed_in=0,false
+            local http=Http.new{transport=function(o)
+                if o.url:match("/inc/mem_login.php$") then logins=logins+1; signed_in=true; return {status=200,body='{"status":200}',headers={}} end
+                if o.body then return {status=200,body="<JinJing>synthetic-token</JinJing>",headers={}} end
+                if o.url:match("/my/profile.html$") then
+                    return {status=200,body='<html><a href="/my/logout">x</a><span class="user-name">A</span><input id="reg-email" value="a@x.invalid"/></html>',headers={}}
+                end
+                return {status=200,body=signed_in and comments_page or body,headers={}}
+            end}
+            local client=Client.new{http=http}
+            local key=Parser.profile('<html><a href="/my/logout">x</a><input id="reg-email" value="a@x.invalid"/></html>').account_key
+            client.account={account_key=key,auth_state="AUTHENTICATED"}
+            local kv={}
+            local app=App.new{root=".work/app-visitor",client=client,store={get=function(_,k,d) return kv[k] or d end,
+                put=function(_,k,v) kv[k]=v; return true end,remove=function(_,k) kv[k]=nil; return true end},
+                worker={run=function(_,fn) return fn() end,cancel=function() end}}
+            app.credentials=function() return {email="a@x.invalid",password="synthetic",account_key=key} end
+            local page,e=app:run("",function(c) return c:comments("/detail/99.html") end)
+            t.ok(page,"comments failed: "..tostring(e and e.code)); t.eq(#page.items,1); t.eq(logins,1)
+        end
+    end)
+    t.test("Visitor pages report AUTH_REQUIRED for every read, and a signed-in page that changed does not",function()
+        local body=visitor:format("<h1>論壇</h1>")
+        local http=Http.new{transport=function() return {status=200,body=body,headers={}} end}
+        local entry={chapter_key="/forum/99/7.html",source_url="/forum/99/7.html"}
+        for _,read in ipairs({function(c) return c:favorites() end,function(c) return c:history() end,function(c) return c:detail("99") end,
+            function(c) return c:comments("/detail/99.html") end,function(c) return c:comments("/forum/99/7.html") end,
+            function(c) return c:chapter(entry) end}) do
+            -- Signed in, already marked expired, and the worker's client that knows no account.
+            for _,state in ipairs({"AUTHENTICATED","EXPIRED",false}) do
+                local client=Client.new{http=http}
+                client.account=state and {account_key="acct-a",auth_state=state} or nil
+                local _,e=read(client); t.eq(e and e.code,"AUTH_REQUIRED")
+            end
+        end
+        body='<html><a href="/my/logout">登出</a><h1>改版了</h1></html>'
+        local client=Client.new{http=http}; client.account={account_key="acct-a",auth_state="AUTHENTICATED"}
+        local _,e=client:comments("/detail/99.html"); t.eq(e.code,"PARSE_CHANGED")
+        t.eq(client.account.auth_state,"AUTHENTICATED")
+    end)
+    t.test("A saved request time in the future does not hold requests back",function()
+        local waited=0
+        local http=Http.new{use_http11=true,clock=function() return 100 end,
+            on_wait=function(_,_,_,deadline) waited=waited+deadline-100; return true end}
+        http.last_request=1e9
+        local Http11=require("esjzone.infra.http11"); local request=Http11.request
+        Http11.request=function() return {status=200,body="",headers={}} end
+        local ok,e=pcall(function()
+            http:request{path="/"}; t.eq(waited,0)
+            http:request{path="/"}; t.ok(waited>1 and waited<1.1,"pacing between two requests: "..waited)
+        end)
+        Http11.request=request
+        assert(ok,e)
     end)
     t.test("A rejected automatic renewal reports AUTH_REQUIRED, not a cancellation",function()
         local App=require("esjzone.services.application")

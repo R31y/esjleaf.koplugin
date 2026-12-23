@@ -28,7 +28,10 @@ local function cover_url(root,allow_image_fallback)
                 raw=H.decode(raw):gsub("^%s+",""):gsub("%s+$","")
                 if raw:sub(1,2)=="//" then raw="https:"..raw
                 elseif raw:sub(1,1)=="/" then raw=Routes.origin..raw end
-                if #raw<=4096 and raw:match("^https://[%w%.%-]+/") and not raw:find("[%z\r\n%s\\]") then return raw end
+                if #raw<=4096 and raw:match("^https://[%w%.%-]+/") and not raw:find("[%z\r\n%s\\]") then
+                    -- "" = known to have no cover (nil = unknown, looked up on the detail page).
+                    return Routes.isPlaceholderCover(raw) and "" or raw
+                end
             end
         end
     end
@@ -51,6 +54,8 @@ local function extra_metadata(root,book,allow_image_fallback)
     end
     return book
 end
+-- The two chapter labels of one shelf row can differ in spacing only: "32. x (7)" and "32. x(7)".
+local function same_title(title) return (title:gsub("%s+",""):gsub("\227\128\128","")) end
 local function book_from(root)
     local title=H.first(root,".card-title") or H.first(root,".product-title") or root
     local a=link(title,function(h) return Routes.bookID(h) end)
@@ -128,7 +133,7 @@ function P.shelf(source,kind)
                     end
                 end
             end
-            if b.last_viewed_title and b.latest_title then b.has_update=b.last_viewed_title~=b.latest_title end
+            if b.last_viewed_title and b.latest_title then b.has_update=same_title(b.last_viewed_title)~=same_title(b.latest_title) end
             local updated=H.text(H.first(row,".book-update")):match("(%d+%-%d+%-%d+)")
             if updated then b.updated_at=updated end
             page.items[#page.items+1]=b

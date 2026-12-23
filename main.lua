@@ -411,6 +411,10 @@ function ESJ:schedulePreload()
         self.preload_timer=nil
         if self.suspended or self.preloaded or not (self.ui and self.ui.document) then return end
         local context=self:readingContext(); if not context then return end
+        -- A login the site has already refused is not sent again on every page turn; opening
+        -- something by hand renews it.
+        local account=self.app:account()
+        if account and account.auth_state=="EXPIRED" then return end
         -- 0, 1 or 2 chapters in each direction (older stored values above 2 act as 2).
         local count=math.max(0,math.min(2,tonumber(self.screens:preferences().preload) or 1))
         local pending,bounds={},{context.last,context.first}

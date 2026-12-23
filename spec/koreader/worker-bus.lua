@@ -103,6 +103,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path in ("/detail/7005.html", "/detail/7006.html"):
+            # Fails when a site lookup starts within the request interval (0.5 s) of the previous
+            # one, or carries the cookie an earlier anonymous response set.
+            started = time.monotonic()
+            overlapped = started - stats.get("lookup_at", -10) < 0.45 or "anon=" in (self.headers.get("Cookie") or "")
+            stats["lookup_at"] = started
+            time.sleep(0.2)
+            body = b'<div class="book-detail"><h2>x</h2></div><ul class="book-detail"><li>a</li></ul><div id="chapterList"></div>'
+            self.send_response(503 if overlapped else 200)
+            self.send_header("Set-Cookie", "anon=1; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/detail/7003.html":
             # Like ESJ Zone: book details only for a signed-in reader, a login page otherwise.
             hdr = self.headers.get("Cookie")
@@ -288,6 +302,26 @@ UIManager:scheduleIn(0.05, function()
         local anon_cover, anon_err = run_sync("fetch_cover", {book_id = "7003"}, {lane = "cover"})
         assert(anon_cover == nil and anon_err and anon_err.code == "PARSE_CHANGED",
             "fixture: cookie-free lookup must fail with PARSE_CHANGED, got " .. tostring(anon_err and anon_err.code))
+        -- Without a session these lookups are still requests to the site: one at a time, with the
+        -- site's request interval between them, and no cookie carried from one to the next.
+        do
+            bus._config.min_interval = 0.5
+            assert(bus:updateCookies({}))
+            local results, count = {}, 0
+            for _, id in ipairs({"7005", "7006"}) do
+                bus:submit("fetch_cover", {book_id = id}, {lane = "cover"}, function(v, e) results[id] = v or e; count = count + 1 end)
+            end
+            local dl = Telemetry.now() + 5
+            while count < 2 and Telemetry.now() < dl do bus:_pollOnce(); socket.sleep(0.02) end
+            for _, id in ipairs({"7005", "7006"}) do
+                assert(results[id] and results[id].missing == true, "signed-out cover lookups ran too close or shared a cookie: "
+                    .. tostring(results[id] and (results[id].code or results[id].message)))
+            end
+            local echoed = assert(run_sync("http_request", {path = "/echo-cookie"}, {lane = "interactive"}))
+            assert(not tostring(echoed.body):find("anon=", 1, true), "an anonymous response's cookie reached the session")
+            bus._config.min_interval = 0.0
+            assert(bus:updateCookies({}))
+        end
         bus:ensureSession("acct-signed", 11, {{name = "sid", value = "reader", domain = "127.0.0.1", path = "/", secure = false}})
         local signed = assert(run_sync("fetch_cover", {book_id = "7003"}, {lane = "cover"}),
             "a signed-in session must resolve covers of books visible only when signed in")

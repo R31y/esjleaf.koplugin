@@ -35,7 +35,12 @@ function CoverJob.run(http, payload, stage, pacing, now, lookup_http)
         end
         if res.status ~= 200 then return nil, {code = "COVER_FETCH_FAILED", message = "detail " .. tostring(res.status), retryable = true} end
         local detail, pe = Pages.detail(res.body or "", tostring(payload.book_id))
-        if not detail then return nil, pe end
+        if not detail then
+            if require("esjzone.adapters.esj.parsers.html").signedOut(res.body) then
+                return nil, {code = "AUTH_REQUIRED", message = "AUTH_REQUIRED", retryable = false}
+            end
+            return nil, pe
+        end
         url = type(detail.cover_url) == "string" and detail.cover_url or ""
         if url == "" then return {book_id = payload.book_id, cover_url = "", missing = true} end
     end

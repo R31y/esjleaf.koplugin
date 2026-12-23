@@ -4,6 +4,12 @@ local Telemetry=require("esjzone.infra.telemetry")
 local Http={}; Http.__index=Http
 local REQUEST_TIMEOUT=30
 local function err(code,message,retryable) return nil,{code=code,message=message,retryable=retryable or false} end
+-- Seconds until the next request to the site may start, or nil. The last request time is saved with
+-- the session: after a clock correction (or a reboot) it can lie in the future and means nothing.
+local function pace(last,now,interval)
+    local elapsed=last and now-last
+    if elapsed and elapsed>=0 and elapsed<interval then return interval-elapsed end
+end
 function Http.hostnameMatches(host,names)
     for _,name in ipairs(names or {}) do
         if type(name)=="string" and not name:find("[%z\r\n]") then
@@ -55,9 +61,9 @@ function Http:_send(options)
         -- Cooperative non-blocking HTTP/1.1 transport with unified monotonic pacing clock.
         local clock = self.clock or Telemetry.monotonicNow or Telemetry.now
         if options.url:sub(1,#self.origin+1)==self.origin.."/" then
-            local now=clock()
-            if self.last_request and now-self.last_request<self.min_interval then
-                local wait_s = self.min_interval - (now - self.last_request)
+            local wait_s=pace(self.last_request,clock(),self.min_interval)
+            if wait_s then
+                local now=clock()
                 if self.on_wait then
                     local ok_w, ew = self.on_wait(nil, false, false, now + wait_s)
                     if not ok_w then return nil, ew or {code="CANCELLED",message="請求已取消",retryable=false} end
@@ -86,8 +92,8 @@ function Http:_send(options)
     local socketutil=require("socketutil")
     -- Pace requests to ESJ only; third-party image hosts are not throttled.
     if options.url:sub(1,#self.origin+1)==self.origin.."/" then
-        local now=socket.gettime()
-        if self.last_request and now-self.last_request<self.min_interval then socket.sleep(self.min_interval-(now-self.last_request)) end
+        local wait_s=pace(self.last_request,socket.gettime(),self.min_interval)
+        if wait_s then socket.sleep(wait_s) end
         self.last_request=socket.gettime()
     end
     local chunks,total={},0; local deadline=socket.gettime()+REQUEST_TIMEOUT
