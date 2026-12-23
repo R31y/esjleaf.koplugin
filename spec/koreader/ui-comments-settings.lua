@@ -147,6 +147,38 @@ do
     local sections = {}
     for _, row in ipairs(view.rows) do if row.section then sections[#sections+1] = row.text end end
     assert(table.concat(sections, ",") == "账号,阅读与同步,下载与存储,外观与诊断", "我的 sections: " .. table.concat(sections, ","))
+    -- One page on portrait screens, also with the download strip; measured heights match the rows.
+    local had_strip = view.progress_strip
+    view:setProgressStrip{text = "下载中", ratio = 0.5}; paint()
+    if Device.screen:getHeight() > Device.screen:getWidth() then
+        assert(view:pageCount() == 1, "我的 needs a second page")
+    end
+    for _, entry in ipairs(view.pages[view.page]) do
+        assert(entry.widget:getSize().h == entry.h, "我的 row height: " .. tostring(entry.item and entry.item.text))
+        assert(entry.head or entry.item.section or entry.h == require("esjzone.ui.kit").px(44), "a line under every settings row")
+    end
+    view:setProgressStrip(had_strip); paint()
+    -- The download row follows the queue while the page stays open.
+    do
+        local plugin, sum = screens.plugin, nil
+        screens.plugin = {downloadSummary = function() return sum end}
+        local function has(widget, text)
+            if widget.text == text then return true end
+            for _, c in ipairs(widget) do if type(c) == "table" and has(c, text) then return true end end
+        end
+        for _, step in ipairs({{3, "3 / 10 章"}, {4, "4 / 10 章"}, {}}) do
+            sum = step[1] and {text = "下载中", done = step[1], total = 10, ratio = step[1] / 10} or nil
+            screens:syncProgressStrip(sum); paint()
+            for i, r in ipairs(view.rows) do
+                if r.text == "下载任务" then
+                    assert(r.value == step[2], "download row did not follow the queue: " .. tostring(r.value))
+                    local entry = view._entry_of[i]
+                    assert(not step[2] or view._page_of[i] ~= view.page or has(entry.widget, step[2]), "download row not redrawn")
+                end
+            end
+        end
+        screens.plugin = plugin
+    end
     local function my_row(v, text) for _, r in ipairs(v.rows) do if r.text == text then return r end end end
     for _, r in ipairs(view.rows) do assert(r.text ~= "用本机进度覆盖网站", "overwrite is still a direct button on 我的") end
     -- Preload is a choice of 关闭 / 前后 1 章 / 前后 2 章; the choice is saved.

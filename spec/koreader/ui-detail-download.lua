@@ -113,6 +113,14 @@ local screens = Screens.new{app = app_stub, plugin = plugin_stub}
 screens.loadCovers = function() end
 function screens:task(fn, done) local ok, e = pcall(fn); if done then done(ok) end; assert(ok, e) end
 
+local function find(widget, match)
+    if match(widget) then return widget end
+    for _, child in ipairs(widget) do
+        local found = type(child) == "table" and find(child, match)
+        if found then return found end
+    end
+end
+
 -- 1. Detail page: high-contrast primary CTA, honest progress, honest favorite capability,
 --    in-place rotation without closing, every control inside the screen.
 do
@@ -129,8 +137,67 @@ do
         "primary CTA must be solid black with white text")
     assert(view.read_button.text:find("第 28 章", 1, true), "read button must name current chapter")
     assert(view.progress_info and view.progress_info.chapter_index == 28 and view.progress_info.chapter_total == 60
-        and view.progress_info.label:find("46%%") ~= nil,
+        and view.progress_info.label == "读到第 28 / 60 章"
+        and math.abs(view.progress_gauge_widget.ratio - 27.5 / 60) < 0.001
+        and find(view[1], function(w) return w.text == "46%" end),
         "honest local progress mismatch: " .. tostring(view.progress_info and view.progress_info.label))
+    -- Newest chapters: readable ones only, newest first; a tap reads that chapter. Everything below
+    -- the actions stays inside the page.
+    local newest = view.latest_cells
+    assert(#newest >= 1, "no newest chapters on the detail page")
+    for i, cell in ipairs(newest) do
+        inside_screen(cell, "latest" .. i)
+        assert(cell.entry.chapter_key == "/forum/50/" .. (59 - i) .. ".html", "latest " .. i .. ": " .. cell.entry.chapter_key)
+    end
+    assert(view.summary_widget:getVisLineCount() >= 3, "the newest chapters pushed out the summary")
+    local vp = view._viewport
+    assert(vp[1][1]:getSize().h <= view._body_h, "detail content is taller than its page")
+    local opened
+    local real_read = screens.read
+    screens.read = function(_, b, list, now) opened = {b, list[1].chapter_key, now} end
+    tap(newest[1])
+    screens.read = real_read
+    assert(opened and opened[1] == book and opened[2] == newest[1].entry.chapter_key and opened[3] == true,
+        "a newest chapter did not open")
+    -- At every height: the lower part fits, and chapters are shown only beside three summary lines.
+    local probe = require("esjzone.ui.book_detail"):new{book = book, on_chapter = function() end,
+        on_catalog = function() end, on_summary = function() end}
+    local seen = {}
+    for logical = 80, 520, 10 do
+        local block = probe:_lowerBlock(K.px(420), K.px(logical), {}, probe:_measureSummary(K.px(420)))
+        if logical >= 100 then
+            assert(block:getSize().h <= K.px(logical), "lower part overflows at " .. logical .. ": " .. block:getSize().h)
+        end
+        seen[#probe.latest_cells] = true
+        assert(#probe.latest_cells == 0 or probe.summary_widget:getVisLineCount() >= 3,
+            "chapters displaced the summary at " .. logical)
+        block:free()
+    end
+    assert(seen[0] and seen[1] and seen[3], "heights without, with one and with three chapters")
+    -- A cover that still could shrink never costs the newest chapter.
+    for logical = 440, 900, 7 do
+        local page = probe:renderBody(K.px(420), K.px(logical))
+        local cover_h = probe.cover_slot:getSize().h
+        -- 120: one title line, author, category and counts need 116.
+        assert(#probe.latest_cells > 0 or cover_h <= K.px(120), "the cover took the chapter's row at " .. logical)
+        assert(cover_h <= K.px(120) or page[1]:getSize().h <= K.px(logical), "detail overflows at " .. logical)
+        page:free()
+    end
+    probe:free()
+    -- A long chapter title keeps the primary button's label white on black.
+    do
+        local BB = require("ffi/blitbuffer")
+        local w, h = K.px(200), K.px(52)
+        local button = K.primaryButton{text = "继续阅读　" .. string.rep("很长的章节标题", 5), width = w, height = h}
+        local canvas = BB.new(w, h, BB.TYPE_BB8); canvas:fill(BB.COLOR_BLACK)
+        button:paintTo(canvas, 0, 0)
+        local white = 0
+        for y = 0, h - 1 do for x = 0, w - 1 do
+            if canvas:getPixel(x, y):getColor8().a > 0xC0 then white = white + 1 end
+        end end
+        assert(white > w, "the label of a long primary button is invisible: " .. white)
+        canvas:free(); button:free()
+    end
     -- Simultaneous reading progress AND non-modal download ProgressStrip on Detail (no name clash,
     -- keyboard Hold on strip does not crash, text update repaints strip in place).
     local strip_taps = 0
@@ -189,6 +256,41 @@ do
         inside_screen(b, "toolbar:" .. k)
         assert(b.dimen.y == y0 and b.dimen.h >= K.px(44) - 1, "toolbar button not on one 44 px row: " .. k)
     end
+    -- The labels span the page from margin to margin.
+    local margin = K.px(18)
+    assert(cat.toolbar_buttons.sort.dimen.x == margin and cat.toolbar_buttons.download.dimen.x
+        + cat.toolbar_buttons.download.dimen.w == Device.screen:getWidth() - margin, "toolbar leaves the margins")
+    -- Chapters before the current one are grey, in either order; only the current one is marked.
+    local function check_marks(where)
+        local marks = 0
+        for _, r in ipairs(cat.rows) do
+            local n = tonumber((r.text or ""):match("^第 (%d+) 章"))
+            if n then
+                assert((r.dim == true) == (n < 28), where .. ": wrong read state for chapter " .. n)
+                if r.mark then marks = marks + 1; assert(n == 28, where .. ": wrong chapter marked") end
+            end
+        end
+        assert(marks == 1, where .. ": current chapter not marked once")
+    end
+    check_marks("in order")
+    -- A high DPI setting on a narrow window: no control gets a zero or negative width.
+    do
+        local screen = Device.screen
+        local short = math.min(screen:getWidth(), screen:getHeight())
+        screen:setDPI(math.floor((2 * screen:getWidth() / 150 - short / 600) * 160))
+        local narrow = screens:catalog(book); paint()
+        local edge = K.px(18)
+        for key, b in pairs(narrow.toolbar_buttons) do
+            assert(b.dimen.w > 0 and b.dimen.x >= edge and b.dimen.x + b.dimen.w <= screen:getWidth() - edge,
+                "narrow toolbar: " .. key)
+        end
+        for _, b in ipairs({narrow.prev_button, narrow.pager_jump, narrow.next_button}) do
+            assert(b.dimen.w > 0 and b.dimen.x >= edge and b.dimen.x + b.dimen.w <= screen:getWidth() - edge, "narrow pager")
+        end
+        narrow:goToPage(narrow:pageCount()); paint()
+        assert(narrow.pager_label:getSize().w <= narrow.pager_jump.dimen.w, "page number runs under the pager buttons")
+        narrow:close(); screen:setDPI(nil); cat:refresh(); paint()
+    end
     local total_before = #cat.rows
     -- Collapse volume 2 (where current chapter 28 lives).
     local vol2_row
@@ -219,6 +321,7 @@ do
     tap(cat.toolbar_buttons.sort)
     assert(cat.toolbar_buttons.sort.text == "倒序" and cat.render_generation == chrome_gen, "reverse sort failed")
     assert(cat.rows[2].text:find("第 60 章", 1, true), "first chapter in reverse order should be 60")
+    check_marks("reversed")
     cat:close(); paint()
     print("PASS catalog: 1-row toolbar, volume collapse, locate expands & focuses, reverse sort in place")
 end

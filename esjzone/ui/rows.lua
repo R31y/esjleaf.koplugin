@@ -1,5 +1,6 @@
 -- Paginated row list: title, optional subtitle, optional trailing value.
--- Rows with section=true render as small headings and are not tappable.
+-- Rows with section=true render as small headings and are not tappable. With `grouped`, the lines
+-- separate the groups instead of every row (settings pages).
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Button = require("ui/widget/button")
 local FrameContainer = require("ui/widget/container/framecontainer")
@@ -27,8 +28,16 @@ function Rows:invalidateRows()
     self._page_key = nil
 end
 function Rows:pageCount() return math.max(1, #(self.pages or {})) end
-function Rows:_row(item, inner, body_lines)
-    if item.section_toggle then return self:_sectionToggleRow(item, inner) end
+-- `first`: the row opens its page, right below the line under the page head.
+function Rows:_row(item, inner, body_lines, first)
+    if item.section_toggle then return self:_sectionToggleRow(item, inner, first) end
+    if item.section and self.grouped then
+        local group = VerticalGroup:new{align="left"}
+        if not self:_opensGroups(item) then group[1] = K.vspace(K.px(4)); group[2] = K.rule(inner) end
+        group[#group+1] = FrameContainer:new{padding=0, padding_top=K.px(8), margin=0, bordersize=0,
+            K.text(item.text, {size=12, color=K.MUTED, width=inner})}
+        return group
+    end
     if item.section then
         return FrameContainer:new{padding=0, padding_top=K.px(12), padding_bottom=K.px(4), margin=0, bordersize=0,
             K.text(item.text, {size=13, bold=true, color=K.MUTED, width=inner})}
@@ -42,26 +51,34 @@ function Rows:_row(item, inner, body_lines)
     if item.expand_callback then return self:_expandableRow(item,inner) end
     if item.remove_callback then return self:_removableRow(item,inner) end
     if item.body then return self:_bodyRow(item, inner, body_lines) end
-    local value_w = item.value and math.min(K.px(170), math.floor(inner * 0.4)) or 0
     local box = item.check ~= nil and K.checkbox(item.check) or nil
-    local box_w = box and box:getSize().w + K.px(14) or 0
-    local text_w = inner - value_w - box_w - (item.callback and item.check == nil and K.px(22) or 0)
+    local lead_w = box and box:getSize().w + K.px(14) or item.mark and K.px(14) or 0
+    -- A value says enough; the arrow marks rows that only lead somewhere (`plain` lists need neither).
+    local trailing = item.value and tostring(item.value) or ""
+    if trailing == "" and item.callback and item.check == nil and not item.plain then trailing = "›" end
+    local value = trailing ~= "" and K.text(trailing, {size=item.value and 13 or 16,
+        color=item.mark and K.BLACK or K.MUTED, width=math.min(K.px(190), math.floor(inner * 0.45))}) or nil
+    local text_w = inner - lead_w - (value and value:getSize().w + K.px(12) or 0)
     local lines = VerticalGroup:new{align="left",
         K.text(item.text, {size=item.size or 17, bold=item.bold, width=text_w,
-            color=item.callback == nil and not item.bold and K.MUTED or K.BLACK})}
+            color=(item.dim or item.callback == nil and not item.bold) and K.MUTED or K.BLACK})}
     if item.subtitle and item.subtitle ~= "" then
         lines[#lines+1] = K.text(item.subtitle, {size=12, color=K.MUTED, width=text_w})
     end
-    local h = math.max(K.px(item.subtitle and 54 or 46), lines:getSize().h + K.px(12))
-    local trailing = (item.value or "") .. (item.callback and item.check == nil and "  ›" or "")
-    if box then lines = HorizontalGroup:new{align="center", box, K.hspace(K.px(14)), lines} end
+    local h = math.max(K.px(item.subtitle and 54 or self.grouped and 44 or 46), lines:getSize().h + K.px(self.grouped and 6 or 12))
+    if box then lines = HorizontalGroup:new{align="center", box, K.hspace(K.px(14)), lines}
+    elseif item.mark then
+        lines = HorizontalGroup:new{align="center", K.rule(K.px(4), {h=K.px(26), color=K.BLACK}), K.hspace(K.px(10)), lines}
+    end
     local row = OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
-        LeftContainer:new{dimen=Geom:new{w=inner, h=h}, lines},
-        RightContainer:new{dimen=Geom:new{w=inner, h=h}, K.text(trailing, {size=14, color=K.MUTED, width=value_w + K.px(24)})}}
-    local cell = VerticalGroup:new{align="left", row, K.rule(inner)}
+        LeftContainer:new{dimen=Geom:new{w=inner, h=h}, lines}}
+    if value then row[2] = RightContainer:new{dimen=Geom:new{w=inner, h=h}, value} end
+    local cell = self.grouped and row or VerticalGroup:new{align="left", row, K.rule(inner)}
     if not item.callback then return cell end
     return K.tap(cell, function() if not self.closed then item.callback() end end)
 end
+-- The first group needs no line above it: the page head or the card already ends with one.
+function Rows:_opensGroups(item) return item.opens_groups == true or item == self.rows[1] end
 -- Search and delete have distinct hit regions, including keyboard focus.
 function Rows:_removableRow(item,inner)
     local side,height=K.px(46),K.px(46)
@@ -76,20 +93,20 @@ function Rows:_removableRow(item,inner)
     row.focus_widgets={keyword,remove}
     return row
 end
--- Collapsible volume heading in catalogs: 44 px target showing expand/collapse glyph and count.
-function Rows:_sectionToggleRow(item, inner)
-    local h = K.px(44)
-    local value_w = item.value and math.min(K.px(140), math.floor(inner * 0.35)) or 0
-    local glyph = item.collapsed and "▶ " or "▼ "
-    local label = K.text(glyph .. (item.text or ""), {size=15, bold=true, width=inner - value_w - K.px(12)})
+-- Collapsible volume heading in catalogs: 44 px target with a triangle, the title and the count.
+-- A black line on top separates it from the previous volume (drawn inside the row's height).
+function Rows:_sectionToggleRow(item, inner, first)
+    local h, glyph_w = K.px(46), K.px(20)
+    local value = item.value and item.value ~= "" and K.text(item.value, {size=13, color=K.MUTED,
+        width=math.floor(inner * 0.45)}) or nil
     local row = OverlapGroup:new{dimen=Geom:new{w=inner, h=h}, allow_mirroring=false,
-        LeftContainer:new{dimen=Geom:new{w=inner, h=h}, label}}
-    if item.value and item.value ~= "" then
-        row[#row+1] = RightContainer:new{dimen=Geom:new{w=inner, h=h},
-            K.text(item.value, {size=13, color=K.MUTED, width=value_w})}
-    end
-    local cell = FrameContainer:new{padding=0, margin=0, bordersize=0, background=K.PAPER,
-        VerticalGroup:new{align="left", row, K.rule(inner)}}
+        LeftContainer:new{dimen=Geom:new{w=inner, h=h}, HorizontalGroup:new{align="center",
+            LeftContainer:new{dimen=Geom:new{w=glyph_w, h=h}, K.text(item.collapsed and "▶" or "▼", {size=9})},
+            K.text(item.text, {size=17, bold=true,
+                width=inner - glyph_w - (value and value:getSize().w + K.px(12) or 0)})}}}
+    if value then row[2] = RightContainer:new{dimen=Geom:new{w=inner, h=h}, value} end
+    if not first then row[#row+1] = K.rule(inner, {color=K.BLACK}) end
+    local cell = VerticalGroup:new{align="left", row, K.rule(inner)}
     if not item.callback then return cell end
     return K.tap(cell, function() if not self.closed then item.callback() end end)
 end
@@ -121,9 +138,9 @@ function Rows:_bodyRow(item, inner, lines)
     return K.tap(cell, function() if not self.closed then item.callback() end end)
 end
 -- `lines` caps a comment body so that the row fits the viewport (see _paginate).
-function Rows:_build(item, inner, lines)
+function Rows:_build(item, inner, lines, first)
     local indent = item.indent and K.px(32) or 0
-    local widget = self:_row(item, inner - indent, lines)
+    local widget = self:_row(item, inner - indent, lines, first)
     if indent > 0 then widget = FrameContainer:new{padding=0, padding_left=indent, margin=0, bordersize=0, widget} end
     return widget
 end
@@ -141,15 +158,16 @@ local body_heights = setmetatable({}, {__mode="k"})
 local function geometry()
     return Screen:getWidth() .. "x" .. Screen:getHeight() .. "@" .. tostring(Screen:getDPI()) .. "/" .. K.px(1000)
 end
-local function template_key(item, inner)
+local function template_key(item, inner, grouped)
     if item.body then return nil end
     local kind = item.section_toggle and "st" or item.section and "s" or item.button and "b"
         or item.expand_callback and "e" or item.remove_callback and "r" or "n"
     return table.concat({kind, inner, geometry(), item.indent and 1 or 0, item.size or 17,
-        (item.subtitle and item.subtitle ~= "") and 1 or 0}, ":")
+        (item.subtitle and item.subtitle ~= "") and 1 or 0, grouped}, ":")
 end
 function Rows:_height(item, inner, lines)
-    local key = template_key(item, inner)
+    local opens = item.section and self:_opensGroups(item)
+    local key = template_key(item, inner, self.grouped and (opens and 2 or 1) or 0)
     if key then
         -- Keep templates for the current geometry only (window resizes would otherwise
         -- accumulate entries for every size).
@@ -159,7 +177,7 @@ function Rows:_height(item, inner, lines)
         if not h then
             local sample = {}
             for k, v in pairs(item) do sample[k] = v end
-            sample.text = "测"
+            sample.text, sample.opens_groups = "测", opens
             if sample.subtitle and sample.subtitle ~= "" then sample.subtitle = "测" end
             local widget = self:_build(sample, inner)
             h = widget:getSize().h
@@ -247,8 +265,8 @@ function Rows:renderBody(width, height)
     for _, entry in ipairs(previous or {}) do entry.widget = nil end
     self._rendered_page = self.page
     local group = VerticalGroup:new{align="left"}
-    for _, entry in ipairs(self.pages[self.page]) do
-        entry.widget = entry.head and self.card(inner) or self:_build(entry.item, inner, entry.lines)
+    for n, entry in ipairs(self.pages[self.page]) do
+        entry.widget = entry.head and self.card(inner) or self:_build(entry.item, inner, entry.lines, n == 1)
         group[#group+1] = entry.widget
         if entry.tappable then self.layout[#self.layout+1] = entry.widget.focus_widgets or {entry.widget} end
     end
@@ -279,7 +297,7 @@ function Rows:replaceRow(index, item)
     if not position then return end
     local old = entry.widget
     local d = old.dimen
-    local widget = self:_build(item, inner, entry.lines)
+    local widget = self:_build(item, inner, entry.lines, position == 1)
     entry.widget = widget
     self._group[position] = widget
     self._group:resetLayout()

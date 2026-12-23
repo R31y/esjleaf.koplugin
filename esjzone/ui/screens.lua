@@ -59,6 +59,12 @@ function Screens:progressStrip(summary)
         if not self.exiting and self.jobs then self:jobs() end
     end}
 end
+function Screens:downloadLabel(summary)
+    local sum=summary
+    if sum==nil and self.plugin and self.plugin.downloadSummary then sum=self.plugin:downloadSummary() end
+    if not sum or (sum.total or 0)==0 then return nil end
+    return (sum.done or 0).." / "..sum.total.." 章"
+end
 -- Update the non-modal ProgressStrip on every open ESJ window (in-place text repaint).
 function Screens:syncProgressStrip(summary)
     if not self.windows then return end
@@ -66,6 +72,7 @@ function Screens:syncProgressStrip(summary)
     for _,entry in ipairs(UIManager._window_stack or {}) do
         local view=entry.widget
         if self.windows[view] and not view.closed and view.setProgressStrip and not view.no_progress_strip then
+            if view.on_progress then view.on_progress(summary) end
             view:setProgressStrip(strip)
         end
     end
@@ -191,7 +198,7 @@ end
 function Screens:menu(title,items,options)
     options=options or {}
     local view=require("esjzone.ui.rows"):new{title=title,caption=options.caption,back=true,rows=items,
-        empty_text=options.empty_text}
+        empty_text=options.empty_text,grouped=options.grouped}
     self:showWindow(view)
     return view
 end
@@ -515,9 +522,15 @@ function Screens:more()
         local name=account and (account.display_name or "ESJ 帐号") or "未登录"
         local state=not account and "登录后同步收藏与观看记录" or account.auth_state=="EXPIRED"
             and "登录已过期" or "已登录"
-        return require("ui/widget/verticalgroup"):new{align="left",K.vspace(K.px(14)),
-            K.text(name,{size=26,bold=true,title=true,width=width}),K.vspace(K.px(4)),
-            K.text(state,{size=14,color=K.MUTED,width=width}),K.vspace(K.px(14)),K.rule(width,{color=K.BLACK})}
+        local Geom=require("ui/geometry")
+        local h=K.px(48)
+        local status=K.text(state,{size=13,color=K.MUTED,width=math.floor(width*0.6)})
+        return require("ui/widget/verticalgroup"):new{align="left",
+            require("ui/widget/overlapgroup"):new{dimen=Geom:new{w=width,h=h},allow_mirroring=false,
+                require("ui/widget/container/leftcontainer"):new{dimen=Geom:new{w=width,h=h},
+                    K.text(name,{size=22,bold=true,width=width-status:getSize().w-K.px(12)})},
+                require("ui/widget/container/rightcontainer"):new{dimen=Geom:new{w=width,h=h},status}},
+            K.rule(width,{color=K.BLACK})}
     end
     -- One preference change: save, apply, and rebuild from a fresh read (a transient read error
     -- must not outlive this screen).
@@ -531,10 +544,11 @@ function Screens:more()
     local preload=math.min(2,tonumber(prefs.preload) or 1)
     local preload_label=preload==0 and "关闭" or ("前后 "..preload.." 章")
     local density=DENSITY_LABEL[prefs.grid_density] and prefs.grid_density or "standard"
+    local jobs_row={text="下载任务",value=self:downloadLabel(),callback=function() self:jobs() end}
     local view
-    view=require("esjzone.ui.rows"):new{title="我的",card=card,nav=self:nav("me"),actions=self:rootActions{},rows={
+    view=require("esjzone.ui.rows"):new{title="我的",grouped=true,flat_header=true,card=card,nav=self:nav("me"),actions=self:rootActions{},rows={
         {section=true,text="账号"},
-        {text=account and "账号" or "登录 ESJ Zone",value=account and (account.auth_state=="EXPIRED" and "已过期" or "已登录") or nil,
+        {text=account and "账号管理" or "登录 ESJ Zone",
             callback=function() if account then self:account() else self:login() end end},
         {text="记住密码",value=prefs.remember_password==false and "关" or "开",callback=function()
             set_pref("remember_password",prefs.remember_password==false,function()
@@ -552,7 +566,7 @@ function Screens:more()
         end},
         {text="阅读进度同步",callback=function() self:syncCenter() end},
         {section=true,text="下载与存储"},
-        {text="下载任务",callback=function() self:jobs() end},
+        jobs_row,
         {text="存储与缓存",callback=function() self:storage() end},
         {section=true,text="外观与诊断"},
         {text="封面",value=(function()
@@ -596,7 +610,12 @@ function Screens:more()
             self:choose("书架网格",choices)
         end},
         {text="关于与诊断",callback=function() self:diagnostics() end},
-    },on_close=function() if self.library==view then self.library=nil end end}
+    },on_progress=function(summary)
+        local value=self:downloadLabel(summary)
+        if value==jobs_row.value then return end
+        jobs_row.value=value
+        for i,row in ipairs(view.rows) do if row==jobs_row then view:replaceRow(i,row); break end end
+    end,on_close=function() if self.library==view then self.library=nil end end}
     return self:showRoot(view)
 end
 -- Reading-progress sync (UX_SPEC §3.9): pending records, a manual send, and the overwrite of the
@@ -660,7 +679,7 @@ function Screens:syncCenter()
         }
         return list
     end
-    view=require("esjzone.ui.rows"):new{title="阅读进度同步",back=true,rows=rows()}
+    view=require("esjzone.ui.rows"):new{title="阅读进度同步",grouped=true,back=true,rows=rows()}
     self:showWindow(view)
     return view
 end
@@ -688,7 +707,7 @@ function Screens:diagnostics()
         if not wrote or not closed then return self:error{code="DISK_FULL",message="无法写入诊断文件"} end
         self:info("诊断信息已保存到：\n"..path.."\n不含账号、Cookie、书名或阅读记录。")
     end
-    view=require("esjzone.ui.rows"):new{title="关于与诊断",back=true,rows={
+    view=require("esjzone.ui.rows"):new{title="关于与诊断",grouped=true,back=true,rows={
         {section=true,text="版本"},
         {text="ESJReader",value=version},
         {text="KOReader",value=ko_version},
@@ -780,7 +799,7 @@ function Screens:storage()
             {text="下载任务",callback=store and function() self:jobs() end or nil},
         }
     end
-    view=require("esjzone.ui.rows"):new{title="存储与缓存",back=true,rows=rows()}
+    view=require("esjzone.ui.rows"):new{title="存储与缓存",grouped=true,back=true,rows=rows()}
     self:showWindow(view)
     return view
 end
@@ -1337,11 +1356,11 @@ function Screens:showDetail(book)
         if frac and frac>=0 and frac<=1 then
             local pct=math.max(0,math.min(1,((idx-1)+frac)/total))
             progress_info={chapter_index=idx,chapter_total=total,percent=pct,
-                label=string.format("本机进度：第 %d / %d 章 (%d%%)",idx,total,math.floor(pct*100+0.5))}
+                label=string.format("读到第 %d / %d 章",idx,total)}
         else
             -- Without a saved in-chapter fraction, report chapter index honestly (never show 100% at ch 1 start).
             progress_info={chapter_index=idx,chapter_total=total,
-                label=string.format("本机进度：第 %d / %d 章",idx,total)}
+                label=string.format("读到第 %d / %d 章",idx,total)}
         end
     elseif progress then
         progress_info={label="已保存本机阅读断点"}
@@ -1352,7 +1371,9 @@ function Screens:showDetail(book)
         downloaded_count=downloaded_count,progress_info=progress_info,favorite_writable=writable,
         progress_strip=self:progressStrip(),
         actions={{key="refresh",text="刷新",icon="refresh",callback=function() self:detail(book,nil,true,{view}) end}},
-        read_label=entry and ("继续阅读 · "..entry.title) or progress and "继续阅读" or "开始阅读",
+        downloaded_keys=downloaded,current_key=entry and entry.chapter_key,
+        on_chapter=function(chapter) self:read(book,{chapter},true) end,
+        read_label=entry and ("继续阅读　"..entry.title) or progress and "继续阅读" or "开始阅读",
         on_catalog=function() self:catalog(book) end,
         on_read=function() self:continueLocal(book) end,
         on_download=function() self:downloadMenu(book,{current_entry=entry}) end,
@@ -1556,7 +1577,7 @@ function Screens:detailActions(book,detail_view)
         {section=true,text="详情"},
         {text="刷新目录与详情",callback=function() self:detail(book,nil,true,{menu_view,detail_view}) end},
     }
-    menu_view=self:menu(book.title,items,{caption="更多操作"})
+    menu_view=self:menu(book.title,items,{caption="更多操作",grouped=true})
     return menu_view
 end
 function Screens:favorite(book,desired,detail_view)
@@ -1616,7 +1637,7 @@ function Screens:catalog(book,opts)
     local query=opts.query
     local collapsed={}
     local chapters,vol_order,vol_stats={},{},{}
-    local current_vol_key
+    local current_vol_key,current_position
     local vol_seq,last_raw_id,last_title=0,nil,nil
     local chapter_vol={}
     for _,entry in ipairs(book.entries or {}) do
@@ -1627,6 +1648,7 @@ function Screens:catalog(book,opts)
             last_title=entry.title
         else
             chapters[#chapters+1]=entry
+            if current and entry.chapter_key==current.chapter_key then current_position=#chapters end
             local vt=(entry.volume_title and entry.volume_title~="") and entry.volume_title or nil
             local vid
             if type(entry.volume_id)=="string" and entry.volume_id~="" then
@@ -1652,9 +1674,7 @@ function Screens:catalog(book,opts)
     local view,rebuild_rows
     local current_row_index,vol_row_index
     local function caption_text()
-        local base="目录 · "..#chapters.." 章 · "..(reverse and "倒序" or "正序")
-        if query and query~="" then return base.." · 筛选“"..query.."”" end
-        return base
+        if query and query~="" then return "筛选“"..query.."”" end
     end
     local function build_rows()
         local rows={}
@@ -1662,7 +1682,7 @@ function Screens:catalog(book,opts)
         local list={}
         for i=1,#chapters do list[i]=chapters[reverse and (#chapters-i+1) or i] end
         local seen_vol
-        for _,chapter in ipairs(list) do
+        for i,chapter in ipairs(list) do
             local match=not query or query=="" or (chapter.title or ""):find(query,1,true)
             if match then
                 local vid=chapter_vol[chapter]
@@ -1671,7 +1691,8 @@ function Screens:catalog(book,opts)
                     local stat=vol_stats[vid]
                     local vkey=vid
                     rows[#rows+1]={section_toggle=true,text=stat and stat.title or vkey,collapsed=collapsed[vkey]==true,
-                        value=stat and (stat.done.."/"..stat.total.." 章") or nil,
+                        value=stat and (stat.total.." 章"..(stat.done==stat.total and " · 已全部下载"
+                            or stat.done>0 and " · 已下载 "..stat.done or "")) or nil,
                         callback=function()
                             collapsed[vkey]=not collapsed[vkey] or nil
                             rebuild_rows()
@@ -1681,7 +1702,9 @@ function Screens:catalog(book,opts)
                 if not (vid and collapsed[vid] and (not query or query=="")) then
                     local ch=chapter
                     local is_cur=current~=nil and ch.chapter_key==current.chapter_key
-                    rows[#rows+1]={text=ch.title or "未命名章节",bold=is_cur,
+                    local position=reverse and (#chapters-i+1) or i
+                    rows[#rows+1]={text=ch.title or "未命名章节",bold=is_cur,mark=is_cur,plain=true,
+                        dim=current_position~=nil and position<current_position,
                         value=is_cur and "读到这里" or downloaded[ch.chapter_key] and "已下载"
                             or ch.kind=="external" and "站外" or nil,
                         callback=ch.kind=="chapter" and function() self:read(book,{ch},true) end

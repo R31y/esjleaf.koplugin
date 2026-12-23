@@ -124,9 +124,11 @@ local function style_primary(button)
 end
 function K.primaryButton(o)
     Button = Button or require("ui/widget/button")
-    local button = Button:new{text=o.text, width=o.width, height=o.height or K.px(52), radius=o.radius or K.px(6),
+    local button = Button:new{text=o.text, width=o.width, height=o.height or K.px(52), radius=o.radius or 0,
         bordersize=K.px(2), margin=0, padding=0, background=K.BLACK, text_font_size=o.size or 18,
-        text_font_bold=true, enabled=o.enabled ~= false, show_parent=o.show_parent, callback=o.callback}
+        -- One line with an ellipsis: Button's own fallback for long labels is a text box that is
+        -- already drawn in black, which the colours set below cannot reach.
+        avoid_text_truncation=false, text_font_bold=true, enabled=o.enabled ~= false, show_parent=o.show_parent, callback=o.callback}
     button.init = function(self) Button.init(self); style_primary(self) end
     button.enable = function(self) Button.enable(self); style_primary(self) end
     button.disable = function(self) Button.disable(self); style_primary(self) end

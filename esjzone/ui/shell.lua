@@ -66,6 +66,7 @@ function Shell:_button(label, width, height, callback, o)
         icon_width=icon_size, icon_height=icon_size,
         width=width, height=height, bordersize=0, radius=0, margin=0, padding=0,
         text_font_size=o.size or 16, text_font_bold=o.bold or false, enabled=o.enabled ~= false,
+        align=o.align == "left" and "left" or nil,
         show_parent=self, callback=function() if not self.closed and callback then callback() end end}
     if plugin_icon then
         -- Button only resolves icon names in KOReader's directories: swap in the plugin's file.
@@ -73,6 +74,11 @@ function Shell:_button(label, width, height, callback, o)
         button.label_widget:free()
         button.label_widget = own
         button.label_container[1] = own
+    end
+    -- Button knows left and centre; the last control of a row ends at the page margin.
+    if o.align == "right" then
+        local container = RightContainer:new{dimen=button.label_container.dimen, button.label_widget}
+        button.label_container, button.frame[1] = container, container
     end
     return button
 end
@@ -104,7 +110,7 @@ function Shell:_header(width)
     end
     local back
     if self.back then
-        back = self:_button("‹", hit, hit, function() self:close() end, {size=26})
+        back = self:_button("‹", hit, hit, function() self:close() end, {size=26, align="left"})
         table.insert(focus, 1, back)
     end
     local title_width = inner - actions:getSize().w - (back and back:getSize().w or 0)
@@ -192,17 +198,28 @@ function Shell:setNotice(notice)
 end
 -- One-row action toolbar below the header (catalog sort, jump, volume, search, download).
 function Shell:_toolbar(width)
-    local margin, gap = K.px(T.MARGIN), K.px(T.SPACE.xs)
+    local margin = K.px(T.MARGIN)
     local inner = width - 2 * margin
     local h = K.px(T.HIT_MIN)
     local items = self.toolbar
     local count = #items
-    local btn_w = math.floor((inner - (count - 1) * gap) / count)
-    local line, focus = HorizontalGroup:new{align="center"}, {}
+    -- Labels are spread with equal space between them, from margin to margin; half of the space on
+    -- either side belongs to each target.
+    local label_w, total = {}, 0
+    for n, item in ipairs(items) do
+        local sample = K.text(item.text, {size=T.FONT.small})
+        label_w[n] = sample:getSize().w + K.px(2); total = total + label_w[n]
+        sample:free()
+    end
+    -- Too narrow for the labels: equal parts, each label shortened by its button.
+    if total > inner then for n = 1, count do label_w[n] = math.floor(inner / count) end; total = inner end
+    local space = count > 1 and math.max(0, math.floor((inner - total) / (count - 1))) or 0
+    local line, focus, used = HorizontalGroup:new{align="center"}, {}, 0
     self.toolbar_buttons = {}
     for n, item in ipairs(items) do
-        if n > 1 then line[#line+1] = K.hspace(gap) end
-        local w = n == count and (inner - (count - 1) * (btn_w + gap)) or btn_w
+        local w = label_w[n] + space - ((n == 1 or n == count) and math.floor(space / 2) or 0)
+        if n == count then w = inner - used end
+        used = used + w
         local current_item = item
         local button = self:_button(item.text, w, h, function()
             local active = current_item
@@ -210,7 +227,7 @@ function Shell:_toolbar(width)
                 for _, it in ipairs(self.toolbar or {}) do if it.key == current_item.key then active = it; break end end
             end
             if active.callback then active.callback() end
-        end, {size=T.FONT.meta, border=K.px(1), radius=K.px(4)})
+        end, {size=T.FONT.small, align=count > 1 and (n == 1 and "left" or n == count and "right") or "left"})
         if item.key then self.toolbar_buttons[item.key] = button end
         line[#line+1] = button; focus[#focus+1] = button
     end
@@ -329,16 +346,19 @@ function Shell:_pagerLabel()
 end
 function Shell:_pager(width)
     local pages = self:pageCount()
-    local h, side = K.px(T.HIT), K.px(96)
+    local h, side = K.px(T.HIT), math.min(K.px(96), math.floor((width - 2 * K.px(T.MARGIN)) / 3))
     self.prev_button = self:_button("‹ 上一页", side, h, function() self:onPrevPage() end,
-        {size=T.FONT.small, enabled=self.page > 1})
+        {size=T.FONT.small, enabled=self.page > 1, align="left"})
     self.next_button = self:_button("下一页 ›", side, h, function() self:onNextPage() end,
-        {size=T.FONT.small, enabled=self.page < pages or self.on_next ~= nil})
-    self.pager_label = K.text(self:_pagerLabel(), {size=T.FONT.small, color=K.MUTED})
+        {size=T.FONT.small, enabled=self.page < pages or self.on_next ~= nil, align="right"})
+    local middle_w = width - 2 * side - 2 * K.px(T.MARGIN)
+    self.pager_label = K.text(self:_pagerLabel(), {size=T.FONT.small, color=K.MUTED, width=middle_w})
     -- The page number is a 48 px target that opens a jump dialog (UX_SPEC §3.1).
-    self.pager_jump = K.tap(CenterContainer:new{dimen=Geom:new{w=width - 2 * side, h=h}, self.pager_label},
+    self.pager_jump = K.tap(CenterContainer:new{dimen=Geom:new{w=middle_w, h=h}, self.pager_label},
         function() if not self.closed then self:_jumpDialog() end end)
-    return HorizontalGroup:new{align="center", self.prev_button, self.pager_jump, self.next_button}
+    local margin = K.px(T.MARGIN)
+    return HorizontalGroup:new{align="center", K.hspace(margin), self.prev_button, self.pager_jump, self.next_button,
+        K.hspace(margin)}
 end
 function Shell:_pagerFocus() return {self.prev_button, self.pager_jump, self.next_button} end
 function Shell:_open(widget)
