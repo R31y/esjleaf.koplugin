@@ -1,6 +1,6 @@
 return function(t)
-    local Messages = require("esjzone.ui.messages")
-    local Tokens = require("esjzone.ui.tokens")
+    local Messages = require("esjleaf.ui.messages")
+    local Tokens = require("esjleaf.ui.tokens")
 
     t.test("Error codes map to Simplified Chinese; raw protocol text never reaches the screen", function()
         t.eq(Messages.text({code = "TIMEOUT", message = "socket timeout after 30s"}), "连接超时，请检查网络后重试")
@@ -36,5 +36,8 @@ return function(t)
         t.eq(Tokens.gridColumns(screen(1680, 300)), 4)
         t.eq(Tokens.gridColumns(screen(1986, 300)), 5)
         t.eq(Tokens.gridColumns(screen(2648, 300)), 6)
+        for _, c in ipairs({{600, 167, 2}, {1264, 300, 2}, {1680, 300, 3}, {1986, 300, 3}, {2648, 300, 4}}) do
+            t.eq(Tokens.cardColumns(screen(c[1], c[2])), c[3])
+        end
     end)
 end

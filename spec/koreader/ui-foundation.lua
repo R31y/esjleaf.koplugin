@@ -16,10 +16,10 @@ require("ui/bidi").setup("zh_CN")
 local UIManager = require("ui/uimanager")
 local TextWidget = require("ui/widget/textwidget")
 local BB = require("ffi/blitbuffer")
-local K = require("esjzone.ui.kit")
-local Rows = require("esjzone.ui.rows")
-local Library = require("esjzone.ui.library")
-local Screens = require("esjzone.ui.screens")
+local K = require("esjleaf.ui.kit")
+local Rows = require("esjleaf.ui.rows")
+local Library = require("esjleaf.ui.library")
+local Screens = require("esjleaf.ui.screens")
 
 local W, H = Device.screen:getWidth(), Device.screen:getHeight()
 local counts = {text = 0}
@@ -168,7 +168,7 @@ print("PASS focus is normalized after a page turn to a shorter page")
 
 -- 6. Cached row heights follow the screen scale: every row's measured height matches its widget.
 local hrows = {}
-for i = 1, 40 do hrows[i] = {text = "历史 " .. i, callback = function() end, remove_callback = function() end} end
+for i = 1, 40 do hrows[i] = {text = "历史 " .. i, callback = function() end} end
 local hview = Rows:new{title = "搜索历史", back = true, rows = hrows}
 UIManager:show(hview); paint()
 local screen = Device.screen
@@ -230,7 +230,7 @@ print("PASS long comments are shortened to the viewport; the pager keeps its tap
 
 -- 8. The viewport only takes gestures inside its rectangle: a discovery block taller than the
 -- viewport (wide, short windows) must not take taps on 上一页 / 下一页.
-local Feed = require("esjzone.ui.feed")
+local Feed = require("esjleaf.ui.feed")
 local Geom = require("ui/geometry")
 local picked = 0
 local TallFeed = Feed:extend{}

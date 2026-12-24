@@ -32,7 +32,7 @@ def provenance(version):
 
 
 def add_provenance(zipped, version):
-    entry = zipfile.ZipInfo("esjzone.koplugin/build.json", (2026, 10, 27, 0, 0, 0))
+    entry = zipfile.ZipInfo("esjleaf.koplugin/build.json", (2026, 10, 27, 0, 0, 0))
     entry.external_attr = (stat.S_IFREG | 0o644) << 16
     entry.compress_type = zipfile.ZIP_DEFLATED
     zipped.writestr(entry, provenance(version))
@@ -42,21 +42,22 @@ def build(version, output):
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", version):
         raise ValueError("invalid version")
     files = [ROOT / name for name in sorted(ROOT_FILES)]
-    files += sorted((ROOT / "esjzone").rglob("*.lua"))
+    files += sorted((ROOT / "esjleaf").rglob("*.lua"))
+    files += sorted((ROOT / "esjleaf").rglob("*.svg"))
     files += sorted((ROOT / "docs").glob("*.md"))
     files += sorted((ROOT / "docs/adr").glob("*.md"))
     files += [ROOT / "docs/esj-capabilities.json"]
     if not all(path.is_file() and not path.is_symlink() for path in files):
         raise ValueError("missing root release file or symlink in release allowlist")
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / ("ESJReader-" + version + ".zip")
+    archive = output / ("ESJLeaf-" + version + ".zip")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
         add_provenance(zipped, version)
         for path in files:
             relative = path.relative_to(ROOT)
             if any(part.startswith(".") for part in relative.parts):
                 raise ValueError("hidden package path")
-            entry = zipfile.ZipInfo("esjzone.koplugin/" + relative.as_posix(), (2026, 10, 27, 0, 0, 0))
+            entry = zipfile.ZipInfo("esjleaf.koplugin/" + relative.as_posix(), (2026, 10, 27, 0, 0, 0))
             entry.external_attr = (stat.S_IFREG | 0o644) << 16
             entry.compress_type = zipfile.ZIP_DEFLATED
             zipped.writestr(entry, path.read_bytes())
@@ -71,19 +72,19 @@ def build_source(version, output):
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?", version):
         raise ValueError("invalid version")
     files = [ROOT / name for name in sorted(ROOT_FILES | {".gitignore", ".gitattributes", ".luacheckrc"})]
-    allowed = {".lua", ".py", ".sh", ".ps1", ".md", ".json", ".yml", ".yaml", ".html", ".txt"}
-    for directory in ("esjzone", "scripts", "tools", "spec", "docs", ".github"):
+    allowed = {".lua", ".py", ".sh", ".ps1", ".md", ".json", ".yml", ".yaml", ".html", ".txt", ".svg"}
+    for directory in ("esjleaf", "scripts", "tools", "spec", "docs", ".github"):
         files.extend(path for path in (ROOT / directory).rglob("*")
                      if path.is_file() and path.suffix.lower() in allowed
                      and "__pycache__" not in path.parts and not path.is_symlink())
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / ("ESJReader-" + version + "-source.zip")
+    archive = output / ("ESJLeaf-" + version + "-source.zip")
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zipped:
         add_provenance(zipped, version)
         for path in sorted(set(files)):
             if not path.is_file() or path.is_symlink():
                 raise ValueError("missing source file or forbidden symlink")
-            entry = zipfile.ZipInfo("esjzone.koplugin/" + path.relative_to(ROOT).as_posix(), (2026, 10, 27, 0, 0, 0))
+            entry = zipfile.ZipInfo("esjleaf.koplugin/" + path.relative_to(ROOT).as_posix(), (2026, 10, 27, 0, 0, 0))
             entry.external_attr = (stat.S_IFREG | 0o644) << 16
             entry.compress_type = zipfile.ZIP_DEFLATED
             zipped.writestr(entry, path.read_bytes())

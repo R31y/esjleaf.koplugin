@@ -1,13 +1,13 @@
 local WidgetContainer=require("ui/widget/container/widgetcontainer")
 local UIManager=require("ui/uimanager")
 local DataStorage=require("datastorage")
-local App=require("esjzone.services.application")
-local Client=require("esjzone.adapters.esj.client")
-local EsjDataSource=require("esjzone.adapters.esj.data_source")
-local Http=require("esjzone.infra.http")
-local Worker=require("esjzone.koreader.worker")
-local WorkerBus=require("esjzone.worker.bus")
-local Screens=require("esjzone.ui.screens")
+local App=require("esjleaf.services.application")
+local Client=require("esjleaf.adapters.esj.client")
+local EsjDataSource=require("esjleaf.adapters.esj.data_source")
+local Http=require("esjleaf.infra.http")
+local Worker=require("esjleaf.koreader.worker")
+local WorkerBus=require("esjleaf.worker.bus")
+local Screens=require("esjleaf.ui.screens")
 local shared_app, shared_bus, shared_source
 local function chapterIndex(entries,key)
     for i,entry in ipairs(entries) do if entry.chapter_key==key then return i end end
@@ -19,7 +19,7 @@ local function neighbor(entries,from,step)
         i=i+step
     end
 end
-local ESJ=WidgetContainer:extend{name="esjzone",is_doc_only=false,version="1.1.0"}
+local ESJ=WidgetContainer:extend{name="esjleaf",is_doc_only=false,version="1.1.0"}
 local shared_covers
 local shared_downloads
 local shared_flush_missed
@@ -45,12 +45,12 @@ local function on_shell_after_close()
     UIManager:nextTick(function()
         local ReaderUI = package.loaded["apps/reader/readerui"]
         local rui = type(ReaderUI) == "table" and ReaderUI.instance or nil
-        local port = rui and rui.esjzone and rui.esjzone.port or nil
+        local port = rui and rui.esjleaf and rui.esjleaf.port or nil
         if port and port.onUncovered then port:onUncovered() end
     end)
 end
 local function install_shell_close_hook()
-    local ok_sh, Shell = pcall(require, "esjzone.ui.shell")
+    local ok_sh, Shell = pcall(require, "esjleaf.ui.shell")
     if ok_sh and type(Shell) == "table" and Shell.after_close ~= on_shell_after_close then
         Shell.after_close = on_shell_after_close
     end
@@ -59,7 +59,7 @@ end
 -- which view it serves, so a host switch cannot leave a second scheduler working behind ReaderUI.
 function ESJ:coverService()
     if not shared_covers then
-        local Covers=require("esjzone.services.covers")
+        local Covers=require("esjleaf.services.covers")
         shared_covers=Covers.new{store=shared_app.store,bus=shared_bus,http=shared_app.client and shared_app.client.http,
             -- Shelves carry no cover URLs and ESJ Zone shows book details only when signed in.
             ensure_session=function()
@@ -69,8 +69,8 @@ function ESJ:coverService()
             end,
             schedule=function(delay,fn) UIManager:scheduleIn(delay,fn) end,
             unschedule=function(fn) UIManager:unschedule(fn) end}
-        require("esjzone.ui.kit").setCoverLoader(function(token) return shared_covers:image(token) end)
-        local Shell=require("esjzone.ui.shell")
+        require("esjleaf.ui.kit").setCoverLoader(function(token) return shared_covers:image(token) end)
+        local Shell=require("esjleaf.ui.shell")
         install_shell_close_hook()
         Shell.after_show=function() shared_covers:wakeSoon() end
         Shell.after_paint=function(view) shared_covers:painted(tostring(view)) end
@@ -123,8 +123,8 @@ local function shared_queue_context()
     if not shared_app then return nil end
     local store=shared_app:accountStore(); if not store then return nil end
     local snap=shared_bound_snapshot(); if not snap then return nil end
-    local Reading=require("esjzone.services.reading")
-    local Download=require("esjzone.services.download")
+    local Reading=require("esjleaf.services.reading")
+    local Download=require("esjleaf.services.download")
     local reading=Reading.new{store=store,data_source=shared_source,client=shared_app.client,root=store.root,
         cover=shared_cover_for}
     local download=Download.new{store=store,reading=reading,account_key=snap.account.account_key,
@@ -143,7 +143,7 @@ end
 -- One shared non-blocking background download queue for every host (UX_SPEC §3.7).
 function ESJ:downloadQueue()
     if not shared_downloads then
-        local DownloadQueue=require("esjzone.services.download_queue")
+        local DownloadQueue=require("esjleaf.services.download_queue")
         shared_downloads=DownloadQueue.new{
             bus=shared_bus,
             context=shared_queue_context,
@@ -181,7 +181,7 @@ function ESJ:init()
         local client=Client.new{http=http}
         local base_dir=type(DataStorage.getFullDataDir)=="function" and DataStorage:getFullDataDir()
             or DataStorage:getDataDir()
-        local data_root=base_dir.."/esjzone"
+        local data_root=base_dir.."/esjleaf"
         shared_app=App.new{root=data_root,client=client,worker=Worker}
         shared_source=EsjDataSource.new{client=client}
         shared_bus=WorkerBus.new{
@@ -206,14 +206,14 @@ end
 function ESJ:onDispatcherRegisterActions()
     local ok,Dispatcher=pcall(require,"dispatcher")
     if not ok or not Dispatcher then return end
-    Dispatcher:registerAction("esjzone_open",{category="none",event="ESJOpen",title="ESJReader：打开",general=true})
-    Dispatcher:registerAction("esjzone_prev_chapter",{category="none",event="ESJPrevChapter",title="ESJReader：上一章",reader=true})
-    Dispatcher:registerAction("esjzone_next_chapter",{category="none",event="ESJNextChapter",title="ESJReader：下一章",reader=true})
-    Dispatcher:registerAction("esjzone_catalog",{category="none",event="ESJCatalog",title="ESJReader：目录",reader=true})
-    Dispatcher:registerAction("esjzone_download",{category="none",event="ESJDownload",title="ESJReader：下载章节",reader=true})
-    Dispatcher:registerAction("esjzone_back_to_detail",{category="none",event="ESJBackToDetail",title="ESJReader：返回作品详情",reader=true})
-    Dispatcher:registerAction("esjzone_back_to_shelf",{category="none",event="ESJBackToShelf",title="ESJReader：返回书架",reader=true})
-    Dispatcher:registerAction("esjzone_chapter_comments",{category="none",event="ESJChapterComments",title="ESJReader：本章评论",reader=true,separator=true})
+    Dispatcher:registerAction("esjleaf_open",{category="none",event="ESJOpen",title="ESJLeaf：打开",general=true})
+    Dispatcher:registerAction("esjleaf_prev_chapter",{category="none",event="ESJPrevChapter",title="ESJLeaf：上一章",reader=true})
+    Dispatcher:registerAction("esjleaf_next_chapter",{category="none",event="ESJNextChapter",title="ESJLeaf：下一章",reader=true})
+    Dispatcher:registerAction("esjleaf_catalog",{category="none",event="ESJCatalog",title="ESJLeaf：目录",reader=true})
+    Dispatcher:registerAction("esjleaf_download",{category="none",event="ESJDownload",title="ESJLeaf：下载章节",reader=true})
+    Dispatcher:registerAction("esjleaf_back_to_detail",{category="none",event="ESJBackToDetail",title="ESJLeaf：返回作品详情",reader=true})
+    Dispatcher:registerAction("esjleaf_back_to_shelf",{category="none",event="ESJBackToShelf",title="ESJLeaf：返回书架",reader=true})
+    Dispatcher:registerAction("esjleaf_chapter_comments",{category="none",event="ESJChapterComments",title="ESJLeaf：本章评论",reader=true,separator=true})
 end
 function ESJ:_withReading(fn)
     -- An explicit reader action reopens a Screens that an earlier × closed.
@@ -254,7 +254,7 @@ function ESJ:onESJBackToShelf()
         ui:onClose(); ui:showFileManager(file)
         UIManager:nextTick(function()
             local FileManager=require("apps/filemanager/filemanager")
-            local host=FileManager.instance and FileManager.instance.esjzone or self
+            local host=FileManager.instance and FileManager.instance.esjleaf or self
             host:launch()
         end)
     end)
@@ -269,13 +269,13 @@ function ESJ:chapterComments(context)
     self.screens:comments(entry.title,entry.chapter_key)
 end
 function ESJ:addToMainMenu(items)
-    items.esjzone={text_func=function()
-        return self.screens:hasOpenWindows() and "退出 ESJReader" or "ESJReader"
+    items.esjleaf={text_func=function()
+        return self.screens:hasOpenWindows() and "退出 ESJLeaf" or "ESJLeaf"
     end,sorting_hint="more_tools",callback=function()
         if self.screens:hasOpenWindows() then self.screens:exit() else self:launch() end
     end}
     if self.ui and self.ui.document and self:readingContext() then
-        items.esjzone_reader={text="ESJReader",sorting_hint="main",sub_item_table={
+        items.esjleaf_reader={text="ESJLeaf",sorting_hint="main",sub_item_table={
             {text="返回作品详情",callback=function() self:onESJBackToDetail() end},
             {text="上一章",callback=function() self:onESJPrevChapter() end},
             {text="下一章",callback=function() self:onESJNextChapter() end},
@@ -322,9 +322,9 @@ function ESJ:_jumpInPlace(open_ui, port, chapter_key, user_initiated)
     end
     -- Dismiss any ESJ overlays owned by this host (and the reader host if distinct) before jumping.
     if self.screens and self.screens.dismissOverlays then self.screens:dismissOverlays() end
-    if open_ui.esjzone and open_ui.esjzone ~= self and open_ui.esjzone.screens
-        and open_ui.esjzone.screens.dismissOverlays then
-        open_ui.esjzone.screens:dismissOverlays()
+    if open_ui.esjleaf and open_ui.esjleaf ~= self and open_ui.esjleaf.screens
+        and open_ui.esjleaf.screens.dismissOverlays then
+        open_ui.esjleaf.screens:dismissOverlays()
     end
     if user_initiated == true then
         return port:gotoChapter(open_ui, chapter_key) == true
@@ -338,7 +338,7 @@ end
 function ESJ:openNeighbor(step,from_boundary)
     if self.switching then return true end
     -- A chapter turn is an explicit action: notices and the next chapter must not be swallowed
-    -- because ESJReader was closed with × earlier over this reader.
+    -- because ESJLeaf was closed with × earlier over this reader.
     self.screens:reactivate()
     local context=self:readingContext(); if not context then return false end
     local from
@@ -399,7 +399,7 @@ function ESJ:backToDetail()
     if not context then return end
     UIManager:nextTick(function()
         local FileManager=require("apps/filemanager/filemanager")
-        local host=FileManager.instance and FileManager.instance.esjzone or self
+        local host=FileManager.instance and FileManager.instance.esjleaf or self
         host.screens:showDetail(context.book)
     end)
 end
@@ -411,6 +411,10 @@ function ESJ:schedulePreload()
         self.preload_timer=nil
         if self.suspended or self.preloaded or not (self.ui and self.ui.document) then return end
         local context=self:readingContext(); if not context then return end
+        -- A login the site has already refused is not sent again on every page turn; opening
+        -- something by hand renews it.
+        local account=self.app:account()
+        if account and account.auth_state=="EXPIRED" then return end
         -- 0, 1 or 2 chapters in each direction (older stored values above 2 act as 2).
         local count=math.max(0,math.min(2,tonumber(self.screens:preferences().preload) or 1))
         local pending,bounds={},{context.last,context.first}
@@ -455,10 +459,20 @@ function ESJ:hookReader()
     local ui=self.ui
     if ui._esj_hooked then return end
     ui._esj_hooked=true
-    -- Ahead of ReaderStatus so the end-of-document dialog never appears for ESJ chapters.
-    local listener=WidgetContainer:new{}
-    listener.onEndOfBook=function() return self:openNeighbor(1,true) end
-    table.insert(ui,2,listener)
+    -- Inserting while ReaderReady walks the children would shift this plugin
+    -- forward and deliver the same event to it twice.
+    local document=ui.document
+    if document then
+        UIManager:nextTick(function()
+            local ReaderUI=require("apps/reader/readerui")
+            if ReaderUI.instance~=ui or ui.document~=document or ui._esj_listener then return end
+            -- Handle the chapter boundary before ReaderStatus opens its dialog.
+            local listener=WidgetContainer:new{}
+            listener.onEndOfBook=function() return self:openNeighbor(1,true) end
+            table.insert(ui,2,listener)
+            ui._esj_listener=listener
+        end)
+    end
     -- CREngine has no BeginningOfBook event. Both taps and swipes reach this
     -- instance method after core has resolved the configured reading direction.
     local rolling=ui.rolling
@@ -503,8 +517,8 @@ end
 function ESJ:services()
     local store,e=self.app:accountStore(); if not store then return nil,e end
     local snapshot,se=self:boundSnapshot(); if not snapshot then return nil,se end
-    local Reading=require("esjzone.services.reading")
-    local Download=require("esjzone.services.download")
+    local Reading=require("esjleaf.services.reading")
+    local Download=require("esjleaf.services.download")
     local reading=Reading.new{store=store,data_source=self.data_source,client=self.app.client,root=store.root,
         cover=function(book,options) return self:coverFor(book,options) end}
     local download=Download.new{store=store,reading=reading,account_key=snapshot.account.account_key,
@@ -539,7 +553,7 @@ function ESJ:readerPort()
         self.port_root=store.root
         self.port_generation=snapshot.generation
         local expected_account,expected_generation=snapshot.account.account_key,snapshot.generation
-        self.port=require("esjzone.koreader.reader_port").new{store=store,on_intent=function(position)
+        self.port=require("esjleaf.koreader.reader_port").new{store=store,on_intent=function(position)
             return self:onReadingIntent(position,expected_account,expected_generation)
         end}
     end
@@ -548,7 +562,7 @@ end
 function ESJ:syncService()
     local store,e=self.app:accountStore(); if not store then return nil,e end
     local snapshot,se=self:boundSnapshot(); if not snapshot then return nil,se end
-    return require("esjzone.services.sync").new{store=store,data_source=self.data_source,client=self.app.client,
+    return require("esjleaf.services.sync").new{store=store,data_source=self.data_source,client=self.app.client,
         account_key=snapshot.account.account_key,generation=snapshot.generation}
 end
 function ESJ:onReadingIntent(position,expected_account,expected_generation)
@@ -599,7 +613,7 @@ function ESJ:bindScreens()
                 local open_ui=type(ReaderUI)=="table" and ReaderUI.instance or nil
                 if open_ui and open_ui.document and open_ui.document.file==ready.epub_path
                     and #(ready.entries or {})>1 and spine_index and not options.start_at_end then
-                    local port=(open_ui.esjzone and open_ui.esjzone.port) or self:readerPort()
+                    local port=(open_ui.esjleaf and open_ui.esjleaf.port) or self:readerPort()
                     if port and port.publication and port.publication.epub_path==ready.epub_path
                         and self:_jumpInPlace(open_ui,port,entries[1].chapter_key,user_initiated==true) then
                         return
@@ -651,13 +665,13 @@ function ESJ:bindScreens()
         end
         if job.state=="PAUSED" or job.state=="CANCELLED_RESUMABLE" or job.state=="FAILED"
             or job.state=="BLOCKED" or job.state=="WAITING_PASSWORD" then
-            local label=require("esjzone.services.download_queue").stateLabel(job,{now=os.time()})
+            local label=require("esjleaf.services.download_queue").stateLabel(job,{now=os.time()})
             screens:notify("已有相同下载任务（"..label.."），可在此继续或解锁")
             screens:jobDetail(job)
             return job
         end
         if existed then
-            local label=require("esjzone.services.download_queue").stateLabel(job,{now=os.time()})
+            local label=require("esjleaf.services.download_queue").stateLabel(job,{now=os.time()})
             screens:notify("该下载任务已在进行中（"..label.."）")
             self:downloadQueue():start()
             return job
@@ -673,24 +687,36 @@ function ESJ:bindScreens()
             local id=tostring(pub.book_id)
             local book=by_id[id]
             if not book then
-                book={book_id=id,title=pub.book_title or (#(pub.entries or {})==1 and pub.title and pub.title:match("^(.-) · ")) or pub.title or id,
+                book={book_id=id,downloaded=0,title=pub.book_title or (#(pub.entries or {})==1 and pub.title and pub.title:match("^(.-) · ")) or pub.title or id,
                     author=pub.author,publications={},chapters=0,seen={}}
                 by_id[id]=book; books[#books+1]=book
             end
             book.publications[#book.publications+1]=pub
             for _,entry in ipairs(pub.entries or {}) do
-                if not book.seen[entry.chapter_key] then book.seen[entry.chapter_key]=true; book.chapters=book.chapters+1 end
+                if not book.seen[entry.chapter_key] then book.seen[entry.chapter_key]=0; book.chapters=book.chapters+1 end
+                if pub.pinned and book.seen[entry.chapter_key]==0 then book.seen[entry.chapter_key]=1; book.downloaded=book.downloaded+1 end
             end
         end
-        for _,book in ipairs(books) do book.meta="已下载 "..book.chapters.." 章"; book.seen=nil end
+        -- Books the reader downloaded first; then those that only hold chapters kept by reading online.
+        local kept={}
+        for i=#books,1,-1 do
+            local book=books[i]
+            book.seen=nil
+            if book.downloaded>0 then book.meta="已下载 "..book.downloaded.." 章"
+            else
+                book.meta="自动保存 "..book.chapters.." 章"
+                table.insert(kept,1,table.remove(books,i))
+            end
+        end
+        for _,book in ipairs(kept) do books[#books+1]=book end
         screens:libraryView{tab="local",books=books,anchor=anchor,
             on_refresh=function(v) screens:localLibrary((v:visibleBooks()[1] or {}).book_id) end,
             empty_title="还没有下载小说",empty_text="在作品详情中下载章节，即可在这里离线阅读。",
             on_select=function(book) screens:detail(book,function() screens:downloadedChapters(book) end) end}
     end
     screens.downloadedChapters=function(_,book)
-        local Packaging=require("esjzone.domain.packaging")
-        local Epub=require("esjzone.infra.epub")
+        local Packaging=require("esjleaf.domain.packaging")
+        local Epub=require("esjleaf.infra.epub")
         local items,seen={},{}
         for _,pub in ipairs(book.publications) do
             for _,entry in ipairs(pub.entries or {}) do
@@ -708,7 +734,7 @@ function ESJ:bindScreens()
             end
         end
         table.sort(items,function(x,y) return x.key<y.key end)
-        screens:menu(book.title,items,{caption="已下载 "..#items.." 章"})
+        screens:menu(book.title,items,{caption="本机有 "..#items.." 章"})
     end
     screens.manageDownloads=function(_,books)
         local services,e=self:services(); if not services then return screens:error(e) end
@@ -730,8 +756,8 @@ function ESJ:bindScreens()
                 end})
         end)
     end
-    local DownloadQueue=require("esjzone.services.download_queue")
-    local Messages=require("esjzone.ui.messages")
+    local DownloadQueue=require("esjleaf.services.download_queue")
+    local Messages=require("esjleaf.ui.messages")
     local function is_offline()
         if self.worker_bus and self.worker_bus:isNetworkDown() then return true end
         local ok_nm,NetworkMgr=pcall(require,"ui/network/manager")
@@ -740,6 +766,7 @@ function ESJ:bindScreens()
         end
         return false
     end
+    screens.isOffline=function() return is_offline() end
     local function count(map) local n=0; for _ in pairs(map or {}) do n=n+1 end; return n end
     local function guarded(services,fn)
         return function()
@@ -804,7 +831,7 @@ function ESJ:bindScreens()
                             local cur,fe=services.store:findPublicationByPath(target_pub.epub_path)
                             if fe then return screens:error(fe) end
                             if not cur or cur.archived or cur.is_active==false
-                                or not require("esjzone.infra.epub").exists(cur.epub_path) then
+                                or not require("esjleaf.infra.epub").exists(cur.epub_path) then
                                 return screens:info("该分卷文件已被替换或不可用。")
                             end
                             if view then view:close() end
@@ -827,8 +854,8 @@ function ESJ:bindScreens()
         local footer
         if job.state=="READY" then
             footer={text="阅读",callback=guarded(services,function()
-                local Packaging=require("esjzone.domain.packaging")
-                local Epub=require("esjzone.infra.epub")
+                local Packaging=require("esjleaf.domain.packaging")
+                local Epub=require("esjleaf.infra.epub")
                 local progress,pge=services.store:getProgress(job.book_id)
                 if pge then return screens:error(pge) end
                 local live_pubs={}
@@ -907,9 +934,9 @@ function ESJ:bindScreens()
                 view:close(); screens:jobs()
             end)}
         end
-        view=require("esjzone.ui.rows"):new{title=title,caption="下载任务",back=true,no_progress_strip=true,
+        view=require("esjleaf.ui.rows"):new{title=title,caption="下载任务",back=true,no_progress_strip=true,
             rows=rows,footer=footer,
-            actions={{text="刷新",callback=function() view:close(); screens:jobDetail(job_id) end},
+            actions={{text="刷新",icon="refresh",callback=function() view:close(); screens:jobDetail(job_id) end},
                 {text="删除记录",callback=guarded(services,function()
                     self:downloadQueue():cancelJob(job_id)
                     local ok,re=services.download:retain(function(j) return j.job_id~=job_id end); if not ok then return screens:error(re) end
@@ -936,7 +963,7 @@ function ESJ:bindScreens()
                 callback=function() screens:jobDetail(current) end}
         end
         if screens.jobs_view and not screens.jobs_view.closed then screens.jobs_view:close() end
-        local actions={{text="刷新",callback=function() screens:jobs() end}}
+        local actions={{text="刷新",icon="refresh",callback=function() screens:jobs() end}}
         if finished>0 then
             actions[#actions+1]={text="清除已完成",callback=guarded(services,function()
                 local ok,re=services.download:retain(function(j) return j.state~="READY" end); if not ok then return screens:error(re) end
@@ -944,21 +971,34 @@ function ESJ:bindScreens()
                 screens:jobs()
             end)}
         end
-        local view=require("esjzone.ui.rows"):new{title="下载任务",back=true,no_progress_strip=true,
+        local view=require("esjleaf.ui.rows"):new{title="下载任务",back=true,no_progress_strip=true,
             rows=rows,empty_text="没有下载任务",actions=actions}
         screens.jobs_view=view
         screens:showWindow(view)
         return view
     end
-    screens.continueRemote=function(_,book)
+    -- mode: see Screens:mayFollowWebsite. saved: the chapter of the last known website record, used
+    -- without a connection when it is on this device.
+    screens.continueRemote=function(_,book,mode,saved)
         screens:task(function()
             local sync,e=self:syncService(); if not sync then return screens:error(e) end
             local remote,re=self.app:run("加载中…",function() return sync:remoteHistory(book.book_id) end)
-            if not remote then return screens:error(re) end
+            if not remote then
+                if saved and re and (re.code=="NETWORK_OFFLINE" or re.code=="TIMEOUT")
+                    and screens:downloadedKeys(book.book_id,true)[saved.chapter_key]
+                    and screens:mayFollowWebsite(book,saved,mode) then
+                    return screens:read(book,{saved},false)
+                end
+                return screens:error(re)
+            end
             local target=remote.chapter_key or remote.source_url
             if not target then return screens:error{code="REMOTE_UNKNOWN",message="网站没有这本书的阅读记录"} end
             for _,entry in ipairs(book.entries or {}) do
                 if entry.chapter_key==target or entry.source_url==target then
+                    if not screens:mayFollowWebsite(book,entry,mode) then
+                        return screens:info("网站进度现在是「"..(entry.title or "未命名章节").."」，"
+                            ..(mode=="ahead" and "无法确认比本机更靠后" or "但本机已有这本书的进度，或暂时读不到").."。已保留本机进度。")
+                    end
                     local ok,ae=sync:acceptRemote(tostring(book.book_id),remote)
                     if not ok then return screens:error(ae) end
                     return screens:read(book,{entry},false)
@@ -966,6 +1006,14 @@ function ESJ:bindScreens()
             end
             screens:error{code="NOT_FOUND",message="章节已不存在"}
         end)
+    end
+    -- Chapter the website has on record now. Its list may be bounded: a book missing from it is unknown,
+    -- not unread.
+    screens.websiteChapter=function(_,book_id)
+        local sync,e=self:syncService(); if not sync then return nil,e end
+        local remote,re=self.app:run("加载中…",function() return sync:remoteHistory(tostring(book_id)) end)
+        if remote and remote.chapter_key then return remote.chapter_key end
+        return nil,re or {code="REMOTE_UNKNOWN",message="网站没有这本书的阅读记录"}
     end
     screens.syncStatus=function(_,book)
         screens:task(function()

@@ -2,7 +2,7 @@
 
 日期：2026-10-27；修订：2026-10-28。状态：实现已采用；真实 Kindle 与另一浏览器完整验收仍未完成。
 
-真实研究证明 /my/view 返回作品与章节链接，不能证明段落、百分比或 XPointer 接口。当前运行能力见 `esjzone/adapters/esj/capabilities.lua`：已验证登录访问章节可更新“最後觀看”，因此启用 `history_write=visit_chapter`。实现没有自创 mem_view_add、set_progress 或百分比 API，每次写回仍需单独确认。
+真实研究证明 /my/view 返回作品与章节链接，不能证明段落、百分比或 XPointer 接口。当前运行能力见 `esjleaf/adapters/esj/capabilities.lua`：已验证登录访问章节可更新“最後觀看”，因此启用 `history_write=visit_chapter`。实现没有自创 mem_view_add、set_progress 或百分比 API，每次写回仍需单独确认。
 
 Sync.observe 把精确位置和每书最新 outbox 持久化，ID 取来源 URL，避免把论坛第一段 ID 当作品 ID。2026-10-28 用户明确选择“以本地为主”：最新的本机实际阅读意图优先，包括重读更早章节；网站位置更靠后、记录缺失或没有共同基准均不要求冲突选择。预加载可能移动网站记录，但不创建本机阅读意图，也不反向覆盖本机断点。打开章节、预加载和下载不再额外请求历史记录来建立或收养基准。
 

@@ -2,7 +2,7 @@
   "schema_version": 1,
   "origin": "https://www.esjzone.cc",
   "recorded_at": "2026-12-13",
-  "source": "esjzone/adapters/esj/capabilities.lua (runtime gate) and docs/protocol.md (live checks)",
+  "source": "esjleaf/adapters/esj/capabilities.lua (runtime gate) and docs/protocol.md (live checks)",
   "history_read": "yes",
   "history_write": "visit_chapter",
   "remote_precision": "chapter",

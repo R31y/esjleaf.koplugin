@@ -1,7 +1,7 @@
 return function(t)
-    local Covers=require("esjzone.services.covers")
-    local CoverCodec=require("esjzone.infra.cover_codec")
-    local Hash=require("esjzone.infra.hash")
+    local Covers=require("esjleaf.services.covers")
+    local CoverCodec=require("esjleaf.infra.cover_codec")
+    local Hash=require("esjleaf.infra.hash")
     local MemoryStore=require("spec.helpers.memory_store")
     local fs=require("lfs")
     local serial=0
@@ -224,7 +224,7 @@ return function(t)
         assert(ok,e)
     end)
     t.test("Anonymous detail lookups share one rate limit across cover jobs",function()
-        local CoverJob=require("esjzone.worker.cover_job")
+        local CoverJob=require("esjleaf.worker.cover_job")
         local requests,clock=0,1000
         local http={request=function() requests=requests+1; return nil,{code="RATE_LIMITED",retryable=true,retry_after=30} end}
         local pacing={}

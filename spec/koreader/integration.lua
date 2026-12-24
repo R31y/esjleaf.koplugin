@@ -18,9 +18,9 @@ local PluginLoader = require("pluginloader")
 local loaded = PluginLoader:loadPlugins()
 local plugin
 local weread
-for _, item in ipairs(loaded) do if item.name == "esjzone" then plugin = item end end
+for _, item in ipairs(loaded) do if item.name == "esjleaf" then plugin = item end end
 for _, item in ipairs(loaded) do if item.name == "weread" then weread = item end end
-assert(plugin, "real PluginLoader did not load esjzone")
+assert(plugin, "real PluginLoader did not load esjleaf")
 if os.getenv("WEREAD_DIR") then assert(weread, "weread co-install load failed") end
 local registered
 local ok, instance = PluginLoader:createPluginInstance(plugin, {ui={menu={registerToMainMenu=function(_, p) registered=p end}}})
@@ -29,12 +29,12 @@ assert(registered == instance)
 if weread then
     local wok, winst = PluginLoader:createPluginInstance(weread, {ui={menu={registerToMainMenu=function() end}}})
     assert(wok, winst)
-    assert(package.loaded["esjzone.services.application"])
+    assert(package.loaded["esjleaf.services.application"])
     print("PASS I01: fixed weread and ESJ real PluginLoader instances coexist")
 end
 local items = {}
 instance:addToMainMenu(items)
-assert(items.esjzone and type(items.esjzone.callback) == "function")
+assert(items.esjleaf and type(items.esjleaf.callback) == "function")
 instance:launch()
 local library = UIManager._window_stack[#UIManager._window_stack].widget
 local completed=false
@@ -75,7 +75,7 @@ UIManager:scheduleIn(0.8, guarded(function()
         "password native key map is not English")
     UIManager:close(password_dialog)
     assert(G_reader_settings:readSetting("keyboard_layout")=="zh_CN","password dialog did not restore Chinese keyboard")
-    local Epub = require("esjzone.infra.epub")
+    local Epub = require("esjleaf.infra.epub")
     local paragraphs = {}
     for n=1,100 do paragraphs[#paragraphs+1] = "<p>合成段落 " .. n .. "：固定 KOReader 原生 EPUB 阅读和断点恢复验证。</p>" end
     local publication, err = Epub.build{path=evidence .. "/synthetic.epub",title="ESJ 合成阅读验收",book_id="synthetic",revision="one",
@@ -99,7 +99,7 @@ UIManager:scheduleIn(3, guarded(function()
     local reader = assert(require("apps/reader/readerui").instance)
     assert(reader.document:getXPointer() == saved_xpointer, "same-file native XPointer failed to restore")
     reader:onClose()
-    local Worker = require("esjzone.koreader.worker")
+    local Worker = require("esjleaf.koreader.worker")
     UIManager:scheduleIn(0.2, function() Worker.cancel() end)
     Worker.start("可取消子进程验证", function() require("ffi/util").usleep(5000000); return "late" end, guarded(function(value, err)
         assert(value == nil and err and err.code == "CANCELLED", "worker cancellation failed")

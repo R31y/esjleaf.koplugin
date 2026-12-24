@@ -1,6 +1,6 @@
 return function(t)
-    local Codec=require("esjzone.infra.codec")
-    local Util=require("esjzone.domain.util")
+    local Codec=require("esjleaf.infra.codec")
+    local Util=require("esjleaf.domain.util")
     t.test("JSON roundtrip unicode and escapes",function()
         local input={name="你好🌙",nested={true,false,3.25},text="\n\t\"\\"}
         local output=Codec.decode(Codec.encode(input))
@@ -18,7 +18,7 @@ return function(t)
         t.ok(Util.safeKey('accounts/abc/progress/book-1'))
     end)
     t.test("Store backup recovery and account isolation",function()
-        local Store=require("esjzone.infra.store")
+        local Store=require("esjleaf.infra.store")
         local root=os.getenv("ESJ_TEST_TMP") or ".work/unit-store"
         local store=Store.new{root=root}
         t.ok(store:put("accounts/a/progress",{seq=1}))
@@ -32,7 +32,7 @@ return function(t)
         t.eq(store:get("accounts/a/progress","missing"),"missing")
     end)
     t.test("Store refuses newer schema and preserves last good state on rename failure",function()
-        local Store=require("esjzone.infra.store")
+        local Store=require("esjleaf.infra.store")
         local store=Store.new{root=os.getenv("ESJ_TEST_TMP") or ".work/unit-store"}
         t.ok(store:put("fault/progress",{seq=1}))
         local rename=os.rename

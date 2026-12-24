@@ -1,7 +1,7 @@
 return function(t)
     local function with_plugin(fn)
-        local names={"ui/widget/container/widgetcontainer","ui/uimanager","datastorage","esjzone.services.application",
-            "esjzone.adapters.esj.client","esjzone.infra.http","esjzone.koreader.worker","esjzone.ui.screens"}
+        local names={"ui/widget/container/widgetcontainer","ui/uimanager","datastorage","esjleaf.services.application",
+            "esjleaf.adapters.esj.client","esjleaf.infra.http","esjleaf.koreader.worker","esjleaf.ui.screens"}
         local old,timers={},{}
         for _,name in ipairs(names) do old[name]=package.loaded[name] end
         package.loaded[names[1]]={extend=function(_,value) return value end,new=function(_,value) return value end}
@@ -26,7 +26,7 @@ return function(t)
                 end,commit=function(_,publication) committed[publication.key]=publication; return true end}
             local screens={preferences=function() return {preload=1} end,
                 task=function(_,f,done) f(); if done then done() end end}
-            local p=setmetatable({ui={document={}},screens=screens,app={run=function(_,_,f) return f() end}},{__index=ESJ})
+            local p=setmetatable({ui={document={}},screens=screens,app={account=function() return {account_key="acct-a",auth_state="AUTHENTICATED"} end,run=function(_,_,f) return f() end}},{__index=ESJ})
             p.readingContext=function() return {book={entries=entries},first=3,last=3} end
             p.services=function() return {reading=reading,context={}} end
             p.guardContext=function() return true end
@@ -57,7 +57,7 @@ return function(t)
                 local reading={ready=function() end,prepare=function(_,_,selection)
                     prepared[#prepared+1]=selection[1].chapter_key; return {fresh={}}
                 end,commit=function() return true end}
-                local p=setmetatable({ui={document={}},app={run=function(_,_,fn) return fn() end},
+                local p=setmetatable({ui={document={}},app={account=function() return {account_key="acct-a",auth_state="AUTHENTICATED"} end,run=function(_,_,fn) return fn() end},
                     screens={preferences=function() return {preload=count} end,
                         task=function(_,fn,done) fn(); if done then done() end end}},{__index=ESJ})
                 p.readingContext=function() return {book={entries=entries},first=5,last=5} end
@@ -77,7 +77,7 @@ return function(t)
                 local entries,runs={},0
                 for i=1,9 do entries[i]={kind="chapter",chapter_key=tostring(i)} end
                 local reading={ready=function() end,prepare=function() return nil end,commit=function() return true end}
-                local p=setmetatable({ui={document={}},app={run=function() runs=runs+1; return nil,{code=code} end},
+                local p=setmetatable({ui={document={}},app={account=function() return {account_key="acct-a",auth_state="AUTHENTICATED"} end,run=function() runs=runs+1; return nil,{code=code} end},
                     screens={preferences=function() return {preload=3} end,
                         task=function(_,fn,done) fn(); if done then done() end end}},{__index=ESJ})
                 p.readingContext=function() return {book={entries=entries},first=5,last=5} end

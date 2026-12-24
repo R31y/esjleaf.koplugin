@@ -23,17 +23,17 @@ local Geom = require("ui/geometry")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local TrapWidget = require("ui/widget/trapwidget")
 local socket = require("socket")
-local K = require("esjzone.ui.kit")
-local Library = require("esjzone.ui.library")
-local Screens = require("esjzone.ui.screens")
-local App = require("esjzone.services.application")
-local Client = require("esjzone.adapters.esj.client")
-local Http = require("esjzone.infra.http")
-local Reading = require("esjzone.services.reading")
-local Download = require("esjzone.services.download")
-local DownloadQueue = require("esjzone.services.download_queue")
-local Bus = require("esjzone.worker.bus")
-local Epub = require("esjzone.infra.epub")
+local K = require("esjleaf.ui.kit")
+local Library = require("esjleaf.ui.library")
+local Screens = require("esjleaf.ui.screens")
+local App = require("esjleaf.services.application")
+local Client = require("esjleaf.adapters.esj.client")
+local Http = require("esjleaf.infra.http")
+local Reading = require("esjleaf.services.reading")
+local Download = require("esjleaf.services.download")
+local DownloadQueue = require("esjleaf.services.download_queue")
+local Bus = require("esjleaf.worker.bus")
+local Epub = require("esjleaf.infra.epub")
 
 local W, H = Device.screen:getWidth(), Device.screen:getHeight()
 local function paint() UIManager:forceRePaint() end
@@ -113,6 +113,14 @@ local screens = Screens.new{app = app_stub, plugin = plugin_stub}
 screens.loadCovers = function() end
 function screens:task(fn, done) local ok, e = pcall(fn); if done then done(ok) end; assert(ok, e) end
 
+local function find(widget, match)
+    if match(widget) then return widget end
+    for _, child in ipairs(widget) do
+        local found = type(child) == "table" and find(child, match)
+        if found then return found end
+    end
+end
+
 -- 1. Detail page: high-contrast primary CTA, honest progress, honest favorite capability,
 --    in-place rotation without closing, every control inside the screen.
 do
@@ -129,8 +137,67 @@ do
         "primary CTA must be solid black with white text")
     assert(view.read_button.text:find("第 28 章", 1, true), "read button must name current chapter")
     assert(view.progress_info and view.progress_info.chapter_index == 28 and view.progress_info.chapter_total == 60
-        and view.progress_info.label:find("46%%") ~= nil,
+        and view.progress_info.label == "读到第 28 / 60 章"
+        and math.abs(view.progress_gauge_widget.ratio - 27.5 / 60) < 0.001
+        and find(view[1], function(w) return w.text == "46%" end),
         "honest local progress mismatch: " .. tostring(view.progress_info and view.progress_info.label))
+    -- Next unread chapters: readable ones only, in reading order; a tap reads that chapter. Everything below
+    -- the actions stays inside the page.
+    local newest = view.latest_cells
+    assert(#newest >= 1, "no newest chapters on the detail page")
+    for i, cell in ipairs(newest) do
+        inside_screen(cell, "latest" .. i)
+        assert(cell.entry.chapter_key == "/forum/50/" .. (28 + i) .. ".html", "latest " .. i .. ": " .. cell.entry.chapter_key)
+    end
+    assert(view.summary_widget:getVisLineCount() >= 3, "the newest chapters pushed out the summary")
+    local vp = view._viewport
+    assert(vp[1][1]:getSize().h <= view._body_h, "detail content is taller than its page")
+    local opened
+    local real_read = screens.read
+    screens.read = function(_, b, list, now) opened = {b, list[1].chapter_key, now} end
+    tap(newest[1])
+    screens.read = real_read
+    assert(opened and opened[1] == book and opened[2] == newest[1].entry.chapter_key and opened[3] == true,
+        "a newest chapter did not open")
+    -- At every height: the lower part fits, and chapters are shown only beside three summary lines.
+    local probe = require("esjleaf.ui.book_detail"):new{book = book, on_chapter = function() end,
+        on_catalog = function() end, on_summary = function() end}
+    local seen = {}
+    for logical = 80, 520, 10 do
+        local block = probe:_lowerBlock(K.px(420), K.px(logical), {}, probe:_measureSummary(K.px(420)))
+        if logical >= 100 then
+            assert(block:getSize().h <= K.px(logical), "lower part overflows at " .. logical .. ": " .. block:getSize().h)
+        end
+        seen[#probe.latest_cells] = true
+        assert(#probe.latest_cells == 0 or probe.summary_widget:getVisLineCount() >= 3,
+            "chapters displaced the summary at " .. logical)
+        block:free()
+    end
+    assert(seen[0] and seen[1] and seen[3], "heights without, with one and with three chapters")
+    -- A cover that still could shrink never costs the newest chapter.
+    for logical = 440, 900, 7 do
+        local page = probe:renderBody(K.px(420), K.px(logical))
+        local cover_h = probe.cover_slot:getSize().h
+        -- 120: one title line, author, category and counts need 116.
+        assert(#probe.latest_cells > 0 or cover_h <= K.px(120), "the cover took the chapter's row at " .. logical)
+        assert(cover_h <= K.px(120) or page[1]:getSize().h <= K.px(logical), "detail overflows at " .. logical)
+        page:free()
+    end
+    probe:free()
+    -- A long chapter title keeps the primary button's label white on black.
+    do
+        local BB = require("ffi/blitbuffer")
+        local w, h = K.px(200), K.px(52)
+        local button = K.primaryButton{text = "继续阅读　" .. string.rep("很长的章节标题", 5), width = w, height = h}
+        local canvas = BB.new(w, h, BB.TYPE_BB8); canvas:fill(BB.COLOR_BLACK)
+        button:paintTo(canvas, 0, 0)
+        local white = 0
+        for y = 0, h - 1 do for x = 0, w - 1 do
+            if canvas:getPixel(x, y):getColor8().a > 0xC0 then white = white + 1 end
+        end end
+        assert(white > w, "the label of a long primary button is invisible: " .. white)
+        canvas:free(); button:free()
+    end
     -- Simultaneous reading progress AND non-modal download ProgressStrip on Detail (no name clash,
     -- keyboard Hold on strip does not crash, text update repaints strip in place).
     local strip_taps = 0
@@ -176,6 +243,115 @@ do
     print("PASS detail: solid CTA, honest progress & favorite capability, in-place toggle, rotation keeps context")
 end
 
+-- 1b. Positions from the website, and what counts as downloaded.
+do
+    local history = {fetched_at = os.time() + 5, items = {{book_id = "51", precision = "chapter", chapter_key = "/forum/50/40.html"},
+        {book_id = "50", precision = "chapter", chapter_key = "/forum/50/33.html"}}}
+    local plain_read, plain_remote = app_stub.readCache, screens.continueRemote
+    app_stub.readCache = function(_, kind) return kind == "history" and history or nil end
+    local calls = {}
+    screens.continueRemote = function(_, b, only_ahead) calls[#calls+1] = b.book_id .. tostring(only_ahead) end
+    -- Never read here: the website's chapter is the one to continue at.
+    local other = make_book(); other.book_id = "51"
+    local view = assert(screens:showDetail(other)); paint()
+    assert(view.read_button.text:find("第 40 章", 1, true), "read button ignores the website's position: " .. view.read_button.text)
+    assert(view.progress_info.label:find("网站记录读到第 40 / 60 章", 1, true) and view.stats_widget.text:find("还剩 20 章", 1, true),
+        "website position: " .. view.progress_info.label .. " / " .. view.stats_widget.text)
+    assert(view.latest_cells[1].entry.chapter_key == "/forum/50/41.html" and view.website_button == nil, "unread chapters after the website's")
+    assert(find(view[1], function(w) return w.text == "还没读的" end), "heading of the unread chapters")
+    assert(#view.latest_cells == 5 or view.summary_widget:getVisLineCount() <= 4, "the summary took the room of unread chapters")
+    tap(view.read_button); assert(calls[1] == "51unread", "reading did not continue at the website's position")
+    local cat = screens:catalog(other); paint()
+    local marked
+    for _, r in ipairs(cat.rows) do if r.mark then marked = r end end
+    assert(marked and marked.text:find("第 40 章", 1, true) and marked.value == "网站读到这里", "catalog position")
+    marked.callback(); assert(calls[#calls] == "51unread", "the website's row opened a saved chapter without asking again")
+    cat:close(); view:close(); paint()
+    -- Read here, further on the website: this device leads, the website is offered next to it.
+    view = assert(screens:showDetail(book)); paint()
+    assert(view.read_button.text:find("第 28 章", 1, true) and view.website_button, "no offer of the website's position")
+    inside_screen(view.website_button, "website offer")
+    for _, w in ipairs({view.catalog_button, view.latest_cells[1]}) do inside_screen(w, "below the offer") end
+    assert(view._viewport[1][1]:getSize().h <= view._body_h, "the offer pushes the page out of the screen")
+    tap(view.website_button); assert(calls[#calls] == "50ahead", "the offer did not ask for a later position only")
+    view:close(); paint()
+    -- The position here cannot be read: the website's is not taken instead.
+    do
+        local real_store = app_stub.accountStore
+        app_stub.accountStore = function()
+            return setmetatable({getProgress = function() return nil, {code = "STORAGE_BUSY"} end}, {__index = function(_, k)
+                local v = acct_store[k]
+                return type(v) == "function" and function(_, ...) return v(acct_store, ...) end or v
+            end})
+        end
+        view = assert(screens:showDetail(other)); paint()
+        assert(view.progress_info.label == "暂时读不到本机进度" and view.read_button.text == "开始阅读", "unreadable progress: " .. view.read_button.text)
+        cat = screens:catalog(other); paint()
+        for _, r in ipairs(cat.rows) do assert(not r.mark, "catalog marks the website's chapter although progress is unreadable") end
+        cat:close(); view:close(); paint()
+        app_stub.accountStore = real_store
+    end
+    -- At the last chapter there is nothing unread: the newest chapters are listed again.
+    history.items[1].chapter_key = "/forum/50/58.html"
+    for _, e in ipairs(other.entries) do if e.chapter_key == "/forum/50/58.html" then e.title = "最后一章" end end
+    view = assert(screens:showDetail(other)); paint()
+    assert(#view.latest_cells >= 1 and view.latest_cells[1].entry.chapter_key == "/forum/50/58.html"
+        and not find(view[1], function(w) return w.text == "还没读的" end), "a finished book lists unread chapters")
+    view:close(); paint()
+    app_stub.readCache, screens.continueRemote = plain_read, plain_remote
+
+    -- 看新章节: the first readable chapter after the furthest known position.
+    local plain_cached, read_key, shown = app_stub.cached, nil, nil
+    local real_read, real_show, real_mark = screens.read, screens.showDetail, screens.markSeen
+    app_stub.cached = function() return book end
+    screens.read = function(_, _, list) read_key = list[1].chapter_key end
+    screens.showDetail = function() shown = true end
+    local seen, site_key, site_error, notices = false, nil, nil, 0
+    screens.markSeen = function() seen = true end
+    local real_notify = screens.notify
+    screens.notify = function() notices = notices + 1 end
+    screens.websiteChapter = function() return site_key, site_error end
+    screens:readNew({book_id = "50"})
+    assert(read_key == "/forum/50/29.html" and not shown, "new chapters start at " .. tostring(read_key))
+    site_key = "/forum/50/41.html"; screens:readNew({book_id = "50"})
+    assert(read_key == "/forum/50/42.html" and not shown, "the website's later position was ignored: " .. tostring(read_key))
+    assert(not seen, "the update mark went before anything was read")
+    -- Unconfirmed positions open the detail page instead of a guess.
+    for _, case in ipairs({{"/forum/50/999.html"}, {nil, {code = "TIMEOUT"}}}) do
+        read_key, shown, notices, site_key, site_error = nil, nil, 0, case[1], case[2]
+        screens:readNew({book_id = "50"})
+        assert(read_key == nil and shown and notices == 1, "guessed a chapter from an unconfirmed position")
+    end
+    site_key, site_error, shown = nil, nil, nil
+    read_key = nil
+    local unread_book = make_book(); unread_book.book_id = "52"
+    app_stub.cached = function() return unread_book end
+    screens:readNew({book_id = "52"})
+    assert(read_key == nil and shown, "a book without a position opened a chapter")
+    screens.read, screens.showDetail, screens.markSeen, app_stub.cached = real_read, real_show, real_mark, plain_cached
+    screens.notify, screens.websiteChapter = real_notify, nil
+
+    -- Chapters kept by reading online are not "downloaded", but need no second request.
+    local function publish(rev, key, pinned, kind)
+        local path = evidence .. "/" .. rev .. ".epub"
+        local fh = assert(io.open(path, "wb")); fh:write("synthetic"); fh:close()
+        assert(acct_store:commitPublication({book_id = "53", revision = rev, epub_path = path, title = rev, book_title = "统计", kind = kind,
+            pinned = pinned, entries = {{chapter_key = key, title = key, href = "c.xhtml", content_revision = rev, spine_index = 1}}}))
+    end
+    publish("kept", "/forum/53/1.html", false, "online_chapter")
+    publish("loaded", "/forum/53/2.html", true, "custom_selection")
+    local own, any = screens:downloadedKeys("53"), screens:downloadedKeys("53", true)
+    assert(own["/forum/53/2.html"] and not own["/forum/53/1.html"], "a chapter kept by reading counts as downloaded")
+    assert(any["/forum/53/1.html"] and any["/forum/53/2.html"], "local chapters")
+    -- Managing local chapters says which ones were only kept by reading.
+    local manage = screens:pickDownloads({{book_id = "53", title = "统计", publications = assert(acct_store:listPublications("53"))}}, function() end); paint()
+    assert(manage.rows[1].subtitle:find("其中自动保存的 1 章", 1, true), "kept chapters are not announced: " .. manage.rows[1].subtitle)
+    manage.rows[1].expand_callback(); paint()
+    assert(manage.rows[2].value == "自动保存" and manage.rows[3].value == nil, "kept chapter not labelled")
+    manage:close(); paint()
+    print("PASS positions from the website, unread chapters, downloaded versus kept chapters")
+end
+
 -- 2. Catalog: one-row toolbar, volume collapse, locate current (auto-expands & focuses),
 --    reverse sort in place, external chapter notice.
 do
@@ -183,11 +359,95 @@ do
     assert(cat.toolbar_buttons and cat.toolbar_buttons.sort and cat.toolbar_buttons.locate
         and cat.toolbar_buttons.volumes and cat.toolbar_buttons.search and cat.toolbar_buttons.download,
         "catalog lacks 5-button toolbar")
+    -- Opens on the page of the chapter being read.
+    local function shows_current(v)
+        for _, entry in ipairs(v.pages[v.page]) do if entry.item.mark then return true end end
+    end
+    assert(shows_current(cat), "the catalog did not open at the current chapter")
+    -- Page track: one page per position, a drag previews without building, lifting builds once.
+    if cat:pageCount() >= 4 then
+        local bar = assert(cat.scrubber, "no page track in a long catalog")
+        local function gesture(ges, x, y, from)
+            UIManager:sendEvent(Event:new("Gesture", {ges = ges, pos = Geom:new{x = x, y = y, w = 0, h = 0},
+                start_pos = from and Geom:new{x = from[1], y = from[2], w = 0, h = 0} or nil,
+                direction = ges == "swipe" and "east" or nil, end_pos = ges == "swipe" and Geom:new{x = from[1], y = from[2], w = 0, h = 0} or nil,
+                time = require("ui/time").now()}))
+            paint()
+        end
+        local d, pages = bar.dimen, cat:pageCount()
+        local mid = d.y + math.floor(d.h / 2)
+        local function x_of(page) return d.x + bar:_offset(page) end
+        for page = 1, pages do assert(bar:pageAt(x_of(page)) == page, "page track position " .. page) end
+        assert(#bar.marks >= 2 and bar[1].text:find(" / 58 章", 1, true) or bar[1].text:find(" / 60 章", 1, true),
+            "page track label: " .. bar[1].text)
+        gesture("tap", x_of(pages), mid)
+        assert(cat.page == pages, "a tap on the track did not change the page")
+        local built = cat.body_generation
+        -- The finger leaves the strip while dragging and is lifted over the list.
+        gesture("pan", x_of(2), d.y - 200, {x_of(pages), mid})
+        assert(bar.shown == 2 and cat.page == pages and cat.body_generation == built, "dragging built pages")
+        gesture("pan_release", x_of(2), d.y - 200)
+        assert(cat.page == 2 and cat.body_generation == built + 1, "lifting the finger did not open the page")
+        -- A quick drag arrives as a swipe: it must follow the track, not turn one page.
+        gesture("swipe", x_of(2), mid, {x_of(pages), mid})
+        assert(cat.page == pages, "a quick drag turned a page instead of following the track")
+        -- A drag that began in the list belongs to the list.
+        gesture("pan", x_of(1), mid, {x_of(1), 300})
+        assert(bar.dragging == nil and cat.page == pages, "a drag from the list moved the track")
+        -- A drag whose end was lost does not take over later gestures.
+        for _, ending in ipairs({"touch", "Suspend", "pan"}) do
+            gesture("pan", x_of(2), mid, {x_of(pages), mid})
+            assert(bar.dragging and bar.shown == 2)
+            if ending == "touch" then gesture("touch", x_of(1), 300)
+            elseif ending == "pan" then gesture("pan", x_of(1), 320, {x_of(1), 300}) else UIManager:broadcastEvent(Event:new("Suspend")) end
+            assert(not bar.dragging and bar.shown == pages and cat.page == pages, "an unfinished drag survived " .. ending)
+            gesture("pan_release", x_of(1), 300)
+            assert(cat.page == pages, "a lost drag changed the page after " .. ending)
+        end
+        gesture("hold", x_of(1), mid); gesture("hold_release", x_of(1), mid)
+        assert(cat.page == 1, "press, wait and lift did not select the page")
+    end
+    cat:goToPage(1); paint()
     local y0 = cat.toolbar_buttons.sort.dimen.y
     for _, k in ipairs({"sort", "locate", "volumes", "search", "download"}) do
         local b = cat.toolbar_buttons[k]
         inside_screen(b, "toolbar:" .. k)
         assert(b.dimen.y == y0 and b.dimen.h >= K.px(44) - 1, "toolbar button not on one 44 px row: " .. k)
+    end
+    -- The labels span the page from margin to margin.
+    local margin = K.px(18)
+    assert(cat.toolbar_buttons.sort.dimen.x == margin and cat.toolbar_buttons.download.dimen.x
+        + cat.toolbar_buttons.download.dimen.w == Device.screen:getWidth() - margin, "toolbar leaves the margins")
+    -- Chapters before the current one are grey, in either order; only the current one is marked.
+    local function check_marks(where)
+        local marks = 0
+        for _, r in ipairs(cat.rows) do
+            local n = tonumber((r.text or ""):match("^第 (%d+) 章"))
+            if n then
+                assert((r.dim == true) == (n < 28), where .. ": wrong read state for chapter " .. n)
+                if r.mark then marks = marks + 1; assert(n == 28, where .. ": wrong chapter marked") end
+            end
+        end
+        assert(marks == 1, where .. ": current chapter not marked once")
+    end
+    check_marks("in order")
+    -- A high DPI setting on a narrow window: no control gets a zero or negative width.
+    do
+        local screen = Device.screen
+        local short = math.min(screen:getWidth(), screen:getHeight())
+        screen:setDPI(math.floor((2 * screen:getWidth() / 150 - short / 600) * 160))
+        local narrow = screens:catalog(book); paint()
+        local edge = K.px(18)
+        for key, b in pairs(narrow.toolbar_buttons) do
+            assert(b.dimen.w > 0 and b.dimen.x >= edge and b.dimen.x + b.dimen.w <= screen:getWidth() - edge,
+                "narrow toolbar: " .. key)
+        end
+        for _, b in ipairs({narrow.prev_button, narrow.pager_jump, narrow.next_button}) do
+            assert(b.dimen.w > 0 and b.dimen.x >= edge and b.dimen.x + b.dimen.w <= screen:getWidth() - edge, "narrow pager")
+        end
+        narrow:goToPage(narrow:pageCount()); paint()
+        assert(narrow.pager_label:getSize().w <= narrow.pager_jump.dimen.w, "page number runs under the pager buttons")
+        narrow:close(); screen:setDPI(nil); cat:refresh(); paint()
     end
     local total_before = #cat.rows
     -- Collapse volume 2 (where current chapter 28 lives).
@@ -219,6 +479,7 @@ do
     tap(cat.toolbar_buttons.sort)
     assert(cat.toolbar_buttons.sort.text == "倒序" and cat.render_generation == chrome_gen, "reverse sort failed")
     assert(cat.rows[2].text:find("第 60 章", 1, true), "first chapter in reverse order should be 60")
+    check_marks("reversed")
     cat:close(); paint()
     print("PASS catalog: 1-row toolbar, volume collapse, locate expands & focuses, reverse sort in place")
 end
@@ -254,7 +515,7 @@ end
 do
     local PluginLoader = require("pluginloader")
     local esj_plugin
-    for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjzone" then esj_plugin = item end end
+    for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjleaf" then esj_plugin = item end end
     local ok_p, host = PluginLoader:createPluginInstance(assert(esj_plugin), {ui = {menu = {registerToMainMenu = function() end}}})
     assert(ok_p, host)
     host.app.client.account = {account_key = "acct-stale-job", auth_state = "AUTHENTICATED"}
@@ -286,6 +547,97 @@ do
     local still_ready = svcs.download:list()[1]
     assert(still_ready and still_ready.state == "READY" and still_ready.publication,
         "stale jobDetail overwrote completed READY job: state=" .. tostring(still_ready and still_ready.state))
+    -- Continuing at the website's position: it is asked again, and a position that is no longer
+    -- ahead of this device changes nothing here.
+    do
+        local entries = {}
+        for i = 1, 5 do entries[i] = {kind = "chapter", chapter_key = "/forum/78/" .. i .. ".html", title = "第 " .. i .. " 话"} end
+        local shelf_book = {book_id = "78", title = "续读书", entries = entries}
+        assert(svcs.store:saveProgress({book_id = "78", chapter_key = entries[3].chapter_key, local_seq = 1, updated_at = os.time()}))
+        local site, accepted, opened = nil, 0, nil
+        local real_sync, real_run, real_task, real_read = host.syncService, host.app.run, host.screens.task, host.screens.read
+        host.syncService = function() return {remoteHistory = function() return {book_id = "78", chapter_key = site} end,
+            acceptRemote = function() accepted = accepted + 1; return true end} end
+        host.app.run = function(_, _, fn) return fn() end
+        host.screens.task = function(_, fn) fn() end
+        host.screens.read = function(_, _, list) opened = list[1].chapter_key end
+        for _, at in ipairs({2, 3}) do
+            site = entries[at].chapter_key
+            host.screens:continueRemote(shelf_book, "ahead"); paint()
+            local message
+            for _, w in ipairs(UIManager._window_stack) do
+                if not w.widget.toast and (w.widget.text or ""):find("已保留本机进度", 1, true) then message = w.widget end
+            end
+            assert(accepted == 0 and opened == nil and message, "went back to chapter " .. at)
+            UIManager:close(message); paint()
+        end
+        site = entries[5].chapter_key
+        -- The position here cannot be read: nothing is replaced either.
+        local real_store = host.app.accountStore
+        host.app.accountStore = function()
+            return setmetatable({getProgress = function() return nil, {code = "STORAGE_BUSY"} end}, {__index = svcs.store})
+        end
+        host.screens:continueRemote(shelf_book, "ahead"); paint()
+        host.app.accountStore = real_store
+        assert(accepted == 0 and opened == nil, "an unreadable local position was replaced")
+        host.screens:continueRemote(shelf_book, "ahead")
+        assert(accepted == 1 and opened == site, "a later website position did not open")
+        -- Chosen explicitly in the sync menu, an earlier position is accepted.
+        site = entries[2].chapter_key
+        host.screens:continueRemote(shelf_book)
+        assert(accepted == 2 and opened == site, "the explicit choice was refused")
+        -- Offered as "not read here": a position saved meanwhile stays.
+        accepted, opened = 0, nil
+        host.screens:continueRemote(shelf_book, "unread"); paint()
+        assert(accepted == 0 and opened == nil, "a local position was replaced by an unread offer")
+        -- Offline, the saved record opens only a chapter that is on this device.
+        local offline_book = {book_id = "79", title = "离线续读", entries = {{kind = "chapter", chapter_key = "/forum/79/1.html", title = "一"},
+            {kind = "chapter", chapter_key = "/forum/79/2.html", title = "二"}}}
+        local offline_path = evidence .. "/offline-79.epub"
+        local offline_file = assert(io.open(offline_path, "wb")); offline_file:write("synthetic"); offline_file:close()
+        assert(svcs.store:commitPublication({book_id = "79", revision = "o79", epub_path = offline_path, title = "离线续读", book_title = "离线续读",
+            kind = "online_chapter", pinned = false, entries = {{chapter_key = "/forum/79/2.html", title = "二", href = "c.xhtml",
+                content_revision = "o", spine_index = 1}}}))
+        -- The website's list may not reach back to the book: unknown, never "not read".
+        host.syncService = function() return {remoteHistory = function(_, id) return {book_id = id, precision = "unknown", missing = true} end} end
+        local key, key_error = host.screens:websiteChapter("79")
+        assert(key == nil and key_error and key_error.code == "REMOTE_UNKNOWN", "a book missing from the website's list")
+        host.syncService = function() return {remoteHistory = function(_, id) return {book_id = id, chapter_key = "/forum/79/2.html"} end} end
+        assert(host.screens:websiteChapter("79") == "/forum/79/2.html")
+        assert(type(host.screens:isOffline()) == "boolean")
+        host.syncService = function() return {remoteHistory = function() return nil, {code = "NETWORK_OFFLINE", message = "x"} end} end
+        local errors, real_error = 0, host.screens.error
+        host.screens.error = function() errors = errors + 1 end
+        host.screens:continueRemote(offline_book, "unread", offline_book.entries[1])
+        assert(errors == 1 and opened == nil, "offline: a chapter that is not here")
+        host.screens:continueRemote(offline_book, "unread", offline_book.entries[2])
+        assert(errors == 1 and opened == "/forum/79/2.html", "offline: a chapter kept on this device did not open")
+        host.screens.error = real_error
+        host.syncService, host.app.run, host.screens.task, host.screens.read = real_sync, real_run, real_task, real_read
+    end
+    -- 已下载: downloaded books first with their own count; chapters kept by reading say so.
+    do
+        local function publish(id, n, pinned)
+            local entries = {}
+            for i = 1, n do entries[i] = {chapter_key = "/forum/" .. id .. "/" .. i .. ".html", title = "章", href = i .. ".xhtml",
+                content_revision = "r" .. i, spine_index = i} end
+            local path = evidence .. "/shelf-" .. id .. tostring(pinned) .. ".epub"
+            local fh = assert(io.open(path, "wb")); fh:write("synthetic"); fh:close()
+            assert(svcs.store:commitPublication({book_id = id, revision = "s" .. id .. tostring(pinned), epub_path = path, title = "书" .. id,
+                book_title = "书" .. id, kind = "custom_selection", pinned = pinned, entries = entries}))
+        end
+        publish("81", 2, false); publish("80", 3, true); publish("82", 1, false); publish("82", 4, true)
+        local shown
+        local real_view = host.screens.libraryView
+        host.screens.libraryView = function(_, options) shown = options.books end
+        host.screens:localLibrary()
+        host.screens.libraryView = real_view
+        local meta, order = {}, {}
+        for i, b in ipairs(shown) do meta[b.book_id], order[b.book_id] = b.meta, i end
+        assert(meta["80"] == "已下载 3 章" and meta["82"] == "已下载 4 章" and meta["81"] == "自动保存 2 章",
+            "counts: " .. tostring(meta["80"]) .. " " .. tostring(meta["82"]) .. " " .. tostring(meta["81"]))
+        assert(order["81"] > order["80"] and order["81"] > order["82"], "kept chapters are listed before downloads")
+    end
     host.screens:exit(); paint()
     print("PASS jobDetail: real Press activates focused footer (not row 1), stale view never overwrites READY")
 end

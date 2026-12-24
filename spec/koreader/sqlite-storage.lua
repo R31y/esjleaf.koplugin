@@ -16,10 +16,10 @@ local Device = require("device")
 require("document/canvascontext"):init(Device)
 
 local Blitbuffer = require("ffi/blitbuffer")
-local Db = require("esjzone.infra.db")
-local GlobalDB = require("esjzone.infra.global_db")
-local AccountDB = require("esjzone.infra.account_db")
-local ZstdBB = require("esjzone.infra.zstd_bb")
+local Db = require("esjleaf.infra.db")
+local GlobalDB = require("esjleaf.infra.global_db")
+local AccountDB = require("esjleaf.infra.account_db")
+local ZstdBB = require("esjleaf.infra.zstd_bb")
 
 local function read_bin(p) local f = assert(io.open(p, "rb")); local s = f:read("*a"); f:close(); return s end
 local function write_bin(p, s) local f = assert(io.open(p, "wb")); f:write(s); f:close() end
@@ -249,8 +249,8 @@ end)()
 end)()
 
 ;(function() -- 4. SqlStore (App stores)
-    local App = require("esjzone.services.application")
-    local JsonFast = require("esjzone.infra.json_fast")
+    local App = require("esjleaf.services.application")
+    local JsonFast = require("esjleaf.infra.json_fast")
     local ffiutil = require("ffi/util")
     local lfs = require("libs/libkoreader-lfs")
     local data = evidence .. "/app-data"
@@ -287,7 +287,7 @@ end)()
     assert(global:setPreferences({covers = false}))
     assert(global:getPreferences().covers == false)
     assert(lfs.attributes(data .. "/sessions/current.json", "mode") == "file")
-    local raw = io.open(data .. "/esjreader.sqlite3", "rb"); local bytes = raw:read("*a"); raw:close()
+    local raw = io.open(data .. "/esjleaf.sqlite3", "rb"); local bytes = raw:read("*a"); raw:close()
     assert(not bytes:find("a@x.invalid", 1, true), "credentials never reach the database file")
     assert(global:remove("credentials/current") and global:get("credentials/current") == nil)
     assert(lfs.attributes(data .. "/credentials/current.json", "mode") == nil)
@@ -297,6 +297,17 @@ end)()
     assert(urls["7"] == "https://example.invalid/7.png" and urls["8"] == false and urls["9"] == nil)
     assert(global:putCacheEntry("cache/home/x", "home", {items = {1}}, 100))
     assert(store:putCacheEntry("cache/home/x", "home", {items = {2}}, 200))
+    -- Tags of the books opened last, most frequent first.
+    for i, tags in ipairs({{"日常", "奇幻"}, {"奇幻", "冒险"}, {"奇幻", "日常"}, {}}) do
+        assert(store:putCacheEntry("cache/detail/t" .. i, "detail", {book_id = "t" .. i, tags = tags, entries = {{title = "x"}}}, 500 + i))
+    end
+    assert(table.concat(assert(store:frequentTags(2)), ",") == "奇幻,日常", "frequent tags: " .. table.concat(store:frequentTags(9), ","))
+    -- Comments are cached per opened chapter: the 40 latest stay, other pages are not touched.
+    for _, db in ipairs({store, global}) do
+        for i = 1, 45 do assert(db:putCacheEntry("cache/comments/" .. i, "comments", {items = {i}}, 1000 + i)) end
+        assert(db:getCacheEntry("cache/comments/5") == nil and db:getCacheEntry("cache/comments/6").value.items[1] == 6
+            and db:getCacheEntry("cache/comments/45") and db:getCacheEntry("cache/home/x"), "comment cache limit")
+    end
     assert(global:getCacheEntry("cache/home/x").value.items[1] == 1 and store:getCacheEntry("cache/home/x").fetched_at == 200)
     assert(global:setSearchHistory({"a", "b", "a"}) and table.concat(global:getSearchHistory(), ",") == "a,b")
     assert(global:setSeenUpdate("7", "ch-3") and global:getSeenUpdates()["7"] == "ch-3")
@@ -313,7 +324,7 @@ end)()
 end)()
 
 ;(function() -- 5. Lock contention and a killed writer, in both journal modes KOReader may pick
-    local SqlStore = require("esjzone.infra.sql_store")
+    local SqlStore = require("esjleaf.infra.sql_store")
     local ffi = require("ffi")
     local ffiutil = require("ffi/util")
     local lfs = require("libs/libkoreader-lfs")
@@ -410,8 +421,8 @@ end)()
 end)()
 
 ;(function() -- 6. Production factories, concurrent first initialization, record size limit
-    local App = require("esjzone.services.application")
-    local SqlStore = require("esjzone.infra.sql_store")
+    local App = require("esjleaf.services.application")
+    local SqlStore = require("esjleaf.infra.sql_store")
     local expected = Device:canUseWAL() and "wal" or "truncate"
     local data = evidence .. "/factory"
     local acct = App.accountStoreFor(data, "acct-p")
@@ -479,7 +490,7 @@ end)()
 end)()
 
 ;(function() -- 7. Typed progress/sync methods through the account SqlStore
-    local App = require("esjzone.services.application")
+    local App = require("esjleaf.services.application")
     local store = App.accountStoreFor(evidence .. "/typed", "acct-s")
     assert(store.getProgress and store.recordReading and store.nonexistentMethod == nil)
     assert(store:getProgress("5") == nil and store:getOutbox("5") == nil)
@@ -522,7 +533,7 @@ end)()
 end)()
 
 ;(function() -- 8. Publications and chapter cache through the account SqlStore
-    local App = require("esjzone.services.application")
+    local App = require("esjleaf.services.application")
     local store = App.accountStoreFor(evidence .. "/typed-pubs", "acct-u")
     local function rec(book, path, keys)
         local entries = {}
@@ -565,8 +576,8 @@ end)()
 end)()
 
 ;(function() -- 9. Rendition repeats, download steps across the worker pipe, atomic removal
-    local App = require("esjzone.services.application")
-    local Download = require("esjzone.services.download")
+    local App = require("esjleaf.services.application")
+    local Download = require("esjleaf.services.download")
     local buffer = require("string.buffer")
     local store = App.accountStoreFor(evidence .. "/typed-jobs", "acct-j")
     local function rec(path, title)
@@ -581,7 +592,7 @@ end)()
     local r_ok, r_err = store:replacePublications({rec("/x/p.epub", "New")})
     assert(r_ok == nil and r_err.code == "RENDITION_CONFLICT")
     assert(store:findPublicationByPath("/x/p.epub").entries[1].title == "Old", "a refused replace changes nothing")
-    local Rendition = require("esjzone.domain.rendition")
+    local Rendition = require("esjleaf.domain.rendition")
     local old_sig = Rendition.signature(assert(store:findPublicationByPath("/x/p.epub")))
     local w_ok, w_err = store:commitPublication(rec("/x/p.epub", "New"), {supersede = "not-the-registered-row"})
     assert(w_ok == nil and w_err.code == "RENDITION_CONFLICT", "supersede needs the observed row's signature")
@@ -718,7 +729,7 @@ end)()
 
     -- 11. SQLite family reconciliation (1->2->1 slices), zero-overlap volume guard, .old backup sidecar,
     -- and intermediate commitJobStep not bumping publicationGen().
-    local Epub = require("esjzone.infra.epub")
+    local Epub = require("esjleaf.infra.epub")
     local fam_root = evidence .. "/family-sqlite"
     assert(Epub.mkdir(fam_root .. "/publications"))
     local p_s1 = fam_root .. "/publications/s1.epub"
@@ -867,7 +878,7 @@ end)()
     assert(assert(store:findPublicationByPath(g_ab.epub_path)).is_active == true, "[A,B] survives Gen 3 update")
 
     -- 14. Resuming a failed older job cannot overwrite a newer larger volume committed meanwhile (real SQLite).
-    local Reading = require("esjzone.services.reading")
+    local Reading = require("esjleaf.services.reading")
     local b95 = {book_id = "95", title = "StaleResume"}
     local e95_1 = {kind = "chapter", chapter_key = "/f/95/1.html", title = "C1"}
     local e95_2 = {kind = "chapter", chapter_key = "/f/95/2.html", title = "C2"}
@@ -925,7 +936,7 @@ end)()
     -- 15. Resumed stale contraction after refresh that reused identical rend_ids (real SQLite):
     -- 2-ch book active -> catalog shrinks to 1-ch & fails -> catalog returns to 2-ch (same rend_ids!)
     -- -> resuming old 1-ch job is rejected with CATALOG_STALE; chapter 2 stays active!
-    local Util = require("esjzone.domain.util")
+    local Util = require("esjleaf.domain.util")
     local b96_v2 = {book_id = "96", title = "CatBounce", catalog_revision = "rev-2ch"}
     local b96_v1 = {book_id = "96", title = "CatBounce", catalog_revision = "rev-1ch"}
     local e96_1 = {kind = "chapter", chapter_key = "/f/96/1.html", title = "B1"}

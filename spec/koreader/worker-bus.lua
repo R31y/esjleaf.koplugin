@@ -15,11 +15,11 @@ require("document/canvascontext"):init(Device)
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local socket = require("socket")
-local Bus = require("esjzone.worker.bus")
-local PosixIpc = require("esjzone.worker.posix_ipc")
-local Telemetry = require("esjzone.infra.telemetry")
-local Hash = require("esjzone.infra.hash")
-local Epub = require("esjzone.infra.epub")
+local Bus = require("esjleaf.worker.bus")
+local PosixIpc = require("esjleaf.worker.posix_ipc")
+local Telemetry = require("esjleaf.infra.telemetry")
+local Hash = require("esjleaf.infra.hash")
+local Epub = require("esjleaf.infra.epub")
 
 Telemetry.setEnabled(true)
 Telemetry.reset()
@@ -57,6 +57,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         stats["requests"] += 1
         save_stats()
+        if self.path.startswith("/paced/") and self.path != "/paced/0":
+            remaining = int(self.path.rsplit("/", 1)[1])
+            self.send_response(302)
+            self.send_header("Location", f"/paced/{remaining - 1}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path == "/slow":
             time.sleep(2.0)
             body = b"slow-done"
@@ -68,7 +75,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/large-gzip" or self.path == "/large-gzip-delayed":
             if self.path == "/large-gzip-delayed":
                 time.sleep(0.15)
-            plain = ("ESJReader Stage2 KeepAlive Gzip Large Body 中文内容 0123456789\n" * 1200).encode("utf-8")
+            plain = ("ESJLeaf Stage2 KeepAlive Gzip Large Body 中文内容 0123456789\n" * 1200).encode("utf-8")
             gz = gzip.compress(plain)
             self.send_response(200)
             self.send_header("Content-Encoding", "gzip")
@@ -92,6 +99,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = ('<div class="book-detail"><h2>封面</h2></div>' + cover + '<ul class="book-detail"><li>作者：作家</li></ul><div id="chapterList"></div>').encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path in ("/detail/7005.html", "/detail/7006.html"):
+            # Fails when a site lookup starts within the request interval (0.5 s) of the previous
+            # one, or carries the cookie an earlier anonymous response set.
+            started = time.monotonic()
+            overlapped = started - stats.get("lookup_at", -10) < 0.45 or "anon=" in (self.headers.get("Cookie") or "")
+            stats["lookup_at"] = started
+            time.sleep(0.2)
+            body = b'<div class="book-detail"><h2>x</h2></div><ul class="book-detail"><li>a</li></ul><div id="chapterList"></div>'
+            self.send_response(503 if overlapped else 200)
+            self.send_header("Set-Cookie", "anon=1; Path=/")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -244,7 +265,7 @@ UIManager:scheduleIn(0.05, function()
         assert(big.body == nil and type(big.body_path) == "string", "large body must be staged, not inlined over 64 KiB IPC")
         local bf = assert(io.open(big.body_path, "rb"))
         local staged_bytes = bf:read("*a"); bf:close()
-        local expected_large = string.rep("ESJReader Stage2 KeepAlive Gzip Large Body 中文内容 0123456789\n", 1200)
+        local expected_large = string.rep("ESJLeaf Stage2 KeepAlive Gzip Large Body 中文内容 0123456789\n", 1200)
         assert(staged_bytes == expected_large, "staged gzip body mismatch")
         assert(big.body_sha256 == Hash.sha256(expected_large))
         os.remove(big.body_path)
@@ -281,6 +302,26 @@ UIManager:scheduleIn(0.05, function()
         local anon_cover, anon_err = run_sync("fetch_cover", {book_id = "7003"}, {lane = "cover"})
         assert(anon_cover == nil and anon_err and anon_err.code == "PARSE_CHANGED",
             "fixture: cookie-free lookup must fail with PARSE_CHANGED, got " .. tostring(anon_err and anon_err.code))
+        -- Without a session these lookups are still requests to the site: one at a time, with the
+        -- site's request interval between them, and no cookie carried from one to the next.
+        do
+            bus._config.min_interval = 0.5
+            assert(bus:updateCookies({}))
+            local results, count = {}, 0
+            for _, id in ipairs({"7005", "7006"}) do
+                bus:submit("fetch_cover", {book_id = id}, {lane = "cover"}, function(v, e) results[id] = v or e; count = count + 1 end)
+            end
+            local dl = Telemetry.now() + 5
+            while count < 2 and Telemetry.now() < dl do bus:_pollOnce(); socket.sleep(0.02) end
+            for _, id in ipairs({"7005", "7006"}) do
+                assert(results[id] and results[id].missing == true, "signed-out cover lookups ran too close or shared a cookie: "
+                    .. tostring(results[id] and (results[id].code or results[id].message)))
+            end
+            local echoed = assert(run_sync("http_request", {path = "/echo-cookie"}, {lane = "interactive"}))
+            assert(not tostring(echoed.body):find("anon=", 1, true), "an anonymous response's cookie reached the session")
+            bus._config.min_interval = 0.0
+            assert(bus:updateCookies({}))
+        end
         bus:ensureSession("acct-signed", 11, {{name = "sid", value = "reader", domain = "127.0.0.1", path = "/", secure = false}})
         local signed = assert(run_sync("fetch_cover", {book_id = "7003"}, {lane = "cover"}),
             "a signed-in session must resolve covers of books visible only when signed in")
@@ -442,6 +483,50 @@ UIManager:scheduleIn(0.05, function()
         local sbytes = sf:read("*a"); sf:close()
         assert(sbytes == expected_large)
         os.remove(u1_val.body_path)
+
+        local before = assert(run_sync("ping", {}))
+        -- Shorter waits at different phases expose rounding even when long polls oversleep.
+        for _, interval in ipairs({0.50075, 0.05025, 0.05075}) do
+            local paced = assert(run_sync("http_request", {
+                path = "/paced/4", anonymous = true, min_interval = interval,
+            }, {lane = "interactive"}))
+            assert(paced.status == 200 and paced.body:find("^ok:/paced/0:"))
+        end
+        local after = assert(run_sync("ping", {}))
+        assert(after.pid == before.pid, "worker recycled during paced requests")
+        local wakes = after.wake_reasons
+        local zero = wakes.zero - before.wake_reasons.zero
+        local timeouts = wakes.timeout - before.wake_reasons.timeout
+        local ipc = wakes.ipc - before.wake_reasons.ipc
+        local task_fd = wakes.task_fd - before.wake_reasons.task_fd
+        print(string.format("Worker paced redirects: zero=%d timeout=%d ipc=%d task_fd=%d", zero, timeouts, ipc, task_fd))
+        assert(timeouts >= 8 and ipc > 0 and task_fd > 0, "paced redirects must exercise timer, IPC and socket wakes")
+        assert(zero <= 2, "worker spun on sub-millisecond deadlines: " .. zero .. " zero-timeout polls")
+
+        local function timed_ping()
+            local started = Telemetry.now()
+            local elapsed, result
+            assert(bus:submit("ping", {}, {lane = "interactive"}, function(value)
+                elapsed, result = Telemetry.now() - started, value
+            end))
+            while not elapsed and Telemetry.now() - started < 3 do
+                socket.sleep(0.005)
+                UIManager:_checkTasks()
+            end
+            assert(result and result.pid == after.pid, "timed ping did not complete on the same worker")
+            return elapsed
+        end
+        assert(not bus:hasActiveTimer() and bus:inFlightCount() == 0)
+        local idle = timed_ping()
+        local background = assert(bus:submit("http_request", {path = "/slow"}, {lane = "background"}))
+        socket.sleep(0.55)
+        UIManager:_checkTasks()
+        assert(bus:hasActiveTimer() and bus._poll_step == 2, "expected one-second background poll")
+        socket.sleep(0.20)
+        local busy = timed_ping()
+        print(string.format("Worker foreground ping: idle=%.1f ms background=%.1f ms", idle * 1000, busy * 1000))
+        assert(busy <= idle * 1.5 and busy < 0.5, "foreground ping delayed by background poll")
+        assert(bus:cancel(background), "background request must still be running")
 
         -- Verify exclusive private staging directory lives inside staging base and is removed cleanly on shutdown.
         local pstage = bus:stagingDir()

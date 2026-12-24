@@ -15,10 +15,10 @@ require("ui/network/manager").isConnected=function() return false end
 local UIManager=require("ui/uimanager")
 local PluginLoader=require("pluginloader")
 local ReaderUI=require("apps/reader/readerui")
-local Epub=require("esjzone.infra.epub")
+local Epub=require("esjleaf.infra.epub")
 local clock=require("socket").gettime
 local plugin
-for _,p in ipairs(PluginLoader:loadPlugins()) do if p.name=="esjzone" then plugin=p end end
+for _,p in ipairs(PluginLoader:loadPlugins()) do if p.name=="esjleaf" then plugin=p end end
 local ok,host=PluginLoader:createPluginInstance(assert(plugin),{ui={menu={registerToMainMenu=function() end}}})
 assert(ok,host)
 host.app.client.account={account_key="synthetic-navigation",auth_state="AUTHENTICATED"}
@@ -38,7 +38,7 @@ assert(store:putCacheEntry(host.app:cacheKey("detail",book.book_id),"detail",boo
 local services=assert(host:services())
 local middle=assert(services.reading:prepare(book,{book.entries[2]}))
 local notices=0
-require("esjzone.koreader.reader_port")._notice=function() notices=notices+1 end
+require("esjleaf.koreader.reader_port")._notice=function() notices=notices+1 end
 local complete=false
 local function guarded(fn)
     return function()
@@ -53,15 +53,51 @@ local shelf_paints=0
 function shelf:paintTo(bb) shelf_paints=shelf_paints+1; bb:paintRect(0,0,Device.screen:getWidth(),Device.screen:getHeight(),require("ffi/blitbuffer").COLOR_WHITE) end
 UIManager:show(shelf)
 local before_paints,started
+-- Count real ReaderReady deliveries per instance, not across chapter switches.
+local ready_calls,on_ready={},plugin.onReaderReady
+function plugin:onReaderReady(...)
+    ready_calls[self]=(ready_calls[self] or 0)+1
+    return on_ready(self,...)
+end
+-- An expired login the site has refused: turning pages does not start another preload (each one
+-- would send the saved password again). Once renewed, preloading continues.
+local real_run,runs=host.app.run,0
+host.app.run=function(...) runs=runs+1; return real_run(...) end
+host.app.client.account.auth_state="EXPIRED"
 later(0.1,function() assert(host:readerPort():open(middle)) end)
-local function active() return assert(ReaderUI.instance).esjzone or assert(PluginLoader:getPluginInstance("esjzone")) end
+local function active() return assert(ReaderUI.instance).esjleaf or assert(PluginLoader:getPluginInstance("esjleaf")) end
+local expired_checks=0
 local function wait_preloaded()
     local current=active()
+    if host.app.client.account.auth_state=="EXPIRED" then
+        if not current.ui.document or not current.ui._esj_hooked then return later(0.1,wait_preloaded) end
+        current:schedulePreload()
+        expired_checks=expired_checks+1
+        if expired_checks<20 then return later(0.1,wait_preloaded) end
+        assert(runs==0 and not current.preloaded,"an expired login was used for preloading: "..runs)
+        host.app.client.account.auth_state="AUTHENTICATED"
+        current:schedulePreload()
+    end
     if not current.preloaded then return later(0.1,wait_preloaded) end
     local read=current:services().reading
     assert(read:ready(book,{book.entries[1]}),"previous chapter was not prepared")
     local next_pub=assert(read:ready(book,{book.entries[3]}),"next chapter was not prepared")
     local reader=ReaderUI.instance
+    plugin.onReaderReady=on_ready
+    assert(ready_calls[current]==1,"onReaderReady calls on the same ESJ instance: "..tostring(ready_calls[current]))
+    local listener=assert(reader._esj_listener,"ESJ listener missing after ReaderReady")
+    assert(reader[2]==listener,"ESJ listener must precede ReaderStatus")
+    local listeners=0
+    for _,child in ipairs(reader) do
+        if child==reader.status then break end
+        if child.onEndOfBook then listeners=listeners+1 end
+    end
+    assert(listeners==1,"expected one ESJ listener insertion, got "..listeners)
+    local end_calls,on_end=0,listener.onEndOfBook
+    function listener:onEndOfBook(...)
+        end_calls=end_calls+1
+        return on_end(self,...)
+    end
     reader.rolling:onGotoPage(reader.document:getPageCount())
     UIManager:forceRePaint()
     Device.screen:shot(evidence.."/last-page.png")
@@ -73,6 +109,8 @@ local function wait_preloaded()
     started=clock()
     -- Exercise the actual end-of-book listener via the reader's page-turn event.
     reader.rolling:onGotoViewRel(1)
+    assert(end_calls==1,"the ESJ listener must receive EndOfBook once")
+    print("PASS one ReaderReady per ESJ instance, one listener, one native EndOfBook")
     local function verify_next()
         local next_reader=ReaderUI.instance
         if not next_reader or next_reader.document.file~=next_pub.epub_path then return later(0.01,verify_next) end
@@ -146,7 +184,7 @@ local function wait_preloaded()
                             -- is visibly topmost, 0 document reloads, XPointer advances to chapter 2.
                             local before_doc=vr.document
                             local xp_before=vr.rolling:getLastProgress()
-                            local Rows=require("esjzone.ui.rows")
+                            local Rows=require("esjleaf.ui.rows")
                             local overlay=Rows:new{title="目录",rows={{text="Vol 1 Ch 2",callback=function() end}}}
                             vp.screens:showWindow(overlay)
                             assert(UIManager:getTopmostVisibleWidget()==overlay,"overlay should cover ReaderUI before selection")

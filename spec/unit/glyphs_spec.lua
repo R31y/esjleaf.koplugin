@@ -1,5 +1,5 @@
 return function(t)
-    local Util = require("esjzone.domain.util")
+    local Util = require("esjleaf.domain.util")
 
     t.test("Unsupported glyphs are dropped while CJK Extension B-H characters are kept", function()
         t.eq(Util.stripUnsupportedGlyphs("笑\240\159\152\128了"), "笑了") -- U+1F600
