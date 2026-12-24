@@ -444,10 +444,10 @@ do
         lead_screens.app.readCache = function(_, kind) if kind == "detail" then return catalog end; return pages[kind] end
         assert(lead_screens:continueLead().remote == nil, "offered without a way to continue there")
         local continued
-        local only_ahead
-        lead_screens.continueRemote = function(_, b, o) continued, only_ahead = b, o end
+        local only_ahead, saved_entry
+        lead_screens.continueRemote = function(_, b, o, e) continued, only_ahead, saved_entry = b, o, e end
         local ahead = assert(lead_screens:continueLead().remote, "the website's position is not offered")
-        assert(ahead.title == "第 4 章"); ahead.callback(); assert(continued == catalog and only_ahead == true)
+        assert(ahead.title == "第 4 章"); ahead.callback(); assert(continued == catalog and only_ahead == "ahead" and saved_entry == catalog.entries[5])
         assert(lead_screens:isAheadOfLocal(catalog, catalog.entries[5]) and not lead_screens:isAheadOfLocal(catalog, catalog.entries[4])
             and not lead_screens:isAheadOfLocal(catalog, catalog.entries[2]), "position against this device")
         shelf_page.fetched_at = t - 10
@@ -560,15 +560,91 @@ do
     local menu = screens:bookMenu({book_id = "7", title = "合成作品 7", has_update = true}, view, "favorites")
     paint()
     local texts = {}
-    for _, row in ipairs(menu.buttons) do texts[#texts+1] = row[1].text end
-    assert(table.concat(texts, ",") == "继续阅读,查看详情,打开目录,下载章节,标记更新为已读", "menu: " .. table.concat(texts, ","))
-    menu.buttons[2][1].callback(); paint()
-    assert(detail_opened == "7" and top() ~= menu, "查看详情 did not run from the long-press menu")
-    local menu2 = screens:bookMenu({book_id = "9", title = "无进度"}, view, "local")
+    for _, item in ipairs(menu.items) do texts[#texts+1] = item.text end
+    assert(table.concat(texts, ",") == "继续阅读,看新章节,目录,下载,评论,标为已读", "menu: " .. table.concat(texts, ","))
+    tap(menu.head_widget); paint()
+    assert(detail_opened == "7" and top() ~= menu, "the panel head did not open the detail page")
+    local menu2 = screens:bookMenu({book_id = "9", title = "无进度"}, view, "local"); paint()
     texts = {}
-    for _, row in ipairs(menu2.buttons) do texts[#texts+1] = row[1].text end
-    assert(not table.concat(texts, ","):find("继续阅读", 1, true), "menu offers 继续阅读 without progress")
-    UIManager:close(menu2); paint()
+    for _, item in ipairs(menu2.items) do texts[#texts+1] = item.text end
+    assert(table.concat(texts, ","):find("^开始阅读,"), "menu offers 继续阅读 without progress")
+    -- The panel stands at the bottom, every line inside the screen; a tap above it only closes it.
+    local W, H = Device.screen:getWidth(), Device.screen:getHeight()
+    local panel = menu2.frame.dimen
+    assert(panel.x == 0 and panel.w == W and panel.y + panel.h == H and panel.y > 0, "the panel is not at the bottom")
+    for i, row in ipairs(menu2.rows) do
+        assert(inside(row.dimen, Geom:new{x = 0, y = panel.y, w = W, h = panel.h}), "panel line " .. i .. " outside")
+        assert(row.dimen.h >= K.px(28), "panel line " .. i .. " is too low")
+    end
+    local shelf_page, opened_before = view.page, detail_opened
+    UIManager:sendEvent(Event:new("Gesture", {ges = "tap", pos = Geom:new{x = math.floor(W / 2), y = panel.y - K.px(8), w = 0, h = 0},
+        time = require("ui/time").now()})); paint()
+    assert(menu2.closed and top() ~= menu2 and view.page == shelf_page and detail_opened == opened_before,
+        "a tap above the panel did more than close it")
+    -- Read on the website only: continuing goes there.
+    do
+        local site_book = {book_id = "31", title = "网站在读", last_viewed_title = "第 5 话", latest_title = "第 5 话"}
+        local continued
+        local with, before = screens.withDetail, screens.continueRemote
+        screens.withDetail = function(_, b, fn) fn({book_id = b.book_id, entries = {}}) end
+        local mode
+        screens.continueRemote = function(_, d, m) continued, mode = d.book_id, m end
+        local panel3 = screens:bookMenu(site_book, view, "favorites"); paint()
+        assert(panel3.items[1].text == "继续阅读" and panel3.items[1].value == "第 5 话", "website position missing in the panel")
+        assert(find(panel3.head_widget, function(w) return w.text == "读到最新 · 第 5 话" end), "the panel head lacks the position")
+        local updated = screens:bookMenu({book_id = "32", title = "书", author = "作者", last_viewed_title = "第 5 话", latest_title = "第 6 话",
+            has_update = true}, view, "favorites"); paint()
+        assert(find(updated.head_widget, function(w) return w.text == "有更新 · 第 6 话" end), "the panel head lacks the update")
+        updated:close(); paint()
+        tap(panel3.rows[1])
+        assert(continued == "31" and mode == "unread" and panel3.closed, "continue did not use the website's position")
+        -- The position on this device could not be read: that is not "never read".
+        local real_progress = account_store.getProgress
+        account_store.getProgress = function() return nil, {code = "STORAGE_BUSY"} end
+        local panel4 = screens:bookMenu(site_book, view, "favorites"); paint()
+        local here
+        local real_local = screens.continueLocal
+        screens.continueLocal = function() here = true end
+        continued = nil
+        tap(panel4.rows[1])
+        assert(here and continued == nil, "an unreadable local position was replaced by the website's")
+        account_store.getProgress = real_progress
+        -- Without a saved catalog, a downloaded book opens and lists its chapters without a request.
+        here = nil
+        local listed
+        local real_keys, chapters = screens.downloadedKeys, screens.downloadedChapters
+        screens.downloadedKeys = function() return {["/forum/33/1.html"] = true} end
+        screens.downloadedChapters = function(_, b) listed = b.book_id end
+        screens.withDetail = function() error("the website was asked for the catalog") end
+        local local_book = {book_id = "33", title = "离线书", meta = "已下载 1 章", publications = {{entries = {}}}}
+        local panel5 = screens:bookMenu(local_book, view, "local"); paint()
+        assert(panel5.items[1].text == "开始阅读"); tap(panel5.rows[1]); assert(here, "offline start")
+        panel5 = screens:bookMenu(local_book, view, "local"); paint()
+        assert(panel5.items[2].text == "目录"); tap(panel5.rows[2]); assert(listed == "33", "offline chapter list")
+        -- Offline with a saved catalog: the first chapter that is on this device, not chapter 1.
+        do
+            local plain_cache, plain_read, offline, read_key = app.readCache, screens.read, true, nil
+            local cached_detail = {book_id = "33", entries = {{kind = "chapter", chapter_key = "/forum/33/1.html", title = "一"},
+                {kind = "chapter", chapter_key = "/forum/33/2.html", title = "二"}}}
+            app.readCache = function(_, kind) return kind == "detail" and cached_detail or nil end
+            screens.downloadedKeys = function() return {["/forum/33/2.html"] = true} end
+            screens.isOffline = function() return offline end
+            screens.read = function(_, _, list) read_key = list[1].chapter_key end
+            panel5 = screens:bookMenu(local_book, view, "local"); paint(); tap(panel5.rows[1])
+            assert(read_key == "/forum/33/2.html", "offline start tried a chapter that is not here")
+            offline, here, read_key = false, nil, nil
+            panel5 = screens:bookMenu(local_book, view, "local"); paint(); tap(panel5.rows[1])
+            assert(here and read_key == nil, "online start does not begin with the first chapter")
+            app.readCache, screens.read, screens.isOffline = plain_cache, plain_read, nil
+        end
+        -- Menu closes the panel like any KOReader dialog.
+        local panel6 = screens:bookMenu(local_book, view, "local"); paint()
+        local dismiss = panel6.key_events.Close[1][1]
+        assert(dismiss[#dismiss] == (Device:hasFewKeys() and "Left" or "Menu"), "dismiss keys")
+        panel6:close(); paint()
+        screens.continueLocal, screens.downloadedKeys, screens.downloadedChapters = real_local, real_keys, chapters
+        screens.withDetail, screens.continueRemote = with, before
+    end
 
     -- Search and refresh are icons in a square target; the refresh icon is the plugin's own file.
     local refresh_btn = view.action_buttons.refresh
@@ -658,9 +734,7 @@ do
     for _, c in ipairs(view.cells) do if c.book.book_id == "moved" then cell = c end end
     cell.hold_callback(); paint()
     local sheet = top()
-    for _, row in ipairs(sheet.buttons) do
-        if row[1].text == "标记更新为已读" then row[1].callback() end
-    end
+    for i, item in ipairs(sheet.items) do if item.text == "标为已读" then tap(sheet.rows[i]) end end
     paint()
     assert((global:getSeenUpdates() or {}).moved == "第 10 话", "marked an outdated chapter as read")
     -- A refresh that lists the same chapter again keeps the badge cleared.
@@ -690,7 +764,8 @@ do
     run_scheduled(); run_scheduled(); real_timers(); paint()
     assert(#view.books == 1 and view.books[1].latest_title == "第 10 话", "a shorter fresh first page was discarded")
     view.cells[1].hold_callback(); paint()
-    for _, row in ipairs(top().buttons) do if row[1].text == "标记更新为已读" then row[1].callback() end end
+    for _, item in ipairs(top().items) do if item.text == "标为已读" then item.callback() end end
+    top():close()
     paint()
     assert((global:getSeenUpdates() or {}).B == "第 10 话", "marked an outdated chapter as read")
     view:close(); paint()
@@ -762,7 +837,8 @@ do
     paint()
     for _, c in ipairs(moving.cells) do if c.book.book_id == "D" then c.hold_callback() end end
     paint()
-    for _, row in ipairs(top().buttons) do if row[1].text == "标记更新为已读" then row[1].callback() end end
+    for _, item in ipairs(top().items) do if item.text == "标为已读" then item.callback() end end
+    top():close()
     paint()
     assert((global:getSeenUpdates() or {}).D == "第 6 话", "marked a superseded chapter as read")
     moving:close(); paint()

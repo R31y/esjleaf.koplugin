@@ -43,7 +43,7 @@ local function card_lines(book, read_here)
     return lines, not viewed and book.author or nil
 end
 
-local Library = Shell:extend{__esj_library=true, name="esjzone_library", page_size=12}
+local Library = Shell:extend{__esj_library=true, name="esjzone_library", page_size=12, describe=card_lines}
 function Library:init()
     self.books = self.books or {}
     Shell.init(self)

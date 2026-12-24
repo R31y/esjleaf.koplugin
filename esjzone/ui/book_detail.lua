@@ -3,6 +3,7 @@
 -- into left (cover + actions) and right (metadata, summary, newest chapters). The summary comes
 -- first in the space that is left; the newest chapters take what it does not need.
 local Button = require("ui/widget/button")
+local CenterContainer = require("ui/widget/container/centercontainer")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
@@ -88,8 +89,12 @@ function Detail:_metaGroup(meta_w, height, lines)
         if label ~= "" and label ~= cat then tags[#tags+1] = label end
     end
     local stats_parts = {"共 " .. tostring(self:_chapterCount()) .. " 章"}
+    local info = self.progress_info
+    if info and info.chapter_index and info.chapter_total and info.chapter_total > info.chapter_index then
+        stats_parts[2] = "还剩 " .. (info.chapter_total - info.chapter_index) .. " 章"
+    end
     if type(self.downloaded_count) == "number" and self.downloaded_count > 0 then
-        stats_parts[2] = "已下载 " .. tostring(self.downloaded_count) .. " 章"
+        stats_parts[#stats_parts+1] = "已下载 " .. tostring(self.downloaded_count) .. " 章"
     end
     self.stats_widget = K.text(table.concat(stats_parts, "　"), {width=meta_w, size=T.FONT.meta})
     local meta = VerticalGroup:new{align="left", self.title_widget, K.vspace(K.px(6)), self.author_widget}
@@ -136,13 +141,20 @@ function Detail:_actionBlock(width, two_rows)
         {"comments_button", "评论", self.on_comments}, {"actions_button", "更多", self.on_actions}}
     local group = VerticalGroup:new{align="left", self.read_button, K.vspace(gap)}
     local focus = {{self.read_button}}
+    self.website_button = nil
+    if self.website_ahead then
+        local hint = K.text("网站上读到 " .. (self.website_ahead.title or "") .. "，点此跳过去 ›", {size=13, width=width})
+        self.website_button = K.tap(CenterContainer:new{dimen=Geom:new{w=width, h=K.px(36)}, hint},
+            function() if not self.closed then self.website_ahead.callback() end end)
+        group[#group+1] = self.website_button; focus[#focus+1] = {self.website_button}
+    end
     if two_rows then
-        group[3], focus[2] = self:_actionRow(width, {items[1], items[2], items[3]})
-        group[4], focus[3] = self:_actionRow(width, {items[4], items[5]})
+        group[#group+1], focus[#focus+1] = self:_actionRow(width, {items[1], items[2], items[3]})
+        group[#group+1], focus[#focus+1] = self:_actionRow(width, {items[4], items[5]})
     else
-        group[3], focus[2] = self:_actionRow(width, items)
-        group[4] = K.vspace(gap)
-        group[5] = K.rule(width)
+        group[#group+1], focus[#focus+1] = self:_actionRow(width, items)
+        group[#group+1] = K.vspace(gap)
+        group[#group+1] = K.rule(width)
     end
     return group, focus
 end
@@ -158,15 +170,22 @@ function Detail:_blockHead(width, title, link, callback)
     row[2] = RightContainer:new{dimen=Geom:new{w=width, h=h}, tap}
     return row, tap
 end
--- Newest readable chapters, newest first.
-function Detail:_latestEntries(limit)
+-- Chapters to offer: the next unread ones when the position is known, else the newest, newest first.
+function Detail:_nextEntries(limit)
     local entries, out = type(self.book.entries) == "table" and self.book.entries or {}, {}
-    if not self.on_chapter then return out end
+    if not self.on_chapter then return out, false end
+    local passed = false
+    for _, entry in ipairs(self.current_key and entries or {}) do
+        if #out >= limit then break end
+        if passed and entry.kind == "chapter" then out[#out+1] = entry end
+        if entry.chapter_key == self.current_key then passed = true end
+    end
+    if #out > 0 then return out, true end
     for i = #entries, 1, -1 do
         if #out >= limit then break end
         if entries[i].kind == "chapter" then out[#out+1] = entries[i] end
     end
-    return out
+    return out, false
 end
 function Detail:_latestRow(entry, width)
     local h = K.px(T.HIT_MIN)
@@ -207,7 +226,7 @@ end
 -- Height below which the lower part loses the summary's minimum lines or the newest chapter.
 function Detail:_lowerMin(m)
     local h = K.px(T.HIT_MIN) + math.min(m.total, SUMMARY_MIN) * m.line_h + m.tail
-    if #self:_latestEntries(1) > 0 then h = h + K.px(T.SPACE.s) + 2 * K.px(T.HIT_MIN) end
+    if #self:_nextEntries(1) > 0 then h = h + K.px(T.SPACE.s) + 2 * K.px(T.HIT_MIN) end
     return h
 end
 -- Summary and newest chapters in `avail_h`; appends their focus rows to `focus`.
@@ -215,9 +234,10 @@ function Detail:_lowerBlock(width, avail_h, focus, m)
     local head_h, gap, row_h = K.px(T.HIT_MIN), K.px(T.SPACE.s), K.px(T.HIT_MIN)
     local line_h, total = m.line_h, m.total
     local room = avail_h - head_h - m.tail
-    local latest = self:_latestEntries(LATEST_MAX)
+    local latest, unread = self:_nextEntries(LATEST_MAX)
     local shown, lines = 0, nil
-    for count = math.min(3, #latest), 1, -1 do
+    -- In a book being read the chapters take the room beyond the summary's minimum.
+    for count = unread and #latest or math.min(3, #latest), 1, -1 do
         local left = room - gap - head_h - count * row_h
         if left >= math.min(total, SUMMARY_MIN) * line_h then
             shown = count
@@ -231,18 +251,25 @@ function Detail:_lowerBlock(width, avail_h, focus, m)
     self.summary_truncated = m.was_cut or lines < total
     local head, link = self:_blockHead(width, "简介", "展开 ›", self.summary_truncated and self.on_summary or nil)
     self.summary_button = link
-    if link then focus[#focus+1] = {link} end
-    local group = VerticalGroup:new{align="left", head, self.summary_widget}
+    local group = VerticalGroup:new{align="left"}
+    local function add_summary()
+        if link then focus[#focus+1] = {link} end
+        group[#group+1] = head; group[#group+1] = self.summary_widget
+    end
+    -- A book in progress: the next chapters come first; otherwise what the book is about.
+    if not unread or shown == 0 then add_summary() end
     self.latest_cells = {}
     if shown > 0 then
-        local latest_head, all = self:_blockHead(width, "最新章节", "全部 " .. self:_chapterCount() .. " 章 ›", self.on_catalog)
-        group[#group+1] = K.vspace(gap); group[#group+1] = latest_head
+        local latest_head, all = self:_blockHead(width, unread and "还没读的" or "最新章节", "全部 " .. self:_chapterCount() .. " 章 ›", self.on_catalog)
+        if not unread then group[#group+1] = K.vspace(gap) end
+        group[#group+1] = latest_head
         if all then focus[#focus+1] = {all} end
         for i = 1, shown do
             local cell = self:_latestRow(latest[i], width)
             self.latest_cells[i] = cell
             group[#group+1] = cell; focus[#focus+1] = {cell}
         end
+        if unread then group[#group+1] = K.vspace(gap); add_summary() end
     end
     return group
 end

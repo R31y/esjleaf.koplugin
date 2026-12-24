@@ -1067,37 +1067,105 @@ function Screens:withDetail(book,fn)
     end)
 end
 -- Long press on a shelf card: only the actions that apply to this book (UX_SPEC §3.1).
+-- Opens the first chapter after the furthest position read here or on the website. The website is asked:
+-- a saved listing may be hours old. Where a position cannot be confirmed, the detail page opens.
+function Screens:readNew(book)
+    self:task(function()
+        local detail,e=self.app:cached("detail",book.book_id,function(c) return c:detail(book.book_id) end)
+        if self.exiting then return end
+        if not detail then
+            if e and e.code=="CANCELLED" then return end
+            return self:error(e)
+        end
+        local _,progress,at,_,local_error=self:localProgress(detail)
+        local key,remote_error
+        if self.websiteChapter then key,remote_error=self:websiteChapter(book.book_id) end
+        if self.exiting or remote_error and remote_error.code=="CANCELLED" then return end
+        local position,site_at=0,nil
+        for _,entry in ipairs(detail.entries or {}) do
+            if entry.kind~="volume" then
+                position=position+1
+                if key and entry.chapter_key==key then site_at=position end
+            end
+        end
+        if local_error or remote_error or progress and at==0 or key and not site_at then
+            self:showDetail(detail)
+            return self:notify("无法确认读到哪一章，请从目录选择")
+        end
+        at=math.max(at or 0,site_at or 0)
+        position=0
+        for _,entry in ipairs(at>0 and detail.entries or {}) do
+            if entry.kind~="volume" then
+                position=position+1
+                if position>at and entry.kind=="chapter" then return self:read(detail,{entry},true) end
+            end
+        end
+        self:showDetail(detail)
+    end)
+end
+-- Long press on a book: a panel with its position and the actions that apply to it.
 function Screens:bookMenu(book,view,tab)
     if not book or not book.book_id then return end
-    local store=self.app:accountStore()
-    local progress=store and store:getProgress(book.book_id)
-    local choices={}
-    if progress then choices[#choices+1]={text="继续阅读",callback=function() self:continueLocal(book) end} end
-    choices[#choices+1]={text="查看详情",callback=function()
-        if view and view.on_select then view.on_select(book) else self:detail(book) end end}
-    if tab~="local" then
-        choices[#choices+1]={text="打开目录",callback=function() self:withDetail(book,function(d) self:catalog(d) end) end}
-        choices[#choices+1]={text="下载章节",callback=function() self:withDetail(book,function(d) self:downloadMenu(d) end) end}
+    local saved=self.app:readCache("detail",book.book_id)
+    local catalog=saved and saved.entries and saved or nil
+    local entry,progress,_,_,progress_error=self:localProgress(catalog or book)
+    local site_title=not progress and (book.last_viewed_title or book.precision=="chapter" and book.chapter_title) or nil
+    local items={}
+    if progress or progress_error then
+        items[1]={text="继续阅读",bold=true,value=entry and entry.title,callback=function() self:continueLocal(catalog or book) end}
+    elseif site_title and self.continueRemote then
+        items[1]={text="继续阅读",bold=true,value=site_title,
+            callback=function() self:withDetail(book,function(d)
+                local site=self:websitePosition(d,nil,book)
+                self:continueRemote(d,"unread",site and site.entry)
+            end) end}
+    else
+        items[1]={text="开始阅读",bold=true,callback=function()
+            -- What is on this device opens without asking the website for the catalog.
+            local here=self:downloadedKeys(book.book_id,true)
+            if catalog and self.isOffline and self:isOffline() then
+                for _,first in ipairs(catalog.entries) do
+                    if first.kind=="chapter" and here[first.chapter_key] then return self:read(catalog,{first},true) end
+                end
+            end
+            if catalog or next(here) then return self:continueLocal(catalog or book) end
+            self:withDetail(book,function(d) self:continueLocal(d) end)
+        end}
     end
     if book.has_update then
-        choices[#choices+1]={text="标记更新为已读",callback=function()
+        items[#items+1]={text="看新章节",value=book.latest_title and "最新 "..book.latest_title,callback=function() self:readNew(book) end}
+    end
+    items[#items+1]={text="目录",callback=function()
+        if not catalog and book.publications and self.downloadedChapters then return self:downloadedChapters(book) end
+        self:withDetail(book,function(d) self:catalog(d) end)
+    end}
+    items[#items+1]={text="下载",callback=function() self:withDetail(book,function(d) self:downloadMenu(d) end) end}
+    items[#items+1]={text="评论",callback=function()
+        self:comments(book.title,require("esjzone.adapters.esj.routes").detail(book.book_id)) end}
+    if book.has_update then
+        items[#items+1]={text="标为已读",callback=function()
             self:markSeen(book)
             if view and not view.closed then view:updateBooks(view.books) end
         end}
     end
     if tab=="local" and self.manageDownloads then
-        choices[#choices+1]={text="移出下载",callback=function() self:manageDownloads({book}) end}
+        items[#items+1]={text="移出下载",callback=function() self:manageDownloads({book}) end}
     end
-    return self:choose(book.title or "作品",choices)
+    local covers=self:coverService()
+    return self:showWindow(require("esjzone.ui.sheet"):new{book=book,items=items,
+        lines=(require("esjzone.ui.library").describe(book,view and view.read_here)),
+        cover_path=covers:isEnabled() and covers:token(book) or nil,
+        on_detail=function() if view and view.on_select then view.on_select(book) else self:detail(book) end end})
 end
 -- The most recent local breakpoint that an existing offline EPUB can open (UX_SPEC §3.1):
 -- shown as a card on the first shelf page. Read errors only hide the card.
--- The website read further than this device: the newest saved shelf page that lists the book, fetched
--- after the last reading here, names a later chapter of the saved catalog. Nothing is requested.
-function Screens:websiteAhead(detail,at,saved_at)
-    if not (at and self.continueRemote) then return nil end
+-- The reader's position on the website, from the newest saved shelf page that lists the book (fetched
+-- after `saved_at`, if given): {entry, index, total} in the given catalog, or nil. Nothing is requested.
+function Screens:websitePosition(detail,saved_at,card)
     local newest,found
-    for _,kind in ipairs({"history","favorites"}) do
+    -- The card the reader is looking at may come from a later website page than the saved first ones.
+    if card and (card.precision=="chapter" and card.chapter_key or card.last_viewed_title) then found=card end
+    for _,kind in ipairs(found and {} or {"history","favorites"}) do
         local page=self.app:readCache(kind,"nil")
         local fetched=page and tonumber(page.fetched_at)
         if fetched and fetched>(tonumber(saved_at) or 0) and (not newest or fetched>newest) then
@@ -1112,17 +1180,32 @@ function Screens:websiteAhead(detail,at,saved_at)
     local wanted_title=not wanted_key and found.last_viewed_title and plain(found.last_viewed_title) or nil
     local position,match=0,nil
     for _,entry in ipairs(detail.entries or {}) do
-        if entry.chapter_key then
+        if entry.kind~="volume" then
             position=position+1
             if wanted_key and entry.chapter_key==wanted_key or wanted_title and plain(entry.title or "")==wanted_title then
                 -- A title used twice does not identify a chapter.
                 if match then return nil end
-                match={position=position,title=entry.title}
+                match={index=position,entry=entry}
             end
         end
     end
-    if not match or match.position<=at then return nil end
-    return {title=match.title,callback=function() self:continueRemote(detail,true) end}
+    if match then match.total=position end
+    return match
+end
+-- The website read further than this device (whose position is chapter `at`, saved at `saved_at`).
+function Screens:websiteAhead(detail,at,saved_at)
+    if not (at and self.continueRemote) then return nil end
+    local site=self:websitePosition(detail,saved_at)
+    if not site or site.index<=at then return nil end
+    return {title=site.entry.title,callback=function() self:continueRemote(detail,"ahead",site.entry) end}
+end
+-- Whether a website chapter may replace the position on this device. "ahead": only a later one;
+-- "unread": only while there is none here; nil: the reader chose the website explicitly.
+function Screens:mayFollowWebsite(book,entry,mode)
+    if mode=="ahead" then return self:isAheadOfLocal(book,entry) end
+    if mode~="unread" then return true end
+    local _,progress,_,_,e=self:localProgress(book)
+    return progress==nil and e==nil
 end
 -- Whether a chapter lies after the saved position on this device; false when that is unknown
 -- (also when the position cannot be read).
@@ -1161,7 +1244,7 @@ function Screens:continueLead()
             local detail=self.app:readCache("detail",p.book_id)
             local total,at=0,nil
             for _,entry in ipairs(detail and detail.entries or {}) do
-                if entry.chapter_key then
+                if entry.kind~="volume" then
                     total=total+1
                     if entry.chapter_key==p.chapter_key then at=total end
                 end
@@ -1421,10 +1504,13 @@ function Screens:canWriteFavorite()
     local caps=self.app and self.app.client and self.app.client.capabilities
     return type(caps)=="table" and caps.favorite_write=="yes"
 end
+-- entry, progress, index, total; with nil progress the fifth value tells "could not be read" (an error)
+-- from "never read here" (nil). Only the latter may be replaced by the website's position.
 function Screens:localProgress(book)
     local store=self.app:accountStore()
-    local progress=store and store:getProgress(book.book_id)
-    if not progress then return nil end
+    local progress,e
+    if store then progress,e=store:getProgress(book.book_id) end
+    if not progress then return nil,nil,nil,nil,e end
     local idx,total,matched=0,0,nil
     for _,entry in ipairs(book.entries or {}) do
         if entry.kind~="volume" then
@@ -1437,7 +1523,7 @@ end
 function Screens:showDetail(book)
     local Detail=require("esjzone.ui.book_detail")
     local covers=self:coverService()
-    local entry,progress,idx,total=self:localProgress(book)
+    local entry,progress,idx,total,progress_error=self:localProgress(book)
     local downloaded=self:downloadedKeys(book.book_id)
     local downloaded_count=0
     for _,e in ipairs(book.entries or {}) do
@@ -1457,19 +1543,35 @@ function Screens:showDetail(book)
         end
     elseif progress then
         progress_info={label="已保存本机阅读断点"}
+    elseif progress_error then
+        progress_info={label="暂时读不到本机进度"}
     end
+    -- Not read on this device: the website's record says where to go on.
+    local site=not progress and not progress_error and self.continueRemote and self:websitePosition(book) or nil
+    if site then
+        progress_info={chapter_index=site.index,chapter_total=site.total,percent=(site.index-1)/site.total,
+            label=string.format("网站记录读到第 %d / %d 章，本机还没读过",site.index,site.total)}
+    end
+    local current=entry or site and site.entry
+    local ahead=entry and self:websiteAhead(book,idx,progress.updated_at) or nil
     local writable=self:canWriteFavorite()
     local view
     view=Detail:new{book=book,cover_path=covers:isEnabled() and covers:token(book) or nil,
         downloaded_count=downloaded_count,progress_info=progress_info,favorite_writable=writable,
         progress_strip=self:progressStrip(),
         actions={{key="refresh",text="刷新",icon="refresh",callback=function() self:detail(book,nil,true,{view}) end}},
-        downloaded_keys=downloaded,current_key=entry and entry.chapter_key,
-        on_chapter=function(chapter) self:read(book,{chapter},true) end,
-        read_label=entry and ("继续阅读　"..entry.title) or progress and "继续阅读" or "开始阅读",
+        downloaded_keys=downloaded,current_key=current and current.chapter_key,website_ahead=ahead,
+        on_chapter=function(chapter)
+            if site and chapter.chapter_key==site.entry.chapter_key then return self:continueRemote(book,"unread",chapter) end
+            self:read(book,{chapter},true)
+        end,
+        read_label=current and ("继续阅读　"..(current.title or "")) or progress and "继续阅读" or "开始阅读",
         on_catalog=function() self:catalog(book) end,
-        on_read=function() self:continueLocal(book) end,
-        on_download=function() self:downloadMenu(book,{current_entry=entry}) end,
+        on_read=function()
+            if site then return self:continueRemote(book,"unread",site.entry) end
+            self:continueLocal(book)
+        end,
+        on_download=function() self:downloadMenu(book,{current_entry=current}) end,
         on_favorite=function() self:toggleFavorite(book,view) end,
         on_comments=function() self:comments(book.title,require("esjzone.adapters.esj.routes").detail(book.book_id)) end,
         on_actions=function() self:detailActions(book,view) end,
@@ -1650,7 +1752,7 @@ function Screens:bookCacheInfo(book)
     end
     local mb=string.format("%.2f MiB",total_bytes/(1024*1024))
     local rows={
-        {text="已下载章节",value=tostring(chapters).." 章"},
+        {text="本机保存的章节",value=tostring(chapters).." 章"},
         {text="活跃离线文件",value=tostring(active_count).." 个"},
         {text="已归档旧版本",value=tostring(archived_count).." 个"},
         {text="本地 EPUB 占用",value=mb},
@@ -1706,11 +1808,13 @@ function Screens:favorite(book,desired,detail_view)
         if detail_view then detail_view._favorite_busy=nil end
     end)
 end
-function Screens:downloadedKeys(book_id)
+-- Chapters the reader downloaded. Chapters kept by reading or preloading online are not among them;
+-- with `any` they are (their text needs no second request).
+function Screens:downloadedKeys(book_id,any)
     local store=self.app:accountStore()
     local keys={}
     for _,pub in ipairs(store and store:listPublications(book_id) or {}) do
-        if tostring(pub.book_id)==tostring(book_id) and not pub.archived then
+        if tostring(pub.book_id)==tostring(book_id) and not pub.archived and (any or pub.pinned~=false) then
             for _,entry in ipairs(pub.entries or {}) do keys[entry.chapter_key]=true end
         end
     end
@@ -1724,7 +1828,17 @@ function Screens:catalog(book,opts)
     -- From the reader, the chapter on screen is "current"; an unverifiable position is none
     -- (the saved breakpoint may lag behind the page the reader shows).
     local current
-    if opts.live then current=opts.current_entry else current=self:localProgress(book) end
+    local from_site=false
+    if opts.live then current=opts.current_entry
+    else
+        local progress,progress_error,_
+        current,progress,_,_,progress_error=self:localProgress(book)
+        -- Not read on this device: the website's record.
+        if not progress and not progress_error then
+            local site=self:websitePosition(book)
+            if site then current,from_site=site.entry,true end
+        end
+    end
     local downloaded=self:downloadedKeys(book.book_id)
     local reverse=opts.reverse==true
     local query=opts.query
@@ -1799,9 +1913,15 @@ function Screens:catalog(book,opts)
                     rows[#rows+1]={text=ch.title or "未命名章节",bold=is_cur,mark=is_cur,plain=true,
                         position=position,volume=vid and vol_stats[vid] and vol_stats[vid].title,
                         dim=current_position~=nil and position<current_position,
-                        value=is_cur and "读到这里" or downloaded[ch.chapter_key] and "已下载"
+                        value=is_cur and (from_site and "网站读到这里" or "读到这里") or downloaded[ch.chapter_key] and "已下载"
                             or ch.kind=="external" and "站外" or nil,
-                        callback=ch.kind=="chapter" and function() self:read(book,{ch},true) end
+                        callback=ch.kind=="chapter" and function()
+                            -- The website's record may have moved on since it was saved: ask again.
+                            if is_cur and from_site and self.continueRemote then
+                                return self:continueRemote(book,"unread",ch)
+                            end
+                            self:read(book,{ch},true)
+                        end
                             or function() self:info("此章节为站外来源，无法在插件内直接阅读或下载。") end}
                     if is_cur then current_row_index=#rows end
                 end
@@ -1905,7 +2025,7 @@ end
 -- dropped as "complete"), and packaging mode; enqueues immediately without blocking UI.
 function Screens:confirmDownload(book,raw_entries,options)
     options=options or {}
-    local downloaded=self:downloadedKeys(book.book_id)
+    local downloaded=self:downloadedKeys(book.book_id,true)
     local supported,external,already,to_fetch={},{},0,0
     for _,entry in ipairs(raw_entries or {}) do
         if entry.kind~="volume" then
@@ -1939,7 +2059,7 @@ function Screens:confirmDownload(book,raw_entries,options)
         or (#supported==1 and "单章离线" or "选章合包")
     local lines={
         (options.label or "确认后台下载").."（"..mode_label.."）",
-        string.format("站内可下载：%d 章（已下载复用 %d 章，需联网 %d 章）",#supported,already,to_fetch),
+        string.format("站内可下载：%d 章（本机已有 %d 章，需联网 %d 章）",#supported,already,to_fetch),
     }
     if #external>0 then
         if downgraded then
@@ -2231,16 +2351,19 @@ end
 function Screens:pickDownloads(books,on_confirm)
     local groups,selected,expanded={},{},{}
     for _,book in ipairs(books) do
-        local chapters,seen={},{}
+        local chapters,seen,downloaded={},{},{}
         for _,pub in ipairs(book.publications or {}) do
             for _,entry in ipairs(pub.entries or {}) do
+                if pub.pinned~=false then downloaded[entry.chapter_key]=true end
                 if not seen[entry.chapter_key] then chapters[#chapters+1]=entry; seen[entry.chapter_key]=true end
             end
         end
         table.sort(chapters,function(a,b)
             return (tonumber(a.chapter_key:match("(%d+)%.html$")) or 0)<(tonumber(b.chapter_key:match("(%d+)%.html$")) or 0)
         end)
-        groups[#groups+1]={book=book,chapters=chapters}; selected[tostring(book.book_id)]={}
+        local kept=0
+        for _,chapter in ipairs(chapters) do if not downloaded[chapter.chapter_key] then kept=kept+1 end end
+        groups[#groups+1]={book=book,chapters=chapters,downloaded=downloaded,kept=kept}; selected[tostring(book.book_id)]={}
     end
     local view,update
     -- Selection changes repaint the list viewport and the chrome in place (no shell rebuild).
@@ -2256,7 +2379,8 @@ function Screens:pickDownloads(books,on_confirm)
             local choices,n=selected[id],0
             for _,chapter in ipairs(group.chapters) do if choices[chapter.chapter_key] then n=n+1 end end
             total=total+#group.chapters; count=count+n
-            rows[#rows+1]={text=group.book.title,subtitle="已选 "..n.." / "..#group.chapters.." 章",
+            rows[#rows+1]={text=group.book.title,subtitle="已选 "..n.." / "..#group.chapters.." 章"
+                    ..(group.kept>0 and "，其中自动保存的 "..group.kept.." 章" or ""),
                 check=n==#group.chapters and n>0 or n>0 and "partial" or false,expanded=expanded[id],
                 callback=function()
                     for _,chapter in ipairs(group.chapters) do choices[chapter.chapter_key]=n~=#group.chapters or nil end
@@ -2267,6 +2391,7 @@ function Screens:pickDownloads(books,on_confirm)
                 for _,chapter in ipairs(group.chapters) do
                     local key=chapter.chapter_key
                     rows[#rows+1]={text=chapter.title or key,check=choices[key]==true,indent=true,
+                        value=not group.downloaded[key] and "自动保存" or nil,
                         callback=function() choices[key]=not choices[key] or nil; apply() end}
                 end
             end
@@ -2282,7 +2407,7 @@ function Screens:pickDownloads(books,on_confirm)
             if count>0 then on_confirm(require("esjzone.domain.util").copy(selected),count,view) end
         end}
     end
-    view=require("esjzone.ui.rows"):new{title="管理已下载",back=true,rows={},footer={text="请选择章节"}}
+    view=require("esjzone.ui.rows"):new{title="管理本机章节",back=true,rows={},footer={text="请选择章节"}}
     update(); view:refresh(); self:showWindow(view)
     return view
 end

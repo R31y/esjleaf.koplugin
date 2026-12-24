@@ -687,16 +687,28 @@ function ESJ:bindScreens()
             local id=tostring(pub.book_id)
             local book=by_id[id]
             if not book then
-                book={book_id=id,title=pub.book_title or (#(pub.entries or {})==1 and pub.title and pub.title:match("^(.-) · ")) or pub.title or id,
+                book={book_id=id,downloaded=0,title=pub.book_title or (#(pub.entries or {})==1 and pub.title and pub.title:match("^(.-) · ")) or pub.title or id,
                     author=pub.author,publications={},chapters=0,seen={}}
                 by_id[id]=book; books[#books+1]=book
             end
             book.publications[#book.publications+1]=pub
             for _,entry in ipairs(pub.entries or {}) do
-                if not book.seen[entry.chapter_key] then book.seen[entry.chapter_key]=true; book.chapters=book.chapters+1 end
+                if not book.seen[entry.chapter_key] then book.seen[entry.chapter_key]=0; book.chapters=book.chapters+1 end
+                if pub.pinned and book.seen[entry.chapter_key]==0 then book.seen[entry.chapter_key]=1; book.downloaded=book.downloaded+1 end
             end
         end
-        for _,book in ipairs(books) do book.meta="已下载 "..book.chapters.." 章"; book.seen=nil end
+        -- Books the reader downloaded first; then those that only hold chapters kept by reading online.
+        local kept={}
+        for i=#books,1,-1 do
+            local book=books[i]
+            book.seen=nil
+            if book.downloaded>0 then book.meta="已下载 "..book.downloaded.." 章"
+            else
+                book.meta="自动保存 "..book.chapters.." 章"
+                table.insert(kept,1,table.remove(books,i))
+            end
+        end
+        for _,book in ipairs(kept) do books[#books+1]=book end
         screens:libraryView{tab="local",books=books,anchor=anchor,
             on_refresh=function(v) screens:localLibrary((v:visibleBooks()[1] or {}).book_id) end,
             empty_title="还没有下载小说",empty_text="在作品详情中下载章节，即可在这里离线阅读。",
@@ -722,7 +734,7 @@ function ESJ:bindScreens()
             end
         end
         table.sort(items,function(x,y) return x.key<y.key end)
-        screens:menu(book.title,items,{caption="已下载 "..#items.." 章"})
+        screens:menu(book.title,items,{caption="本机有 "..#items.." 章"})
     end
     screens.manageDownloads=function(_,books)
         local services,e=self:services(); if not services then return screens:error(e) end
@@ -754,6 +766,7 @@ function ESJ:bindScreens()
         end
         return false
     end
+    screens.isOffline=function() return is_offline() end
     local function count(map) local n=0; for _ in pairs(map or {}) do n=n+1 end; return n end
     local function guarded(services,fn)
         return function()
@@ -964,18 +977,27 @@ function ESJ:bindScreens()
         screens:showWindow(view)
         return view
     end
-    -- only_ahead: offered because the website seemed further; it may have moved back since.
-    screens.continueRemote=function(_,book,only_ahead)
+    -- mode: see Screens:mayFollowWebsite. saved: the chapter of the last known website record, used
+    -- without a connection when it is on this device.
+    screens.continueRemote=function(_,book,mode,saved)
         screens:task(function()
             local sync,e=self:syncService(); if not sync then return screens:error(e) end
             local remote,re=self.app:run("加载中…",function() return sync:remoteHistory(book.book_id) end)
-            if not remote then return screens:error(re) end
+            if not remote then
+                if saved and re and (re.code=="NETWORK_OFFLINE" or re.code=="TIMEOUT")
+                    and screens:downloadedKeys(book.book_id,true)[saved.chapter_key]
+                    and screens:mayFollowWebsite(book,saved,mode) then
+                    return screens:read(book,{saved},false)
+                end
+                return screens:error(re)
+            end
             local target=remote.chapter_key or remote.source_url
             if not target then return screens:error{code="REMOTE_UNKNOWN",message="网站没有这本书的阅读记录"} end
             for _,entry in ipairs(book.entries or {}) do
                 if entry.chapter_key==target or entry.source_url==target then
-                    if only_ahead and not screens:isAheadOfLocal(book,entry) then
-                        return screens:info("网站进度现在是「"..(entry.title or "未命名章节").."」，无法确认比本机更靠后。已保留本机进度。")
+                    if not screens:mayFollowWebsite(book,entry,mode) then
+                        return screens:info("网站进度现在是「"..(entry.title or "未命名章节").."」，"
+                            ..(mode=="ahead" and "无法确认比本机更靠后" or "但本机已有这本书的进度，或暂时读不到").."。已保留本机进度。")
                     end
                     local ok,ae=sync:acceptRemote(tostring(book.book_id),remote)
                     if not ok then return screens:error(ae) end
@@ -984,6 +1006,14 @@ function ESJ:bindScreens()
             end
             screens:error{code="NOT_FOUND",message="章节已不存在"}
         end)
+    end
+    -- Chapter the website has on record now. Its list may be bounded: a book missing from it is unknown,
+    -- not unread.
+    screens.websiteChapter=function(_,book_id)
+        local sync,e=self:syncService(); if not sync then return nil,e end
+        local remote,re=self.app:run("加载中…",function() return sync:remoteHistory(tostring(book_id)) end)
+        if remote and remote.chapter_key then return remote.chapter_key end
+        return nil,re or {code="REMOTE_UNKNOWN",message="网站没有这本书的阅读记录"}
     end
     screens.syncStatus=function(_,book)
         screens:task(function()
