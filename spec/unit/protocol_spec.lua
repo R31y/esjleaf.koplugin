@@ -1,12 +1,12 @@
 return function(t)
-    local Routes=require("esjzone.adapters.esj.routes")
-    local Jar=require("esjzone.infra.cookiejar")
-    local Http=require("esjzone.infra.http")
-    local Client=require("esjzone.adapters.esj.client")
-    local Parser=require("esjzone.adapters.esj.parsers.pages")
-    local Sync=require("esjzone.services.sync")
+    local Routes=require("esjleaf.adapters.esj.routes")
+    local Jar=require("esjleaf.infra.cookiejar")
+    local Http=require("esjleaf.infra.http")
+    local Client=require("esjleaf.adapters.esj.client")
+    local Parser=require("esjleaf.adapters.esj.parsers.pages")
+    local Sync=require("esjleaf.services.sync")
     t.test("Account hashing matches SHA256 vectors",function()
-        local hash=require("esjzone.adapters.esj.sha256")
+        local hash=require("esjleaf.adapters.esj.sha256")
         t.eq(hash(""),"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
         t.eq(hash("abc"),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     end)
@@ -133,7 +133,7 @@ return function(t)
         t.ok(client:logout()); t.eq(#client.http.jar:snapshot(),0); t.eq(client.account,nil)
     end)
     t.test("DataSource session login normalizes remember to a strict boolean",function()
-        local EsjDataSource=require("esjzone.adapters.esj.data_source")
+        local EsjDataSource=require("esjleaf.adapters.esj.data_source")
         for _,case in ipairs({{opts={remember=true},want=true},{opts={remember=false},want=false},{opts=true,want=true},{opts=nil,want=false}}) do
             local login_body
             local http=Http.new{transport=function(o)
@@ -384,7 +384,7 @@ return function(t)
     local comments_page='<html><a href="/my/logout">登出</a><form class="row commentEditor"><input name="data" value="forum"/></form>'
         ..'<div class="comment" id="comment-1"><div class="comment-title">讀者</div><div class="comment-text">好看</div></div></html>'
     t.test("An ended session is renewed once and the comments load, whatever visitor page the site sends",function()
-        local App=require("esjzone.services.application")
+        local App=require("esjleaf.services.application")
         for _,body in ipairs({visitor:format('<form class="login-box"></form>'),visitor:format('<h1>論壇</h1>'),
             -- A public book page in its visitor version parses, but is not the reader's own.
             visitor:format('<form class="row commentEditor"></form>')}) do
@@ -433,7 +433,7 @@ return function(t)
         local http=Http.new{use_http11=true,clock=function() return 100 end,
             on_wait=function(_,_,_,deadline) waited=waited+deadline-100; return true end}
         http.last_request=1e9
-        local Http11=require("esjzone.infra.http11"); local request=Http11.request
+        local Http11=require("esjleaf.infra.http11"); local request=Http11.request
         Http11.request=function() return {status=200,body="",headers={}} end
         local ok,e=pcall(function()
             http:request{path="/"}; t.eq(waited,0)
@@ -443,7 +443,7 @@ return function(t)
         assert(ok,e)
     end)
     t.test("A rejected automatic renewal reports AUTH_REQUIRED, not a cancellation",function()
-        local App=require("esjzone.services.application")
+        local App=require("esjleaf.services.application")
         local logins=0
         local http=Http.new{transport=function(o)
             if o.url:match("/inc/mem_login.php$") then logins=logins+1; return {status=200,body='{"status":400}',headers={}} end

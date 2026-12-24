@@ -283,12 +283,12 @@ def tls_probe(args):
         script.write_text('''require("setupkoenv")
 package.path=os.getenv("ESJ_SOURCE_DIR").."/?.lua;"..package.path
 G_reader_settings=require("luasettings"):open(os.getenv("ESJ_TLS_TEMP").."/settings.lua")
-local Http=require("esjzone.infra.http")
+local Http=require("esjleaf.infra.http")
 local http=Http.new{}
 local positive,pe=http:request{path="/my/login",anonymous=true}
 local negative,ne=http:_send{url="https://wrong.host.badssl.com/",method="GET",headers={Connection="close"}}
 local verified=positive and positive.status==200 and not negative and ne and ne.code=="TLS_VERIFY_FAILED"
-print("ESJ_TLS_RESULT="..require("esjzone.infra.codec").encode({
+print("ESJ_TLS_RESULT="..require("esjleaf.infra.codec").encode({
  tls=verified and "PASS" or "BLOCKED",origin="https://www.esjzone.cc",positive_status=positive and positive.status or nil,
  positive_error=pe and pe.code or nil,negative_error=ne and ne.code or nil,negative_response_received=negative~=nil,
  verify="peer",hostname="DNS_SAN_checked",protocol="TLS1.2",credentials_sent=false,device="PC KOReader Emulator stack; not Kindle"}))
@@ -310,7 +310,7 @@ package.path=os.getenv("ESJ_SOURCE_DIR").."/?.lua;"..package.path
 G_reader_settings=require("luasettings"):open(os.getenv("ESJ_PROBE_TEMP").."/settings.lua")
 local origin=os.getenv("ESJ_PROBE_ORIGIN")
 local test_mode=origin~="https://www.esjzone.cc"
-local Http=require("esjzone.infra.http")
+local Http=require("esjleaf.infra.http")
 local http=Http.new{origin=origin,test_mode=test_mode,keep_alive=true,allow_gzip=true,min_interval=test_mode and 0 or 1.05}
 local requests={}
 for i,path in ipairs({"/my/login","/my/login","/"}) do
@@ -330,7 +330,7 @@ for i,r in ipairs(requests) do
 end
 local gzip_seen=false
 for _,r in ipairs(requests) do if r.compressed then gzip_seen=true end end
-print("ESJ_TRANSPORT_RESULT="..require("esjzone.infra.codec").encode({
+print("ESJ_TRANSPORT_RESULT="..require("esjleaf.infra.codec").encode({
  transport=ok and "PASS" or "BLOCKED",keep_alive_reuse=ok,compression_negotiated=gzip_seen,
  requests=requests,credentials_sent=false,device="PC KOReader Emulator stack; not Kindle"}))
 '''

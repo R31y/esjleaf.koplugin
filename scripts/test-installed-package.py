@@ -26,14 +26,14 @@ def run(archive):
         for entry in entries:
             name = entry.filename
             parts = PurePosixPath(name).parts
-            if (not name.startswith("esjzone.koplugin/") or "\\" in name or ":" in name
+            if (not name.startswith("esjleaf.koplugin/") or "\\" in name or ":" in name
                     or any(part in (".", "..") for part in parts)
                     or stat.S_ISLNK(entry.external_attr >> 16)):
                 raise ValueError("unsafe package entry")
         if zipped.testzip():
             raise ValueError("package CRC failed")
         zipped.extractall(profile / "plugins")
-    installed = profile / "plugins/esjzone.koplugin"
+    installed = profile / "plugins/esjleaf.koplugin"
     runtime = Path(os.environ["KOREADER_DIR"]).resolve()
     if (runtime / "git-rev").read_text().strip() != "v2026.07.1":
         raise ValueError("unsupported runtime")

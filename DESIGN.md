@@ -14,7 +14,7 @@
 
 ## 持久化与恢复
 
-数据在 `<data>/esjzone/`，存于 KOReader 自带的 SQLite：全局状态（偏好、封面地址、更新标记、未登录时的缓存与搜索）在 `esjreader.sqlite3`，每个账号的章节、位置、任务与 outbox 在 `accounts/<account-key>/account.sqlite3`，EPUB 等文件放在同一账号目录。单写者封装 `infra/db.lua` 校验库标识与 schema（版本从 1 起算，未知版本拒绝打开），每个账号库记录并核对所属账号。日志模式沿用 KOReader 的 `Device:canUseWAL()`：Paperwhite 7、Scribe 等当前机型用 WAL（读不被写阻塞），只有内核不支持 `/mnt/us` mmap 的 Kindle 2/DX 退回 TRUNCATE；两种模式都 synchronous=FULL。写锁等待 1.5 秒，超时返回可重试的 `STORAGE_BUSY`。读取失败一律不当作“没有数据”写回。插件任务在 fork 子进程中运行，每个进程各自打开连接，绝不复用继承来的连接。
+数据在 `<data>/esjleaf/`，存于 KOReader 自带的 SQLite：全局状态（偏好、封面地址、更新标记、未登录时的缓存与搜索）在 `esjleaf.sqlite3`，每个账号的章节、位置、任务与 outbox 在 `accounts/<account-key>/account.sqlite3`，EPUB 等文件放在同一账号目录。单写者封装 `infra/db.lua` 校验库标识与 schema（版本从 1 起算，未知版本拒绝打开），每个账号库记录并核对所属账号。日志模式沿用 KOReader 的 `Device:canUseWAL()`：Paperwhite 7、Scribe 等当前机型用 WAL（读不被写阻塞），只有内核不支持 `/mnt/us` mmap 的 Kindle 2/DX 退回 TRUNCATE；两种模式都 synchronous=FULL。写锁等待 1.5 秒，超时返回可重试的 `STORAGE_BUSY`。读取失败一律不当作“没有数据”写回。插件任务在 fork 子进程中运行，每个进程各自打开连接，绝不复用继承来的连接。
 
 登录会话与记住的密码不进 SQLite（删除的行会残留在空闲页），仍是独立的严格 JSON 文件：同目录临时文件 flush/close→旧快照备份→原子改名，用 ffi/util.fsyncOpenedFile 与 fsyncDirectory 落盘，登出时删除全部副本。最终仍须在 Kindle 文件系统验证断电/磁盘满。单条记录预算 4 MiB，超限报错。普通缓存清理不可删除进度/outbox/用户 .sdr。
 
@@ -77,3 +77,5 @@ HTML、资源 URL、导入文件、ZIP 路径均不可信。正文去脚本/表�
 2026-12-24：详情页与长按面板。位置的来源依次是本机进度、网站记录；本机进度读取失败按「未知」处理，不用网站记录代替。网站记录取自已保存的列表，只用于显示，真正跳转前重新查询，且只在本机没有进度或网站更靠后时才接受。知道位置时详情页先列「还没读的」章节，否则列最新章节。长按书籍打开底部面板；「看新章节」从本机与网站中较靠后的位置往后开，位置无法确认时停在详情页。「已下载」只计用户下载的章节，阅读与预加载留下的章节标为「自动保存」，再次下载时直接复用。
 
 2026-12-24：搜索页。输入框在页面顶部，打开即弹出键盘；键盘上方依次是匹配的书架作品（只查已保存的收藏与记录首页，不联网）、最近搜过、看过的书里常见的标签（取最近 20 本详情缓存）。搜索成功后才关闭搜索页，失败时保留文字。键盘显示期间页面设 `is_always_active` 以接收键盘外的点按，键盘以任何方式关闭时清除。读取文字前先结束输入法组合。搜索页与结果页只属于打开时的账号，切换账号后关闭，不为新账号执行操作。
+
+2026-12-24：插件由 ESJReader 改名为 ESJLeaf。插件文件夹、插件名、Lua 模块、数据目录、全局库文件与手势动作的前缀统一为 `esjleaf`；此前的条目保留当时的名称。`esjzone.cc`、`urn:esjzone` 与请求的 User-Agent 指网站或沿用原值，未改。

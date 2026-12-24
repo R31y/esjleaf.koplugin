@@ -5,7 +5,7 @@ return function(t)
         for _,name in ipairs(names) do saved[name]=package.loaded[name]; package.loaded[name]={} end
         package.loaded[names[1]].scheduleIn=function(_,_,callback) timers[#timers+1]=callback end
         local ok,e=pcall(function()
-            local Screens=assert(loadfile("esjzone/ui/screens.lua"))()
+            local Screens=assert(loadfile("esjleaf/ui/screens.lua"))()
             local account={account_key="a"}
             local data={items={{book_id="1"}},fetched_at=os.time()-11*3600}
             local requests,renders,errors=0,0,0

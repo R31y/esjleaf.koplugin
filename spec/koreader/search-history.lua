@@ -12,13 +12,13 @@ require("ui/bidi").setup("zh_CN")
 local UIManager=require("ui/uimanager")
 local Event=require("ui/event")
 local Geom=require("ui/geometry")
-local App=require("esjzone.services.application")
+local App=require("esjleaf.services.application")
 local store=App.accountStoreFor(evidence,"acct-alpha")
 local other=App.accountStoreFor(evidence,"acct-beta")
 local active=store
 local app={store=App.globalStore(evidence)}
 function app:accountStore() return active end
-local screens=require("esjzone.ui.screens").new{app=app}
+local screens=require("esjleaf.ui.screens").new{app=app}
 local searched={}
 function screens:task() searched[#searched+1]=true end
 local view

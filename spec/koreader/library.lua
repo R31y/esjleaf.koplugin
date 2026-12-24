@@ -13,8 +13,8 @@ require("document/canvascontext"):init(Device)
 require("ui/bidi").setup("zh_CN")
 local UIManager = require("ui/uimanager")
 local Geom = require("ui/geometry")
-local Library = require("esjzone.ui.library")
-local Detail = require("esjzone.ui.book_detail")
+local Library = require("esjleaf.ui.library")
+local Detail = require("esjleaf.ui.book_detail")
 local books, selected, load_batches, load_views = {}, {}, {}, {}
 local replacement_paths={}
 local cover_dir=evidence.."/covers"
@@ -32,7 +32,7 @@ local broken_cover=assert(io.open(cover_dir.."/broken.png","wb"))
 broken_cover:write("invalid image fixture"); broken_cover:close()
 -- Cover slots render through the registered loader (production: SQLite ZSTD blobs). Here the
 -- fixture tokens are PNG paths; renderImageFile is looked up per call so decodes can be counted.
-require("esjzone.ui.kit").setCoverLoader(function(path)
+require("esjleaf.ui.kit").setCoverLoader(function(path)
     local ok, bb = pcall(function() return require("ui/renderimage"):renderImageFile(path, false) end)
     return ok and bb or nil
 end)
@@ -185,8 +185,8 @@ local function test_details()
     end)
 end
 function test_feed()
-    local Feed = require("esjzone.ui.feed")
-    local Rows = require("esjzone.ui.rows")
+    local Feed = require("esjleaf.ui.feed")
+    local Rows = require("esjleaf.ui.rows")
     local picked = {}
     local feed = Feed:new{title="首页", caption="合成区块 · 未连接真实网站", nav={active="discover", items={
             {key="shelf", text="书架", callback=function() end}, {key="discover", text="首页", callback=function() end},
@@ -217,7 +217,7 @@ function test_feed()
             for _, cell in ipairs(feed.cells) do verify_inside(cell) end
             feed:close()
             local rows = Rows:new{title="我的", card=function(w)
-                    return require("esjzone.ui.kit").text("合成用户", {size=26, bold=true, width=w}) end,
+                    return require("esjleaf.ui.kit").text("合成用户", {size=26, bold=true, width=w}) end,
                 rows={{section=true,text="阅读"},{text="本机阅读记录",subtitle="精确断点",callback=function() end},
                     {text="封面",value="显示",callback=function() end},{text="只读说明"}}}
             UIManager:show(rows)

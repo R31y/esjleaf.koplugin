@@ -20,17 +20,20 @@ if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or $actual -ne $expected) { throw '
 $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
 try {
     foreach ($entry in $archive.Entries) {
-        if ($entry.FullName -notmatch '^esjzone\.koplugin/' -or $entry.FullName -match '(^|/)(\.\.|\.)(/|$)' -or $entry.FullName.Contains('\') -or $entry.FullName.Contains(':')) { throw 'Unsafe ZIP path' }
+        if ($entry.FullName -notmatch '^esjleaf\.koplugin/' -or $entry.FullName -match '(^|/)(\.\.|\.)(/|$)' -or $entry.FullName.Contains('\') -or $entry.FullName.Contains(':')) { throw 'Unsafe ZIP path' }
         if (($entry.ExternalAttributes -shr 16 -band 0xF000) -eq 0xA000) { throw 'ZIP symlink forbidden' }
     }
-    if (!$archive.GetEntry('esjzone.koplugin/main.lua') -or !$archive.GetEntry('esjzone.koplugin/_meta.lua')) { throw 'Invalid plugin package' }
+    if (!$archive.GetEntry('esjleaf.koplugin/main.lua') -or !$archive.GetEntry('esjleaf.koplugin/_meta.lua')) { throw 'Invalid plugin package' }
 } finally { $archive.Dispose() }
 $pluginsRoot = Join-Path $koreaderRoot 'plugins'
-$destination = Join-Path $pluginsRoot 'esjzone.koplugin'
+$destination = Join-Path $pluginsRoot 'esjleaf.koplugin'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$staging = Join-Path $pluginsRoot ('esjzone-stage-' + $stamp)
-$backup = Join-Path $pluginsRoot ('esjzone.backup-' + $stamp)
-foreach ($candidate in @($destination, $staging, $backup)) {
+$staging = Join-Path $pluginsRoot ('esjleaf-stage-' + $stamp)
+$backup = Join-Path $pluginsRoot ('esjleaf.backup-' + $stamp)
+# Up to 1.0.0 the plugin was called ESJReader and lived in another folder; KOReader would load both.
+$former = Join-Path $pluginsRoot 'esjzone.koplugin'
+$formerBackup = Join-Path $pluginsRoot ('esjzone.backup-' + $stamp)
+foreach ($candidate in @($destination, $staging, $backup, $former, $formerBackup)) {
     $absolute = [IO.Path]::GetFullPath($candidate)
     $allowed = [IO.Path]::GetFullPath($pluginsRoot).TrimEnd('\') + '\'
     if (!$absolute.StartsWith($allowed, [StringComparison]::OrdinalIgnoreCase)) { throw 'Resolved deployment path escaped Kindle plugins directory' }
@@ -38,7 +41,7 @@ foreach ($candidate in @($destination, $staging, $backup)) {
 if (!$PSCmdlet.ShouldProcess($destination, 'Install validated ESJ plugin; KOReader must be exited')) { return }
 New-Item -ItemType Directory -Path $staging | Out-Null
 [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $staging)
-$stagedPlugin = Join-Path $staging 'esjzone.koplugin'
+$stagedPlugin = Join-Path $staging 'esjleaf.koplugin'
 if (Test-Path -LiteralPath $destination) {
     if (!(Test-Path -LiteralPath (Join-Path $destination '_meta.lua'))) { throw 'Refusing to replace unrecognized existing plugin directory' }
     Move-Item -LiteralPath $destination -Destination $backup
@@ -48,6 +51,10 @@ try {
 } catch {
     if ((Test-Path -LiteralPath $backup) -and !(Test-Path -LiteralPath $destination)) { Move-Item -LiteralPath $backup -Destination $destination }
     throw
+}
+if (Test-Path -LiteralPath (Join-Path $former '_meta.lua')) {
+    Move-Item -LiteralPath $former -Destination $formerBackup
+    Write-Output ('Former ESJReader plugin moved to: ' + $formerBackup)
 }
 Write-Output ('Installed: ' + $destination)
 if (Test-Path -LiteralPath $backup) { Write-Output ('Rollback: exit KOReader, move installed plugin aside, restore ' + $backup) }

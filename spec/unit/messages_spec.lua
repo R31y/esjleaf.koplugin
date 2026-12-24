@@ -1,6 +1,6 @@
 return function(t)
-    local Messages = require("esjzone.ui.messages")
-    local Tokens = require("esjzone.ui.tokens")
+    local Messages = require("esjleaf.ui.messages")
+    local Tokens = require("esjleaf.ui.tokens")
 
     t.test("Error codes map to Simplified Chinese; raw protocol text never reaches the screen", function()
         t.eq(Messages.text({code = "TIMEOUT", message = "socket timeout after 30s"}), "连接超时，请检查网络后重试")

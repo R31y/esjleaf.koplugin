@@ -1,8 +1,8 @@
 -- In-memory stand-in for an account SqlStore in plain-LuaJIT unit tests (no SQLite there).
 -- It mirrors AccountDB's typed methods, their column sets and their atomic semantics. Like the
 -- real store, it has no generic keyed records.
-local Util = require("esjzone.domain.util")
-local Rendition = require("esjzone.domain.rendition")
+local Util = require("esjleaf.domain.util")
+local Rendition = require("esjleaf.domain.rendition")
 
 local PROGRESS_FIELDS = {"book_id", "chapter_key", "content_revision", "rend_id", "publication_revision", "xpointer",
     "paragraph_digest", "chapter_fraction", "spine_index", "source_url", "local_seq", "updated_at"}
@@ -173,7 +173,7 @@ end
 
 -- Publications: one record per EPUB file, newest first
 local ENTRY_FIELDS = {"spine_index", "chapter_key", "title", "source_url", "href", "content_revision"}
-local Hash = require("esjzone.infra.hash")
+local Hash = require("esjleaf.infra.hash")
 local function short_id(value) return Hash.sha256(value):sub(1, 32) end
 local function pub_identity(record)
     local kind = record.kind or "custom_selection"

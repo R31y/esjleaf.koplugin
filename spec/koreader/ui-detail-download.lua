@@ -23,17 +23,17 @@ local Geom = require("ui/geometry")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local TrapWidget = require("ui/widget/trapwidget")
 local socket = require("socket")
-local K = require("esjzone.ui.kit")
-local Library = require("esjzone.ui.library")
-local Screens = require("esjzone.ui.screens")
-local App = require("esjzone.services.application")
-local Client = require("esjzone.adapters.esj.client")
-local Http = require("esjzone.infra.http")
-local Reading = require("esjzone.services.reading")
-local Download = require("esjzone.services.download")
-local DownloadQueue = require("esjzone.services.download_queue")
-local Bus = require("esjzone.worker.bus")
-local Epub = require("esjzone.infra.epub")
+local K = require("esjleaf.ui.kit")
+local Library = require("esjleaf.ui.library")
+local Screens = require("esjleaf.ui.screens")
+local App = require("esjleaf.services.application")
+local Client = require("esjleaf.adapters.esj.client")
+local Http = require("esjleaf.infra.http")
+local Reading = require("esjleaf.services.reading")
+local Download = require("esjleaf.services.download")
+local DownloadQueue = require("esjleaf.services.download_queue")
+local Bus = require("esjleaf.worker.bus")
+local Epub = require("esjleaf.infra.epub")
 
 local W, H = Device.screen:getWidth(), Device.screen:getHeight()
 local function paint() UIManager:forceRePaint() end
@@ -160,7 +160,7 @@ do
     assert(opened and opened[1] == book and opened[2] == newest[1].entry.chapter_key and opened[3] == true,
         "a newest chapter did not open")
     -- At every height: the lower part fits, and chapters are shown only beside three summary lines.
-    local probe = require("esjzone.ui.book_detail"):new{book = book, on_chapter = function() end,
+    local probe = require("esjleaf.ui.book_detail"):new{book = book, on_chapter = function() end,
         on_catalog = function() end, on_summary = function() end}
     local seen = {}
     for logical = 80, 520, 10 do
@@ -515,7 +515,7 @@ end
 do
     local PluginLoader = require("pluginloader")
     local esj_plugin
-    for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjzone" then esj_plugin = item end end
+    for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjleaf" then esj_plugin = item end end
     local ok_p, host = PluginLoader:createPluginInstance(assert(esj_plugin), {ui = {menu = {registerToMainMenu = function() end}}})
     assert(ok_p, host)
     host.app.client.account = {account_key = "acct-stale-job", auth_state = "AUTHENTICATED"}

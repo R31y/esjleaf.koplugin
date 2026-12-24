@@ -6,9 +6,9 @@ local origin=assert(os.getenv("ESJ_TEST_ORIGIN"))
 assert(origin:match("^http://127%.0%.0%.1:%d+$"),"loopback mock origin required")
 package.path=root.."/?.lua;"..package.path
 G_reader_settings=require("luasettings"):open(assert(os.getenv("ESJ_EVIDENCE_DIR")).."/settings.protocol.lua")
-local Http=require("esjzone.infra.http")
-local Client=require("esjzone.adapters.esj.client")
-local Codec=require("esjzone.infra.codec")
+local Http=require("esjleaf.infra.http")
+local Client=require("esjleaf.adapters.esj.client")
+local Codec=require("esjleaf.infra.codec")
 local http=Http.new{origin=origin,test_mode=true,min_interval=0.01}
 local client=Client.new{http=http}
 local account,e=client:login("fake@example.invalid","mock-password",false)

@@ -1,4 +1,4 @@
-# ESJReader
+# ESJLeaf
 
 在 Kindle 的 KOReader 中浏览、下载和阅读 ESJ Zone 轻小说。为墨水屏设计：翻页只重绘需要变化的区域，网络与封面解码在一个常驻后台进程中完成，阅读时不会被下载或弹窗打断。
 
@@ -12,22 +12,20 @@
 - 更新已下载的卷时，带标注的旧版本会保留，标注不会丢失。
 - 阅读位置保存在本机，并可同步到网站的观看记录；「我的 → 阅读进度同步」可以用本机进度覆盖网站（会先告诉你涉及几本书）。
 - 评论默认最新在前，生僻汉字正常显示；回复与草稿保留。
-- 阅读器菜单的 ESJReader 子菜单提供目录、上/下一章、下载、本章评论、返回详情与返回书架；这些动作也可以绑定到 KOReader 的手势或按键。
+- 阅读器菜单的 ESJLeaf 子菜单提供目录、上/下一章、下载、本章评论、返回详情与返回书架；这些动作也可以绑定到 KOReader 的手势或按键。
 - 「我的 → 存储与缓存」分项显示封面缓存、浏览缓存、离线下载与在线预加载的占用，可清理缓存；清理不会删除阅读进度、下载或标注。
 
 ## 安装
 
 设备需已安装 KOReader。本项目使用 KOReader v2026.07.1 开发与测试。
 
-1. 从 [Releases](https://github.com/R31y/esjreader/releases/latest) 下载 **ESJReader-1.1.0.zip**。
-2. 退出 KOReader，解压安装包，将 `esjzone.koplugin` 文件夹复制到 `koreader/plugins/`。
-3. 确认文件路径为 `koreader/plugins/esjzone.koplugin/main.lua`，然后重启 KOReader。
-4. 在工具菜单打开 **ESJReader**，登录 ESJ Zone 账号后即可使用。
+1. 从 [Releases](https://github.com/R31y/esjleaf.koplugin/releases/latest) 下载 **ESJLeaf-1.1.0.zip**。
+2. 退出 KOReader，解压安装包，将 `esjleaf.koplugin` 文件夹复制到 `koreader/plugins/`。
+3. 确认文件路径为 `koreader/plugins/esjleaf.koplugin/main.lua`，然后重启 KOReader。
+4. 在工具菜单打开 **ESJLeaf**，登录 ESJ Zone 账号后即可使用。
 
 Windows 上也可以用 `scripts/deploy-kindle.ps1` 安装：它校验安装包的 SHA256，并把旧插件保留为备份目录以便回滚。详见 [docs/install.md](docs/install.md)。
 
 ## 数据
 
-数据保存在 KOReader 数据目录下的 `esjzone/`：全局库 `esjreader.sqlite3`，每个账号一个 `accounts/<账号键>/account.sqlite3`，下载的 EPUB 放在账号目录中。替换插件不会删除这些数据。
-
-从 1.0.0 升级时，1.0.0 的下载与阅读记录不会迁移，需要重新下载；KOReader 自己保存的标注不受影响。
+数据保存在 KOReader 数据目录下的 `esjleaf/`：全局库 `esjleaf.sqlite3`，每个账号一个 `accounts/<账号键>/account.sqlite3`，下载的 EPUB 放在账号目录中。替换插件不会删除这些数据。

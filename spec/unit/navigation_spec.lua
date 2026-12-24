@@ -1,7 +1,7 @@
 return function(t)
     local function with_plugin(fn)
-        local names={"ui/widget/container/widgetcontainer","ui/uimanager","datastorage","esjzone.services.application",
-            "esjzone.adapters.esj.client","esjzone.infra.http","esjzone.koreader.worker","esjzone.ui.screens"}
+        local names={"ui/widget/container/widgetcontainer","ui/uimanager","datastorage","esjleaf.services.application",
+            "esjleaf.adapters.esj.client","esjleaf.infra.http","esjleaf.koreader.worker","esjleaf.ui.screens"}
         local old,timers={},{}
         for _,name in ipairs(names) do old[name]=package.loaded[name] end
         package.loaded[names[1]]={extend=function(_,value) return value end,new=function(_,value) return value end}

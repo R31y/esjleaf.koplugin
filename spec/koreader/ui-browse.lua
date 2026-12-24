@@ -16,10 +16,10 @@ require("ui/bidi").setup("zh_CN")
 local UIManager = require("ui/uimanager")
 local Event = require("ui/event")
 local Geom = require("ui/geometry")
-local K = require("esjzone.ui.kit")
-local Library = require("esjzone.ui.library")
-local Screens = require("esjzone.ui.screens")
-local App = require("esjzone.services.application")
+local K = require("esjleaf.ui.kit")
+local Library = require("esjleaf.ui.library")
+local Screens = require("esjleaf.ui.screens")
+local App = require("esjleaf.services.application")
 
 local function paint() UIManager:forceRePaint() end
 local function top() local e = UIManager._window_stack[#UIManager._window_stack]; return e and e.widget end
@@ -58,7 +58,7 @@ end
 -- 1. Text covers in the three selectable styles show the title, stay unloaded (no dithering) and
 --    never paint outside their rectangle; focus outlines a card without inverting it.
 do
-    local TitleJacket = require("esjzone.ui.title_jacket")
+    local TitleJacket = require("esjleaf.ui.title_jacket")
     local long_title = "我被逐出勇者小队后开始在边境种田顺便经营一家书店"
     for _, style in ipairs(TitleJacket.STYLES) do
         K.setJacketStyle(style)
@@ -649,12 +649,12 @@ do
     -- Search and refresh are icons in a square target; the refresh icon is the plugin's own file.
     local refresh_btn = view.action_buttons.refresh
     assert(refresh_btn.icon and not refresh_btn.text, "refresh is not an icon")
-    assert(tostring(refresh_btn.label_widget.file):match("/esjzone/ui/icons/refresh%.svg$"), "refresh icon file")
+    assert(tostring(refresh_btn.label_widget.file):match("/esjleaf/ui/icons/refresh%.svg$"), "refresh icon file")
     local lfs = require("libs/libkoreader-lfs")
     assert(lfs.attributes(refresh_btn.label_widget.file, "mode") == "file", "refresh icon missing")
     -- × is drawn with the same stroke as the other two icons, so the three read as one set.
     local close_btn = view.action_buttons.close
-    assert(close_btn.icon and tostring(close_btn.label_widget.file):match("/esjzone/ui/icons/close%.svg$"), "close is not an icon")
+    assert(close_btn.icon and tostring(close_btn.label_widget.file):match("/esjleaf/ui/icons/close%.svg$"), "close is not an icon")
     assert(lfs.attributes(close_btn.label_widget.file, "mode") == "file", "close icon missing")
     local icons = 0
     for _, b in pairs(view.action_buttons) do if b.icon then icons = icons + 1 end end
@@ -925,7 +925,7 @@ end
 -- 8. Discovery pages by row: headings stay with their first row, measured heights match the
 --    built rows, only the current page decodes covers, ranking and update lines are 44 px targets.
 do
-    local Feed = require("esjzone.ui.feed")
+    local Feed = require("esjleaf.ui.feed")
     local decodes = 0
     local BB = require("ffi/blitbuffer")
     K.setCoverLoader(function() decodes = decodes + 1; local bb = BB.new(30, 45, BB.TYPE_BB8); bb:fill(BB.COLOR_BLACK); return bb end)
@@ -1339,7 +1339,7 @@ do
     screens:search("旧词", {category = "2", sort = "3"}); paint()
     local before = top()
     before.action_buttons.edit.callback(); paint()
-    page = screens.windows and (function() for w in pairs(screens.windows) do if w.name == "esjzone_search" and not w.closed then return w end end end)()
+    page = screens.windows and (function() for w in pairs(screens.windows) do if w.name == "esjleaf_search" and not w.closed then return w end end end)()
     assert(page and page.input:getText() == "旧词" and not before.closed, "改词 did not start from the current words")
     type_text("新词"); page:submit(page:currentText()); paint()
     assert(before.closed and page.closed and keys[2]:find("^新词%z2%z3"), "改词 lost the filters or kept the old results")

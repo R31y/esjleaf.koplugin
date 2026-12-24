@@ -1,8 +1,8 @@
-local DataSource = require("esjzone.ports.data_source")
-local EsjDataSource = require("esjzone.adapters.esj.data_source")
-local Client = require("esjzone.adapters.esj.client")
-local Http = require("esjzone.infra.http")
-local Hash = require("esjzone.infra.hash")
+local DataSource = require("esjleaf.ports.data_source")
+local EsjDataSource = require("esjleaf.adapters.esj.data_source")
+local Client = require("esjleaf.adapters.esj.client")
+local Http = require("esjleaf.infra.http")
+local Hash = require("esjleaf.infra.hash")
 
 return function(t)
     t.test("EsjDataSource satisfies DataSource contract around a REAL Client + fake HTTP", function()
@@ -110,7 +110,7 @@ return function(t)
         t.eq(sh:finish(), Hash.sha256(big))
 
         -- A configured DataSource is authoritative: a missing snapshot fails closed in Sync.
-        local Sync = require("esjzone.services.sync")
+        local Sync = require("esjleaf.services.sync")
         local blind = {session = {snapshot = function() return nil end}, progress = {}}
         local s = Sync.new{store = {}, data_source = blind, account_key = "acct-real", generation = 5}
         local obs, oerr = s:observe{book_id = "42", chapter_key = "/forum/42/101.html"}

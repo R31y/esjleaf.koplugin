@@ -16,12 +16,12 @@ jobs:
           echo "299aadb28147a25e9432ced1214ea444a4184393b5ae97cf42402c8a61b1a1b0  $RUNNER_TEMP/koreader.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/koreader.tar.xz" -C "$RUNNER_TEMP/koreader"
           echo "KOREADER_DIR=$RUNNER_TEMP/koreader/lib/koreader" >> "$GITHUB_ENV"
-      - run: luacheck main.lua _meta.lua esjzone
+      - run: luacheck main.lua _meta.lua esjleaf
       - run: bash scripts/test-unit.sh
       - run: bash scripts/test-contract.sh
       - run: python3 spec/unit/reading_epub_test.py
       - run: python3 scripts/package.py --version 1.1.0 --source-archive
       - uses: actions/upload-artifact@v4
         with:
-          name: esjreader-package
+          name: esjleaf-package
           path: dist/*

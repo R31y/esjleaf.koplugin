@@ -1,5 +1,5 @@
 -- Deliberately export only a short allowlist. Never crawl user data directories.
-local Codec = require("esjzone.infra.codec")
+local Codec = require("esjleaf.infra.codec")
 local M = {}
 function M.export(status, path)
     local allowed = { plugin_version = tostring(status.plugin_version or "unknown"),

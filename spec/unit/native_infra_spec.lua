@@ -1,8 +1,8 @@
-local Hash = require("esjzone.infra.hash")
-local Zlib = require("esjzone.infra.zlib_stream")
-local JsonFast = require("esjzone.infra.json_fast")
-local Codec = require("esjzone.infra.codec")
-local Epub = require("esjzone.infra.epub")
+local Hash = require("esjleaf.infra.hash")
+local Zlib = require("esjleaf.infra.zlib_stream")
+local JsonFast = require("esjleaf.infra.json_fast")
+local Codec = require("esjleaf.infra.codec")
+local Epub = require("esjleaf.infra.epub")
 
 return function(t)
     t.test("Hash.sha256 matches NIST vectors and pure-Lua fallback byte-for-byte", function()
@@ -38,7 +38,7 @@ return function(t)
         local sz = Zlib.zstreamSize()
         t.ok(sz == 56 or sz == 112, "unexpected z_stream ABI size: " .. tostring(sz))
 
-        local payload = string.rep("ESJReader gzip streaming test 中文内容 0123456789\n", 400)
+        local payload = string.rep("ESJLeaf gzip streaming test 中文内容 0123456789\n", 400)
         for _, enc in ipairs({"gzip", "deflate"}) do
             local gz = assert(Zlib.compress(payload, enc))
             t.ok(#gz < #payload / 5)
