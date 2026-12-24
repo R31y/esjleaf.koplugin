@@ -25,7 +25,7 @@ AccountDB.STORE_METHODS = {
     archiveRenditions = true, purgeArchivedRendition = true, publicationGen = true,
     saveDownloadJob = true, listDownloadJobs = true, getDownloadJob = true, retainDownloadJobs = true,
     applyLibraryRemoval = true, commitJobStep = true,
-    getSearchHistory = true, setSearchHistory = true, getCacheEntry = true, putCacheEntry = true,
+    getSearchHistory = true, setSearchHistory = true, getCacheEntry = true, putCacheEntry = true, frequentTags = true,
     getCachedCatalogRevision = true, browseCacheStats = true, clearBrowseCache = true, publicationHoldings = true,
 }
 
@@ -1557,6 +1557,30 @@ function AccountDB:clearBrowseCache()
     return self.db:run("DELETE FROM page_cache WHERE kind <> 'detail';")
 end
 
+-- Tags of the books opened last, the most frequent first (ties: the more recently seen). SQLite reads the
+-- one field: the catalogs next to it can hold a thousand entries each.
+function AccountDB:frequentTags(limit)
+    local rows, err = self.db:queryAll(
+        [[SELECT json_extract(value_json, '$.tags') FROM page_cache
+          WHERE kind = 'detail' ORDER BY cached_at DESC, rowid DESC LIMIT 20;]], {})
+    if not rows then return nil, err end
+    local count, order = {}, {}
+    for i = 1, #rows do
+        local tags = type(rows[i][1]) == "string" and JsonFast.decode(rows[i][1]) or nil
+        for _, tag in ipairs(type(tags) == "table" and tags or {}) do
+            if type(tag) == "string" and tag ~= "" and #tag <= 48 then
+                if not count[tag] then order[#order + 1] = tag; count[tag] = {n = 0, at = #order} end
+                count[tag].n = count[tag].n + 1
+            end
+        end
+    end
+    table.sort(order, function(a, b)
+        if count[a].n ~= count[b].n then return count[a].n > count[b].n end
+        return count[a].at < count[b].at
+    end)
+    for i = #order, math.max(0, tonumber(limit) or 12) + 1, -1 do order[i] = nil end
+    return order
+end
 function AccountDB:getCacheEntry(cache_key)
     local entry, err = self:getCache(cache_key)
     if not entry then return nil, err end

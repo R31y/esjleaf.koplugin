@@ -297,6 +297,11 @@ end)()
     assert(urls["7"] == "https://example.invalid/7.png" and urls["8"] == false and urls["9"] == nil)
     assert(global:putCacheEntry("cache/home/x", "home", {items = {1}}, 100))
     assert(store:putCacheEntry("cache/home/x", "home", {items = {2}}, 200))
+    -- Tags of the books opened last, most frequent first.
+    for i, tags in ipairs({{"日常", "奇幻"}, {"奇幻", "冒险"}, {"奇幻", "日常"}, {}}) do
+        assert(store:putCacheEntry("cache/detail/t" .. i, "detail", {book_id = "t" .. i, tags = tags, entries = {{title = "x"}}}, 500 + i))
+    end
+    assert(table.concat(assert(store:frequentTags(2)), ",") == "奇幻,日常", "frequent tags: " .. table.concat(store:frequentTags(9), ","))
     -- Comments are cached per opened chapter: the 40 latest stay, other pages are not touched.
     for _, db in ipairs({store, global}) do
         for i = 1, 45 do assert(db:putCacheEntry("cache/comments/" .. i, "comments", {items = {i}}, 1000 + i)) end

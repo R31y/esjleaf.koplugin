@@ -49,7 +49,6 @@ function Rows:_row(item, inner, body_lines, first)
         end}
     end
     if item.expand_callback then return self:_expandableRow(item,inner) end
-    if item.remove_callback then return self:_removableRow(item,inner) end
     if item.body then return self:_bodyRow(item, inner, body_lines) end
     local box = item.check ~= nil and K.checkbox(item.check) or nil
     local lead_w = box and box:getSize().w + K.px(14) or item.mark and K.px(14) or 0
@@ -79,20 +78,6 @@ function Rows:_row(item, inner, body_lines, first)
 end
 -- The first group needs no line above it: the page head or the card already ends with one.
 function Rows:_opensGroups(item) return item.opens_groups == true or item == self.rows[1] end
--- Search and delete have distinct hit regions, including keyboard focus.
-function Rows:_removableRow(item,inner)
-    local side,height=K.px(46),K.px(46)
-    local keyword=K.tap(LeftContainer:new{dimen=Geom:new{w=inner-side,h=height},
-        K.text(item.text,{size=17,width=inner-side-K.px(12)})},function()
-        if not self.closed then item.callback() end
-    end)
-    keyword.action_key="history:"..item.text
-    local remove=self:_button("×",side,height,item.remove_callback,{size=20})
-    remove.action_key="delete-history:"..item.text
-    local row=VerticalGroup:new{align="left",HorizontalGroup:new{align="center",keyword,remove},K.rule(inner)}
-    row.focus_widgets={keyword,remove}
-    return row
-end
 -- Collapsible volume heading in catalogs: 44 px target with a triangle, the title and the count.
 -- A black line on top separates it from the previous volume (drawn inside the row's height).
 function Rows:_sectionToggleRow(item, inner, first)
@@ -171,7 +156,7 @@ end
 local function template_key(item, inner, grouped)
     if item.body then return nil end
     local kind = item.section_toggle and "st" or item.section and "s" or item.button and "b"
-        or item.expand_callback and "e" or item.remove_callback and "r" or "n"
+        or item.expand_callback and "e" or "n"
     return table.concat({kind, inner, geometry(), item.indent and 1 or 0, item.size or 17,
         (item.subtitle and item.subtitle ~= "") and 1 or 0, grouped}, ":")
 end

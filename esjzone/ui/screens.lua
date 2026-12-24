@@ -13,6 +13,10 @@ function Screens:showHostMenu(ges,swipe)
     if not menu or not menu.onShowMenu then return false end
     if swipe and (menu.activation_menu=="tap" or ges.direction~="south")
         or not swipe and menu.activation_menu=="swipe" then return false end
+    -- KOReader would put its menu below an open keyboard.
+    for view in pairs(self.windows or {}) do
+        if view.hideKeyboard and not view.closed then view:hideKeyboard() end
+    end
     menu:onShowMenu(menu._getTabIndexFromLocation and menu:_getTabIndexFromLocation(ges))
     return true
 end
@@ -521,7 +525,9 @@ function Screens:libraryView(options)
     if options.nav then return self:showRoot(view) end
     self:showWindow(view)
     -- A results page for new filters replaces the previous one only once it is shown.
-    if replace and not replace.closed then replace:close() end
+    for _,old in ipairs(replace and (replace.close and {replace} or replace) or {}) do
+        if not old.closed then old:close() end
+    end
     return view
 end
 function Screens:home()
@@ -1338,56 +1344,70 @@ function Screens:loadDiscovery(view,refresh)
 end
 -- 搜索 opens the keyboard at once, over the history page (UX_SPEC §3.4); cancelling the
 -- keyboard leaves the history visible.
-function Screens:startSearch()
-    local view=self:search()
-    if view then self:promptSearch(view) end
+function Screens:startSearch() return self:searchPage() end
+-- Tells later whether another account is signed in than now. Search pages and results show and change
+-- one account's data, so they close instead of acting for the next one.
+function Screens:accountExpiry()
+    local function current()
+        local account=self.app.account and self.app:account()
+        return account and account.account_key
+    end
+    local owner=current()
+    return function() return current()~=owner end
+end
+-- `initial`, `opts` and `results`: changing the words of an open result list, which stays below until
+-- the new results are shown.
+function Screens:searchPage(initial,opts,results)
+    local store=self.app:accountStore() or self.app.store
+    local books,seen={},{}
+    for _,kind in ipairs({"favorites","history"}) do
+        local page=self.app.readCache and self.app:readCache(kind,"nil")
+        for _,book in ipairs(page and page.items or {}) do
+            if book.book_id and not seen[book.book_id] then seen[book.book_id]=true; books[#books+1]=book end
+        end
+    end
+    local covers=self:coverService()
+    local view
+    local expired=self:accountExpiry()
+    local function mine(fn)
+        return function(...)
+            if expired() then view:close(); return end
+            return fn(...)
+        end
+    end
+    local forget=mine(function(keyword)
+        local saved_list,re=store:getSearchHistory()
+        if not saved_list then return self:error(re) end
+        local remaining={}
+        for _,saved in ipairs(saved_list) do if saved~=keyword then remaining[#remaining+1]=saved end end
+        local ok,e=store:setSearchHistory(remaining)
+        if not ok then return self:error(e) end
+        if not view.closed then view:setRecent(remaining) end
+    end)
+    view=require("esjzone.ui.search_page"):new{text=initial or "",recent=store:getSearchHistory() or {},
+        tags=store.frequentTags and store:frequentTags(12) or {},books=books,
+        describe=require("esjzone.ui.library").describe,
+        cover_of=function(book) return covers:isEnabled() and covers:token(book) or nil end,
+        on_submit=mine(function(query) self:search(query,opts,nil,nil,nil,results and {view,results} or {view}) end),
+        on_book=mine(function(book) self:detail(book) end),
+        on_remove=mine(function(keyword)
+            self:choose(keyword,{{text="搜索",callback=function() view:submit(keyword) end},
+                {text="从最近搜过中删除",callback=function() forget(keyword) end}})
+        end),
+        on_clear=mine(function()
+            self:showWindow(ConfirmBox:new{text="清空全部搜索历史？",ok_text="清空",ok_callback=mine(function()
+                local ok,e=store:setSearchHistory({})
+                if not ok then return self:error(e) end
+                if not view.closed then view:setRecent({}) end
+            end)})
+        end)}
+    view.expired=expired
+    if not self:showWindow(view) then return nil end
+    view:showKeyboard()
     return view
 end
-function Screens:promptSearch(view,initial,opts,replace)
-    return self:input("搜索","书名或关键词",function(q)
-        q=(q or ""):match("^%s*(.-)%s*$")
-        if q=="" then return end
-        if view and not view.closed and not replace then view:close() end
-        self:search(q,opts,nil,nil,nil,replace)
-    end,false,initial)
-end
+-- `replace`: windows that close once the results are shown.
 function Screens:search(query,opts,cursor,previous_books,initial_page,replace)
-    if not query then
-        local store=self.app:accountStore() or self.app.store
-        local view
-        local function rows()
-            local recent=store:getSearchHistory() or {}
-            local items={{text="输入关键词搜索",bold=true,callback=function() self:promptSearch(view) end}}
-            if #recent>0 then items[#items+1]={section=true,text="最近搜索"} end
-            for _,q in ipairs(recent) do
-                local keyword=q
-                items[#items+1]={text=keyword,callback=function() view:close(); self:search(keyword) end,
-                    remove_callback=function()
-                        local saved_list,re=store:getSearchHistory()
-                        if not saved_list then self:error(re); return end
-                        local remaining={}
-                        for _,saved in ipairs(saved_list) do
-                            if saved~=keyword then remaining[#remaining+1]=saved end
-                        end
-                        local ok,e=store:setSearchHistory(remaining)
-                        if not ok then self:error(e); return end
-                        if not view.closed then view.rows=rows(); view:refresh() end
-                    end}
-            end
-            if #recent>0 then
-                items[#items+1]={text="清空历史",key="clear-history",callback=function()
-                    self:showWindow(ConfirmBox:new{text="清空全部搜索历史？",ok_text="清空",ok_callback=function()
-                        local ok,e=store:setSearchHistory({})
-                        if not ok then return self:error(e) end
-                        if not view.closed then view.rows=rows(); view:refresh() end
-                    end})
-                end}
-            end
-            return items
-        end
-        view=self:menu("搜索",rows())
-        return view
-    end
     local store=self.app:accountStore() or self.app.store
     -- Unreadable history is left alone rather than replaced by this single query.
     local recent=store:getSearchHistory()
@@ -1403,6 +1423,15 @@ function Screens:search(query,opts,cursor,previous_books,initial_page,replace)
     -- The filters are part of the cache key: the same words under another category or sort are
     -- another result list.
     local key=table.concat({query,opts.category or "",opts.sort or "",tostring(cursor)},"\0")
+    local expired=self:accountExpiry()
+    local results
+    local function mine(fn)
+        return function(...)
+            if not expired() then return fn(...) end
+            self.extending,self.extending_quiet=nil,nil
+            if results and not results.closed then results:close() end
+        end
+    end
     self:task(function()
         local page,e=self.app:cached("search",key,function(c) return c:search(query,opts,cursor) end,{quiet=self.extending_quiet})
         if seq~=self.search_seq then self.extending,self.extending_quiet=nil,nil; return end
@@ -1410,15 +1439,21 @@ function Screens:search(query,opts,cursor,previous_books,initial_page,replace)
             local quiet,view=self.extending_quiet,self.extending
             self.extending,self.extending_quiet=nil,nil
             if view then view.advance_pending=nil end
+            -- Cancelled by a change of account: the pages that asked belong to the previous one.
+            local askers={view}
+            for _,asked in ipairs(replace or {}) do askers[#askers+1]=asked end
+            for _,asked in ipairs(askers) do
+                if asked.expired and not asked.closed and asked.expired() then asked:close() end
+            end
             if quiet or (e and e.code=="CANCELLED") then return end
             return self:error(e)
         end
-        local results
-        results=self:books("“"..query.."”",page,function(next_cursor,books,next_page) self:search(query,opts,next_cursor,books,next_page) end,
+        results=self:books("“"..query.."”",page,mine(function(next_cursor,books,next_page) self:search(query,opts,next_cursor,books,next_page) end),
             {title="搜索结果",previous_books=previous_books,initial_page=initial_page,replace=replace,
-             filters=self:filterChoices(opts,function(next_opts) self:search(query,next_opts,nil,nil,nil,results) end),
-             actions={{text="改词",key="edit",callback=function() self:promptSearch(results,query,opts,results) end}},
+             filters=self:filterChoices(opts,mine(function(next_opts) self:search(query,next_opts,nil,nil,nil,{results}) end)),
+             actions={{text="改词",key="edit",callback=mine(function() self:searchPage(query,opts,results) end)}},
              empty_title="没有找到作品",empty_text="换一个关键词、类型或排序再试试。"})
+        if results then results.expired=expired end
     end)
 end
 function Screens:browse(opts)

@@ -23,7 +23,7 @@ local searched={}
 function screens:task() searched[#searched+1]=true end
 local view
 local function paint() UIManager:forceRePaint() end
-local function tap(key)
+local function tap(key,ges)
     paint()
     local target
     for _,row in ipairs(view.layout) do for _,widget in ipairs(row) do
@@ -31,30 +31,41 @@ local function tap(key)
     end end
     local r=assert(target,"missing search history target: "..key).dimen
     assert(r.x>=0 and r.y>=0 and r.x+r.w<=Device.screen:getWidth() and r.y+r.h<=Device.screen:getHeight())
-    UIManager:handleInputEvent(Event:new("Gesture",{ges="tap",pos=Geom:new{x=r.x+r.w/2,y=r.y+r.h/2}}))
+    UIManager:handleInputEvent(Event:new("Gesture",{ges=ges or "tap",pos=Geom:new{x=r.x+r.w/2,y=r.y+r.h/2}}))
     paint()
+end
+local function top() return UIManager._window_stack[#UIManager._window_stack].widget end
+-- A long press asks; the first choice searches, the second deletes.
+local function delete(keyword)
+    local windows=#UIManager._window_stack
+    tap("history:"..keyword,"hold")
+    local sheet=top()
+    assert(sheet~=view and sheet.buttons[2][1].text:find("删除",1,true),"a long press offers no deletion")
+    sheet.buttons[2][1].callback(); paint()
+    assert(#UIManager._window_stack==windows,"deleting left a window open")
 end
 local complete=false
 UIManager:show(require("ui/widget/container/widgetcontainer"):new{dimen=Device.screen:getSize():copy()})
 UIManager:scheduleIn(0.1,function()
     local ok,e=xpcall(function()
-        assert(store:setSearchHistory({"历史关键词","要删除的记录","很长的搜索关键词也只在右侧显示一个独立的删除按钮"}))
-        view=screens:search(); paint(); Device.screen:shot(evidence.."/search-history.png")
+        assert(store:setSearchHistory({"历史关键词","要删除的记录","很长的搜索关键词"}))
+        view=screens:searchPage(); paint(); Device.screen:shot(evidence.."/search-history.png")
         local windows=#UIManager._window_stack
-        tap("delete-history:要删除的记录")
+        delete("要删除的记录")
         assert(#searched==0 and #store:getSearchHistory()==2 and #UIManager._window_stack==windows)
-        view:close(); view=screens:search(); paint()
+        view:close(); view=screens:searchPage(); paint()
         assert(#App.accountStoreFor(evidence,"acct-alpha"):getSearchHistory()==2)
         tap("history:历史关键词")
-        assert(#searched==1 and view.closed and store:getSearchHistory()[1]=="历史关键词")
-        view=screens:search()
-        tap("delete-history:历史关键词")
-        tap("delete-history:很长的搜索关键词也只在右侧显示一个独立的删除按钮")
+        -- The page stays until results are shown: a failed search keeps it.
+        assert(#searched==1 and not view.closed and store:getSearchHistory()[1]=="历史关键词")
+        view:close(); view=screens:searchPage(); paint()
+        delete("历史关键词")
+        delete("很长的搜索关键词")
         assert(#store:getSearchHistory()==0 and #searched==1 and not view.closed)
         Device.screen:shot(evidence.."/search-history-empty.png")
         view:close()
         assert(other:setSearchHistory({"另一个账号的记录"})); active=other
-        view=screens:search(); tap("delete-history:另一个账号的记录")
+        view=screens:searchPage(); delete("另一个账号的记录")
         assert(#other:getSearchHistory()==0 and #store:getSearchHistory()==0)
         view:close()
         -- A failed read is never written back: that would erase history, update badges, cover URLs or settings.
@@ -95,7 +106,7 @@ UIManager:scheduleIn(0.1,function()
         screens.input,screens.task,screens.home=input,task,home
         assert(credential_writes==0,"credentials must not be saved when the opt-out is unreadable")
         complete=true
-        print("PASS ESJ search history: separate tap/delete, persisted deletion, no query on delete, no stacked menu, empty state and account stores")
+        print("PASS ESJ search history: tap searches, long press deletes, persisted deletion, no query on delete, no stacked menu, empty state and account stores")
         UIManager:quit(0)
     end,debug.traceback)
     if not ok then io.stderr:write(tostring(e).."\n"); UIManager:quit(1) end

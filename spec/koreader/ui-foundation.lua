@@ -168,7 +168,7 @@ print("PASS focus is normalized after a page turn to a shorter page")
 
 -- 6. Cached row heights follow the screen scale: every row's measured height matches its widget.
 local hrows = {}
-for i = 1, 40 do hrows[i] = {text = "历史 " .. i, callback = function() end, remove_callback = function() end} end
+for i = 1, 40 do hrows[i] = {text = "历史 " .. i, callback = function() end} end
 local hview = Rows:new{title = "搜索历史", back = true, rows = hrows}
 UIManager:show(hview); paint()
 local screen = Device.screen

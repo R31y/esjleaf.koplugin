@@ -1112,19 +1112,241 @@ do
     account_store.setSearchHistory = function(_, list) history = list; return true end
     local keys = {}
     results.search = function(key) keys[#keys+1] = key; return {items = books_list(3, "s"), fetched_at = os.time()} end
-    local hist = assert(screens:startSearch()); paint()
-    assert(top() ~= hist and top().getInputText, "搜索 did not open the keyboard")
-    UIManager:close(top()); paint()
-    assert(top() == hist and not hist.closed, "cancelling the keyboard closed the history")
-    local clear
-    for _, row in ipairs(hist.rows) do if row.key == "clear-history" then clear = row end end
-    assert(clear, "history has no 清空历史 row")
-    clear.callback(); paint()
+    -- The page under test uses the on-screen keyboard, as on a Kindle.
+    G_reader_settings:saveSetting("virtual_keyboard_enabled", true)
+    local SW, SH = Device.screen:getWidth(), Device.screen:getHeight()
+    results["cache:favorites"] = {items = {{book_id = "61", title = "夏日图书馆的魔女", author = "青柳", latest_title = "第 9 话"},
+        {book_id = "62", title = "Night Library", author = "Aoyagi"}, {book_id = "63", title = "别的书"}}}
+    results["cache:history"] = {items = {{book_id = "61", title = "夏日图书馆的魔女"}, {book_id = "64", title = "图书馆战记"}}}
+    account_store.frequentTags = function() return {"日常", "奇幻"} end
+    local function key_of(page, key)
+        for _, row in ipairs(page.layout) do for _, w in ipairs(row) do if w.action_key == key then return w end end end
+    end
+    local page = assert(screens:startSearch()); paint()
+    local keyboard = page.input.keyboard
+    assert(page.input:isKeyboardVisible() and top() == keyboard, "搜索 did not open the keyboard")
+    assert(page.layout[page.selected.y][page.selected.x] == page.input and page.input.focused, "key focus does not start in the box")
+    assert(page.input.dimen.y + page.input.dimen.h < SH - keyboard.dimen.h, "the keyboard covers the input box")
+    -- Everything offered lies above the keyboard and can be tapped while it is up.
+    local function check_visible()
+        for _, row in ipairs(page.layout) do for _, w in ipairs(row) do
+            if w.dimen and w.action_key then
+                assert(w.dimen.x >= 0 and w.dimen.x + w.dimen.w <= SW and w.dimen.y + w.dimen.h <= SH - keyboard.dimen.h,
+                    "behind the keyboard: " .. w.action_key)
+            end
+        end end
+    end
+    check_visible()
+    -- Typing finds books of the saved shelves, once each, without a request.
+    local function type_text(text) page.input:setText(""); page.input:addChars(text); page.on_text(); paint() end
+    type_text("图书馆")
+    local small = page._full_body_h - keyboard.dimen.h < K.px(100)
+    if not small then
+        assert(page.match_cells[1].book.book_id == "61", "shelf match missing")
+        assert(#page:_matches() == 2 and page:_matches()[2].book_id == "64", "matches of both shelves, once each")
+        check_visible()
+    end
+    type_text("LIBRARY"); assert(page:_matches()[1].book_id == "62", "Latin letters are compared without case")
+    type_text("青柳"); assert(page:_matches()[1].book_id == "61", "author")
+    type_text("没有这本"); assert(#page:_matches() == 0 and #page.match_cells == 0)
+    assert(page.input:getText() == "没有这本", "an update of the page lost the typed text")
+    assert(#keys == 0, "typing asked the website")
+    -- A match opens with the keyboard gone; the page below no longer listens to stray taps.
+    if not small then
+        type_text("图书馆")
+        local opened_book
+        local real_detail = screens.detail
+        screens.detail = function(_, b) opened_book = b.book_id end
+        tap(page.match_cells[1]); paint()
+        screens.detail = real_detail
+        assert(opened_book == "61" and not page.closed and not page.input:isKeyboardVisible() and not page.is_always_active,
+            "opening a match left the keyboard or the page active")
+        tap(page.input); assert(page.input:isKeyboardVisible() and page.is_always_active, "a tap on the box did not bring the keyboard back")
+    end
+    -- Rotation keeps the text and leaves no second keyboard.
+    type_text("旋转"); page:onSetDimensions(); paint()
+    assert(page.input:getText() == "旋转", "a rebuild lost the typed text")
+    local boards = 0
+    for _, w in ipairs(UIManager._window_stack) do if w.widget.inputbox then boards = boards + 1 end end
+    assert(boards == 1 and page.input:isKeyboardVisible(), "keyboards after a rebuild: " .. boards)
+    -- Rotating with the keyboard's layout choice open leaves neither it nor the old keyboard.
+    do
+        local dialog = require("ui/widget/widget"):new{name = "layout_choice", parent = {keyboard = page.input.keyboard}, dimen = Geom:new{w = 1, h = 1},
+            paintTo = function() end}
+        UIManager:show(dialog); page:onSetDimensions(); paint()
+        for _, w in ipairs(UIManager._window_stack) do assert(w.widget ~= dialog, "the old keyboard's layout choice stayed open") end
+    end
+    -- Pinyin candidates stand in the box while composing; only finished text is kept or searched.
+    do
+        page.input:setText(""); page.input:addChars("b"); page.input:addChars("a")
+        if page.input:getText():find("[", 1, true) then
+            local asked
+            local real_submit = page.on_submit
+            page.on_submit = function(query) asked = query end
+            page.actions[1].callback(); paint()
+            page.on_submit = real_submit
+            assert(asked and not asked:find("[%[%]]"), "candidates were searched: " .. tostring(asked))
+            page.input:setText(""); page:showKeyboard(); page.input:addChars("b"); page.input:addChars("a")
+            page:onSetDimensions(); paint()
+            assert(not page.input:getText():find("[%[%]]"), "candidates survived a rotation: " .. page.input:getText())
+            -- Another layout ends the composition; the box keeps the key focus.
+            local layout = G_reader_settings:readSetting("keyboard_layout")
+            page:showKeyboard(); page.input:setText(""); page.input:addChars("b"); page.input:addChars("a")
+            local own_books = page.books
+            page.books = {{book_id = "71", title = "酒吧物语"}, {book_id = "72", title = "作品 [ABC]"}, {book_id = "73", title = "作品 [魔女]"}}
+            assert(page.input:getText():find("吧[", 1, true) and page:_matches()[1] and page:_matches()[1].book_id == "71",
+                "candidates hide the match: " .. page.input:getText())
+            page.input.keyboard:setKeyboardLayout("en"); paint()
+            assert(page.input:getText() == "吧" and page.input.focused, "candidates survived another layout: " .. page.input:getText())
+            -- Brackets the reader typed count.
+            page.input:setText("[ABC]"); assert(#page:_matches() == 1 and page:_matches()[1].book_id == "72", "typed brackets were dropped")
+            page.input:setText("[魔女]"); assert(#page:_matches() == 1 and page:_matches()[1].book_id == "73", "typed brackets were dropped")
+            page.books = {{book_id = "74", title = "旧版[魔女]日记"}}
+            page.input:setText("版[魔女]日"); assert(#page:_matches() == 1, "typed brackets inside the words were dropped")
+            page.books = own_books
+            page.input.keyboard:setKeyboardLayout("zh_CN")
+            if layout then G_reader_settings:saveSetting("keyboard_layout", layout) else G_reader_settings:delSetting("keyboard_layout") end
+        else error("fixture: the pinyin keyboard shows no candidates: " .. page.input:getText()) end
+        page.input:setText(""); paint()
+    end
+    -- Back closes the keyboard itself: the page must stop listening from below at once.
+    page:showKeyboard(); assert(page.is_always_active)
+    page.input.keyboard:onClose(); paint()
+    assert(not page.is_always_active, "the page keeps listening after Back closed the keyboard")
+    -- The host menu opens above no keyboard.
+    do
+        local shown
+        page:showKeyboard()
+        local plugin = screens.plugin
+        screens.plugin = {ui = {menu = {onShowMenu = function() shown = page.input:isKeyboardVisible() end}}}
+        assert(screens:showHostMenu({direction = "south"}, true) and shown == false, "the host menu opened below the keyboard")
+        screens.plugin = plugin
+    end
+    -- Key focus starts in the box; elsewhere the box takes no key presses.
+    do
+        local FORCED = require("ui/widget/focusmanager").FORCED_FOCUS
+        local function box_row() for y, row in ipairs(page.layout) do if row[1] == page.input then return y end end end
+        page:moveFocusTo(1, box_row(), FORCED); assert(page.input.focused, "the box did not take the key focus")
+        page:moveFocusTo(1, 1, FORCED); assert(not page.input.focused, "the box keeps taking key presses without the focus")
+        page:onSetDimensions(); paint()
+        assert(not page.input.focused and page.selected.y == 1, "a rebuild gave the box the key presses back")
+        page:moveFocusTo(1, box_row(), FORCED); assert(page.input.focused); paint()
+        -- The focused target disappears: the focus falls back to the box, which takes the keys again.
+        local tags = page.tags
+        page:hideKeyboard(); page.tags = {}; page:setRecent({"勇者"}); paint()
+        for y, row in ipairs(page.layout) do
+            if row[1].action_key == "clear-history" then
+                page:moveFocusTo(1, y, FORCED); assert(not page.input.focused)
+                page:setRecent({}); paint()
+                assert(page.layout[page.selected.y][page.selected.x] == page.input and page.input.focused, "the box lost the key presses")
+                break
+            end
+        end
+        page.tags = tags; page:setRecent(history); paint()
+    end
+    -- Enter is reported late: after a book was opened it no longer searches.
+    do
+        page:showKeyboard(); type_text("迟到")
+        local above = require("ui/widget/widget"):new{name = "detail", dimen = Geom:new{w = 1, h = 1}, paintTo = function() end}
+        local asked
+        local real_submit = page.on_submit
+        page.on_submit = function() asked = true end
+        page:hideKeyboard(); UIManager:show(above)
+        page.input.enter_callback(); assert(not asked, "a late Enter searched below another window")
+        UIManager:close(above); page.on_submit = real_submit
+    end
+    -- Another account: the page of the previous one closes instead of writing into the new one.
+    do
+        local other = assert(screens:searchPage()); paint()
+        local own = app.account
+        app.account = function() return {account_key = "acct-next", auth_state = "AUTHENTICATED"} end
+        local history_before = table.concat(history, ",")
+        other:submit("串号"); paint()
+        assert(other.closed and table.concat(history, ",") == history_before and #keys == 0, "the previous account's page searched")
+        app.account = own
+        other = assert(screens:searchPage()); paint()
+        results.search = function()
+            app.account = function() return {account_key = "acct-next", auth_state = "AUTHENTICATED"} end
+            return nil, {code = "CANCELLED"}
+        end
+        other:submit("切换"); paint()
+        assert(other.closed, "a page cancelled by a change of account stayed open")
+        app.account = own
+        results.search = function(key) keys[#keys+1] = key; return {items = books_list(3, "s"), fetched_at = os.time()} end
+        -- Results of the previous account: filters, 改词 and the next page close them, nothing is written.
+        page:hideKeyboard()
+        for _, act in ipairs({
+            function(v) v.filters[2].callback(); paint(); top().buttons[3][1].callback() end,
+            function(v) v.action_buttons.edit.callback() end,
+            function(v) v.on_next(v, true) end,
+        }) do
+            local plain_search = results.search
+            results.search = function(key)
+                local found = plain_search(key); found.next_cursor = "2"; return found
+            end
+            screens:search("甲", {category = "0", sort = "1"}); paint()
+            results.search = plain_search
+            local old = top()
+            assert(old.filters and old.on_next, "fixture: no results")
+            keys, history_before = {}, table.concat(history, ",")
+            app.account = function() return {account_key = "acct-next", auth_state = "AUTHENTICATED"} end
+            act(old); paint()
+            assert(old.closed and #keys == 0 and table.concat(history, ",") == history_before and screens.extending == nil,
+                "the previous account's results stayed usable")
+            app.account = own
+        end
+        -- 改词 cancelled by a change of account takes the search page and the results with it.
+        screens:search("乙", {category = "0", sort = "1"}); paint()
+        local old = top()
+        other = assert(screens:searchPage("乙", {category = "0", sort = "1"}, old)); paint()
+        local plain_search = results.search
+        results.search = function()
+            app.account = function() return {account_key = "acct-next", auth_state = "AUTHENTICATED"} end
+            return nil, {code = "CANCELLED"}
+        end
+        other:submit("丙"); paint()
+        assert(other.closed and old.closed, "results of the previous account stayed open")
+        results.search, app.account, keys = plain_search, own, {}
+        history = {"勇者"}
+        account_store.getSearchHistory = function() return history end
+        page:setRecent(history); paint()
+    end
+    -- Clearing asks first.
+    page.input:setText(""); page.on_text(); paint()
+    local clear = key_of(page, "clear-history")
+    if clear then clear.callback() else page:_leave(page.on_clear) end
+    paint()
     local confirm = top()
-    assert(confirm.ok_callback, "清空历史 asks for no confirmation")
+    assert(confirm.ok_callback and not page.input:isKeyboardVisible(), "清空 asks for no confirmation")
     UIManager:close(confirm); confirm.ok_callback(); paint()
-    assert(#history == 0 and not hist.closed, "清空历史 did not clear the history")
-    hist:close(); paint()
+    assert(#history == 0 and not page.closed and key_of(page, "history:勇者") == nil, "清空 did not clear the history")
+    -- Enter searches; the page goes once the results are shown, not before.
+    page:showKeyboard(); type_text("  魔女 "); page.input.enter_callback(); paint()
+    assert(#keys == 1 and keys[1]:find("^魔女") and history[1] == "魔女", "Enter did not search the typed words")
+    assert(page.closed and top().filters and not keyboard:isVisible(), "the search page or its keyboard stayed above the results")
+    top():close(); paint()
+    -- A failed search keeps the page and the words; an empty box does nothing.
+    results.search = function() return nil, {code = "TIMEOUT", message = "x"} end
+    page = assert(screens:startSearch()); paint()
+    page:submit("   "); assert(page.input:isKeyboardVisible(), "an empty box was submitted")
+    type_text("失败"); page.actions[1].callback(); paint()
+    assert(not page.closed and page.input:getText() == "失败" and top() ~= page, "a failed search lost the page")
+    UIManager:close(top()); page:close(); paint()
+    for _, w in ipairs(UIManager._window_stack) do assert(not w.widget.inputbox, "a closed page left its keyboard") end
+    -- 改词 starts from the words and filters of the results, which stay until new ones arrive.
+    results.search = function(key) keys[#keys+1] = key; return {items = books_list(3, "s"), fetched_at = os.time()} end
+    keys = {}
+    screens:search("旧词", {category = "2", sort = "3"}); paint()
+    local before = top()
+    before.action_buttons.edit.callback(); paint()
+    page = screens.windows and (function() for w in pairs(screens.windows) do if w.name == "esjzone_search" and not w.closed then return w end end end)()
+    assert(page and page.input:getText() == "旧词" and not before.closed, "改词 did not start from the current words")
+    type_text("新词"); page:submit(page:currentText()); paint()
+    assert(before.closed and page.closed and keys[2]:find("^新词%z2%z3"), "改词 lost the filters or kept the old results")
+    top():close(); paint()
+    keys = {}
+    results["cache:favorites"], results["cache:history"], account_store.frequentTags = nil, nil, nil
+    G_reader_settings:delSetting("virtual_keyboard_enabled")
     screens:search("勇者", {category = "1", sort = "2"})
     screens:search("勇者", {category = "0", sort = "1"})
     assert(#keys == 2 and keys[1] ~= keys[2] and keys[1]:find("\0" .. "1" .. "\0" .. "2", 1, true), "search cache key ignores filters")
