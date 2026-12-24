@@ -6,7 +6,7 @@
 
 在线阅读 · 后台下载 · 离线阅读 · 进度同步
 
-[![Release](https://img.shields.io/github/v/release/R31y/esjleaf.koplugin?label=Release)](https://github.com/R31y/esjleaf.koplugin/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.1.0-blue)](https://github.com/R31y/esjleaf.koplugin/releases/latest)
 [![KOReader](https://img.shields.io/badge/KOReader-v2026.07.1-black)](https://github.com/koreader/koreader/releases/tag/v2026.07.1)
 [![Kindle](https://img.shields.io/badge/Kindle-Paperwhite%20%7C%20Scribe-555)](#快速开始)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
