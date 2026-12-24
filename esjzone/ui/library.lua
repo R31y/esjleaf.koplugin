@@ -3,6 +3,7 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
+local LeftContainer = require("ui/widget/container/leftcontainer")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
@@ -12,18 +13,30 @@ local T = require("esjzone.ui.tokens")
 local Shell = require("esjzone.ui.shell")
 local Screen = require("device").screen
 
+-- The same chapter can be spelled with different spacing in two columns of the site.
+local function same_title(a, b)
+    local function plain(title) return (title:gsub("%s+", ""):gsub("\227\128\128", "")) end
+    return plain(a) == plain(b)
+end
 -- What a card says about a book, from the fields its listing carries: the author, and up to two
--- lines at the bottom. Shelves show the reader's position against the newest chapter; listings show
--- the newest chapter and the number of views; the download shelf says what is stored (book.meta).
-local function card_lines(book)
+-- lines at the bottom, the more important one first. Shelves show the newest chapter and the
+-- reader's position, or one line when both are the same; listings show the newest chapter and the
+-- number of views; the download shelf says what is stored (book.meta).
+-- `read_here` (favorites): the set of books read on this device, to tell unread books from those the
+-- website merely has no record of; nil when that is not known.
+local function card_lines(book, read_here)
     if book.meta then return {{text = book.meta, ink = true}}, book.author end
-    local lines = {}
     local viewed = book.last_viewed_title or (book.precision == "chapter" and book.chapter_title) or nil
     local latest = book.latest_title or (not viewed and book.chapter_title) or nil
-    if viewed then lines[#lines+1] = {text = "看到 " .. viewed} end
-    if latest and book.has_update then lines[#lines+1] = {text = "有更新 · " .. latest, strong = true}
-    elseif latest and viewed then lines[#lines+1] = {text = "最新 " .. latest}
-    elseif latest then lines[#lines+1] = {text = latest, ink = true} end
+    if viewed and latest and same_title(viewed, latest) then
+        return {{text = "读到最新 · " .. latest}}
+    end
+    local lines = {}
+    if latest and book.has_update then lines[1] = {text = "有更新 · " .. latest, strong = true}
+    elseif latest and (viewed or read_here) then lines[1] = {text = "最新 " .. latest}
+    elseif latest then lines[1] = {text = latest, ink = true} end
+    if viewed then lines[#lines+1] = {text = "读到 " .. viewed}
+    elseif read_here and not read_here[tostring(book.book_id)] then lines[#lines+1] = {text = "还没开始"} end
     local views = #lines < 2 and K.count(book.views)
     if views then lines[#lines+1] = {text = views .. " 阅读"} end
     if #lines == 0 and book.status and book.status ~= "" then lines[1] = {text = book.status} end
@@ -166,7 +179,18 @@ function Library:_lead(width, height)
         table.insert(texts, at, widget); used = used + wh
     end
     fit(2, K.text(lead.subtitle or "", {size=T.FONT.meta, color=K.MUTED, width=head_w}))
-    fit(1, K.text("继续阅读", {size=12, color=K.MUTED}))
+    -- The gauge keeps its place at the bottom; the hint takes what is left above it.
+    local gauge_h = lead.ratio and math.ceil(K.face(12).size * 1.5) or 0
+    if lead.remote and used + K.px(24) + gauge_h <= cover_h then
+        local hint_h = math.min(K.px(34), cover_h - used - gauge_h)
+        local hint = K.tap(LeftContainer:new{dimen=Geom:new{w=head_w, h=hint_h},
+            K.text("网站上读到 " .. lead.remote.title .. "，点此跳过去 ›", {size=12, width=head_w})},
+            function() if not self.closed and self.lead and self.lead.remote then self.lead.remote.callback() end end)
+        texts[#texts+1] = hint; used = used + hint_h
+        self.lead_hint = hint
+    end
+    -- The button already says what the card does: the label gives way to the hint.
+    if not self.lead_hint then fit(1, K.text("继续阅读", {size=12, color=K.MUTED})) end
     local side = OverlapGroup:new{dimen=Geom:new{w=text_w, h=cover_h}, allow_mirroring=false, texts, button}
     if lead.ratio then
         local percent = K.text(math.floor(lead.ratio * 100 + 0.5) .. "%", {size=12, color=K.MUTED})
@@ -185,6 +209,7 @@ function Library:_lead(width, height)
     tap.lead = true
     self.lead_widget = tap
     self.layout[#self.layout+1] = {tap}
+    if self.lead_hint then self.layout[#self.layout+1] = {self.lead_hint} end
     return VerticalGroup:new{align="left", K.vspace(K.px(T.SPACE.m)),
         FrameContainer:new{padding=0, padding_left=margin - border, margin=0, bordersize=0, tap},
         K.vspace(K.px(T.SPACE.s)),
@@ -196,16 +221,16 @@ function Library:_card(book, w, h)
     local cover = K.cover{path=self.cover_path and self.cover_path(book), book_id=book.book_id,
         title=book.title, author=book.author, category=book.category, width=cover_w, height=h}
     self.cover_widgets[#self.cover_widgets+1] = {book=book, widget=cover}
-    local lines, author = card_lines(book)
+    local lines, author = card_lines(book, self.read_here)
     local title_line = math.ceil(K.face(15).size * 1.35)
     local foot = VerticalGroup:new{align="left"}
     -- The title always keeps one line; the reader's position gives way before the newest chapter.
-    for i = #lines, 1, -1 do
+    for i = 1, #lines do
         local line = lines[i]
         local text = K.text(line.text, {size=12, bold=line.strong, width=text_w,
             color=(line.strong or line.ink) and K.BLACK or K.MUTED})
         if foot:getSize().h + text:getSize().h + title_line > h then text:free(); break end
-        table.insert(foot, 1, text); foot:resetLayout()
+        foot[#foot+1] = text; foot:resetLayout()
     end
     local room = h - foot:getSize().h
     local title = K.box(book.title or "未命名作品", {width=text_w, size=15, bold=true,
@@ -222,7 +247,7 @@ end
 function Library:renderBody(width, height)
     self.cells = {}
     self.cover_widgets = {}
-    self.lead_widget, self.lead_gauge = nil, nil
+    self.lead_widget, self.lead_gauge, self.lead_hint = nil, nil, nil
     local cols, rows = self:_grid(height)
     -- Reopened lists (local shelf refresh) start on the page of the book that was shown first.
     if self.anchor then
@@ -276,7 +301,7 @@ function Library:_pageSignature()
     local parts = {self.page, self.lead and self.page == 1 and self.lead.title or ""}
     for _, book in ipairs(self:visibleBooks()) do
         local token = self.cover_path and self.cover_path(book)
-        local lines, author = card_lines(book)
+        local lines, author = card_lines(book, self.read_here)
         local texts = {}
         for i, line in ipairs(lines) do texts[i] = line.text end
         parts[#parts+1] = table.concat({tostring(book.book_id), book.title or "", author or "",

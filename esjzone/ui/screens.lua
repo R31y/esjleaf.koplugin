@@ -192,7 +192,8 @@ function Screens:rootState(key,value)
     local account=self.app:account()
     key=(account and account.account_key or "anonymous")..":"..key
     self.root_states=self.root_states or {}
-    if value then self.root_states[key]=value end
+    -- false forgets the saved list.
+    if value~=nil then self.root_states[key]=value or nil end
     return self.root_states[key]
 end
 function Screens:menu(title,items,options)
@@ -378,6 +379,44 @@ function Screens:filterChoices(opts,apply)
         end},
     }
 end
+-- Books with an update first, otherwise in the given order.
+local function updates_first(books,from)
+    local updated,rest={},{}
+    for i=from,#books do
+        local group=books[i].has_update and updated or rest
+        group[#group+1]=books[i]
+    end
+    for i,book in ipairs(updated) do books[from+i-1]=book end
+    for i,book in ipairs(rest) do books[from+#updated+i-1]=book end
+end
+local SHELF_SORT={{"updates","有更新在前"},{"site","收藏顺序"}}
+-- Set of the books with a saved position on this device; nil when it cannot be read.
+function Screens:booksReadHere()
+    local store=self.app:accountStore()
+    local ids=store and store.listProgressBookIds and store:listProgressBookIds()
+    if not ids then return nil end
+    local set={}
+    for _,id in ipairs(ids) do set[tostring(id)]=true end
+    return set
+end
+function Screens:shelfSort() return self:preferences().shelf_sort=="site" and "site" or "updates" end
+function Screens:chooseShelfSort()
+    local current,choices=self:shelfSort(),{}
+    for _,item in ipairs(SHELF_SORT) do
+        local key=item[1]
+        choices[#choices+1]={text=item[2],checked=key==current,callback=function()
+            if key==current then return end
+            local prefs,e=self:preferences()
+            prefs.shelf_sort=key
+            local ok,se=self:savePreferences(prefs,e,nil,"shelf_sort")
+            if not ok then return self:error(se) end
+            -- The list saved when this order was last used is older than the page cache.
+            self:rootState("favorites",false)
+            self:bookList("favorites")
+        end}
+    end
+    return self:choose("收藏排序",choices)
+end
 local SHELF_TABS={{"favorites","收藏"},{"history","记录"},{"local","已下载"}}
 -- Cover grid. Root shelves (favorites/history/local) get the bottom navigation.
 function Screens:libraryView(options)
@@ -387,7 +426,7 @@ function Screens:libraryView(options)
     -- The download strip is part of the first layout, so a restored anchor is resolved with it.
     if options.progress_strip==nil then options.progress_strip=self:progressStrip() end
     local state=options.restore_state and options.state_key and self:rootState(options.state_key)
-    if state and state.fetched_at and os.time()-state.fetched_at<CACHE_MAX_AGE then
+    if state and state.fetched_at and state.sort==options.sort and os.time()-state.fetched_at<CACHE_MAX_AGE then
         options.books,options.page,options.on_next,options.total_books=state.books,state.page,state.on_next,state.total_books
         -- The first visible book, not the page number: a density change repacks the pages.
         options.anchor=state.anchor
@@ -411,6 +450,9 @@ function Screens:libraryView(options)
         options.nav=self:nav("shelf")
         if tab=="local" and #(options.books or {})>0 then
             options.chip_action={text="管理",callback=function() self:manageDownloads(options.books) end}
+        elseif options.sort then
+            options.chip_action={text=(options.sort=="site" and SHELF_SORT[2] or SHELF_SORT[1])[2].." ▾",
+                callback=function() self:chooseShelfSort() end}
         end
     elseif options.nav_key then
         options.nav=self:nav(options.nav_key)
@@ -422,6 +464,7 @@ function Screens:libraryView(options)
         options.actions=options.actions or {self:searchAction()}
         options.lead=self:continueLead()
         options.reserve_lead=true
+        if tab=="favorites" then options.read_here=self:booksReadHere() end
     end
     if options.on_refresh then
         options.actions=options.actions or {}
@@ -470,7 +513,7 @@ function Screens:libraryView(options)
     options.on_close=function()
         local current=self.app:account()
         if options.state_key and owner==(current and current.account_key) then self:rootState(options.state_key,
-            {books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at,
+            {sort=options.sort,books=view.books,page=view.page,on_next=view.on_next,total_books=view.total_books,fetched_at=view.fetched_at,
                 extended=view.extended,anchor=(view:visibleBooks()[1] or {}).book_id}) end
         if self.library==view then self.library=nil end
     end
@@ -880,6 +923,12 @@ function Screens:books(title,page,on_next,options)
             if not seen[id] then books[#books+1]=book; seen[id]=true end
         end
     end
+    if options.sort=="updates" then
+        -- Each website page is ordered on its own: a page loaded later never moves the books of the
+        -- pages already read. Updates opened since the listing was saved no longer count.
+        self:applySeen(page.items)
+        updates_first(books,#(options.previous_books or {})+1)
+    end
     options.books=books
     options.extended=#(options.previous_books or {})>0 or nil
     self:rememberCovers(books)
@@ -929,7 +978,8 @@ function Screens:books(title,page,on_next,options)
         if options.refresh and target.tab then
             local lead,old=self:continueLead(),target.lead
             if (lead and lead.book_id)~=(old and old.book_id) or (lead and lead.title)~=(old and old.title)
-                or (lead and lead.subtitle)~=(old and old.subtitle) or (lead and lead.ratio)~=(old and old.ratio) then
+                or (lead and lead.subtitle)~=(old and old.subtitle) or (lead and lead.ratio)~=(old and old.ratio)
+                or (lead and lead.remote and lead.remote.title)~=(old and old.remote and old.remote.title) then
                 cleared=true
             end
             target.lead=lead
@@ -959,7 +1009,7 @@ function Screens:bookList(kind,cursor,previous_books,initial_page,refresh)
         return self:books(kind=="favorites" and "我的收藏" or "网站观看记录",page,function(next_cursor,books,next_page)
             self:bookList(kind,next_cursor,books,next_page)
         end,{tab=kind,title="书架",previous_books=previous_books,initial_page=initial_page,refresh=refresh,
-            state_key=kind,restore_state=not refresh and not cursor,
+            state_key=kind,restore_state=not refresh and not cursor,sort=kind=="favorites" and self:shelfSort() or nil,
             actions={self:searchAction()},
             on_refresh=function(v) self:refreshShelf(kind,v) end,
             empty_title=kind=="favorites" and "还没有收藏" or "还没有观看记录",
@@ -1042,17 +1092,51 @@ function Screens:bookMenu(book,view,tab)
 end
 -- The most recent local breakpoint that an existing offline EPUB can open (UX_SPEC §3.1):
 -- shown as a card on the first shelf page. Read errors only hide the card.
--- Position of a chapter in the whole book (0-1), from the saved catalog; nil when unknown.
-function Screens:catalogRatio(book_id,chapter_key)
-    local detail=self.app:readCache("detail",book_id)
-    local total,at=0,nil
-    for _,entry in ipairs(detail and detail.entries or {}) do
-        if entry.chapter_key then
-            total=total+1
-            if entry.chapter_key==chapter_key then at=total end
+-- The website read further than this device: the newest saved shelf page that lists the book, fetched
+-- after the last reading here, names a later chapter of the saved catalog. Nothing is requested.
+function Screens:websiteAhead(detail,at,saved_at)
+    if not (at and self.continueRemote) then return nil end
+    local newest,found
+    for _,kind in ipairs({"history","favorites"}) do
+        local page=self.app:readCache(kind,"nil")
+        local fetched=page and tonumber(page.fetched_at)
+        if fetched and fetched>(tonumber(saved_at) or 0) and (not newest or fetched>newest) then
+            for _,item in ipairs(page.items or {}) do
+                if item.book_id==detail.book_id then newest,found=fetched,item; break end
+            end
         end
     end
-    return at and at/total or nil
+    if not found then return nil end
+    local function plain(title) return (title:gsub("%s+",""):gsub("\227\128\128","")) end
+    local wanted_key=found.precision=="chapter" and found.chapter_key or nil
+    local wanted_title=not wanted_key and found.last_viewed_title and plain(found.last_viewed_title) or nil
+    local position,match=0,nil
+    for _,entry in ipairs(detail.entries or {}) do
+        if entry.chapter_key then
+            position=position+1
+            if wanted_key and entry.chapter_key==wanted_key or wanted_title and plain(entry.title or "")==wanted_title then
+                -- A title used twice does not identify a chapter.
+                if match then return nil end
+                match={position=position,title=entry.title}
+            end
+        end
+    end
+    if not match or match.position<=at then return nil end
+    return {title=match.title,callback=function() self:continueRemote(detail,true) end}
+end
+-- Whether a chapter lies after the saved position on this device; false when that is unknown
+-- (also when the position cannot be read).
+function Screens:isAheadOfLocal(book,entry)
+    local _,progress,at=self:localProgress(book)
+    if not progress or at==0 then return false end
+    local position=0
+    for _,e in ipairs(book.entries or {}) do
+        if e.kind~="volume" then
+            position=position+1
+            if e.chapter_key==entry.chapter_key then return position>at end
+        end
+    end
+    return false
 end
 function Screens:continueLead()
     local store=self.app:accountStore()
@@ -1073,8 +1157,17 @@ function Screens:continueLead()
             end
             local title=pub.book_title or (pub.title and pub.title:match("^(.-) · ")) or pub.title or tostring(p.book_id)
             local book={book_id=p.book_id,title=title}
-            return {title=title,subtitle=(chapter and chapter.." · " or "").."本机离线",
-                book_id=p.book_id,book=book,ratio=self:catalogRatio(p.book_id,p.chapter_key),callback=function() self:continueLocal(book) end}
+            -- Position in the whole book, from the saved catalog.
+            local detail=self.app:readCache("detail",p.book_id)
+            local total,at=0,nil
+            for _,entry in ipairs(detail and detail.entries or {}) do
+                if entry.chapter_key then
+                    total=total+1
+                    if entry.chapter_key==p.chapter_key then at=total end
+                end
+            end
+            return {title=title,remote=self:websiteAhead(detail,at,p.updated_at),subtitle=(chapter and chapter.." · " or "").."本机离线",
+                book_id=p.book_id,book=book,ratio=at and at/total or nil,callback=function() self:continueLocal(book) end}
         end
     end
     return nil
@@ -1704,6 +1797,7 @@ function Screens:catalog(book,opts)
                     local is_cur=current~=nil and ch.chapter_key==current.chapter_key
                     local position=reverse and (#chapters-i+1) or i
                     rows[#rows+1]={text=ch.title or "未命名章节",bold=is_cur,mark=is_cur,plain=true,
+                        position=position,volume=vid and vol_stats[vid] and vol_stats[vid].title,
                         dim=current_position~=nil and position<current_position,
                         value=is_cur and "读到这里" or downloaded[ch.chapter_key] and "已下载"
                             or ch.kind=="external" and "站外" or nil,
@@ -1778,8 +1872,32 @@ function Screens:catalog(book,opts)
     toolbar[#toolbar+1]={key="download",text="下载 ▾",callback=function()
         self:downloadMenu(book,{current_entry=current,live=opts.live})
     end}
+    -- What a page holds, shown above the page track (also while dragging it).
+    local function page_label(v,page)
+        local shown={}
+        for _,entry in ipairs(v.pages and v.pages[page] or {}) do
+            if entry.item and entry.item.position then shown[#shown+1]=entry.item end
+        end
+        local first,last=shown[1],shown[#shown]
+        if not first or query and query~="" then return page.." / "..v:pageCount() end
+        local range=first.position==last.position and first.position or first.position.."–"..last.position
+        -- A page across two volumes is named after the one in its middle.
+        local volume=shown[math.ceil(#shown/2)].volume
+        return (volume and volume.." · " or "")..range.." / "..#chapters.." 章"
+    end
+    local function volume_pages(v)
+        local marks,seen={},{}
+        for _,index in pairs(vol_row_index or {}) do
+            local page=v._page_of and v._page_of[index]
+            if page and not seen[page] then seen[page]=true; marks[#marks+1]=page end
+        end
+        table.sort(marks)
+        return marks
+    end
+    local rows=build_rows()
     view=require("esjzone.ui.rows"):new{title=book.title,caption=caption_text(),back=true,
-        toolbar=toolbar,rows=build_rows(),empty_text="没有匹配的章节",progress_strip=self:progressStrip()}
+        toolbar=toolbar,rows=rows,start_index=current_row_index,scrub={label=page_label,marks=volume_pages},
+        empty_text="没有匹配的章节",progress_strip=self:progressStrip()}
     self:showWindow(view)
     return view
 end
@@ -1932,32 +2050,104 @@ function Screens:downloadMenu(book,opts)
     choices[#choices+1]={text="手动勾选章节",callback=function() self:pickChapters(book) end}
     return self:choose("下载章节",choices)
 end
+-- Whether nothing but a toast (or an invisible trap) lies above the window.
+local function is_top(view)
+    for i=#UIManager._window_stack,1,-1 do
+        local widget=UIManager._window_stack[i].widget
+        if widget==view then return true end
+        if not widget.toast and not widget.invisible then return false end
+    end
+    return false
+end
+-- The comments seen last time open at once; the site is asked in the background (it can pause for
+-- many seconds) and the open list is updated in place. A tap cancels quiet work, so the update is
+-- tried again a few times.
 function Screens:comments(title,path)
-    self:task(function()
-        local page,e=self.app:run("加载中…",function(c) return c:comments(path) end)
-        if not page then return self:error(e) end
-        self:showComments(title,path,page)
-    end)
+    local function load_page(c)
+        local page,e=c:comments(path)
+        return page and {items=page.items},e
+    end
+    local cached=self.app:readCache("comments",path)
+    local view=cached and self:showComments(title,path,cached,{updating=true}) or nil
+    local account=self.app:account()
+    local owner=account and account.account_key
+    local tries,waits=0,0
+    local fetch
+    -- One pending run at a time, however it was asked for.
+    local function later(seconds)
+        UIManager:unschedule(fetch)
+        UIManager:scheduleIn(seconds,fetch)
+    end
+    fetch=function()
+        UIManager:unschedule(fetch)
+        local now=self.app:account()
+        if self.exiting or view and view.closed or owner~=(now and now.account_key) then return end
+        -- Not while other work runs or something (the comment editor) is open above the list.
+        if view and (self.app.worker and self.app.worker.busy or not is_top(view)) then
+            waits=waits+1
+            return later(waits>60 and 5 or 1)
+        end
+        self:task(function()
+            local page,e=self.app:cached("comments",path,load_page,{quiet=view~=nil})
+            if view and view.closed then return end
+            if page and page.cache_state~="offline" then
+                if not view then return self:showComments(title,path,page) end
+                UIManager:unschedule(fetch)
+                view:setNotice(nil)
+                view:updateComments(page)
+            elseif not view then
+                if page then return self:showComments(title,path,page,{stale=true}) end
+                self:error(e)
+            elseif e and e.code=="CANCELLED" and tries<3 then
+                tries=tries+1
+                later(3)
+            else
+                view:updateComments(nil)
+                if e and e.code=="CANCELLED" then return end
+                view:setNotice{text=page and "网络不可用，显示的是之前的评论" or "更新失败，显示的是之前的评论",
+                    callback=function() view:setNotice(nil); view:reload() end}
+            end
+        end)
+    end
+    if view then view.reload=function() tries,waits=0,0; view:updateComments(nil,true); fetch() end end
+    if view then later(0.2) else fetch() end
 end
 local function comment_author(c) return (c.author and c.author~="") and c.author or "匿名" end
--- Comments (UX_SPEC §3.8): newest first by default (parsed page order reversed), toggled in place;
--- a tap shows the full text or replies. Unsupported glyphs are dropped, rare CJK characters kept.
+-- "2026-12-23 21:03:11" -> "12 月 23 日 21:03"; the year only when it is not this one. The site's
+-- clock may be in another time zone, so no "today" is derived. Other formats are shown as they are.
+local function comment_time(value)
+    local y,m,d,hm=(value or ""):match("^(%d%d%d%d)[-/](%d+)[-/](%d+)%s+(%d+:%d+)")
+    if not y then return value or "" end
+    if y==os.date("%Y") then return tonumber(m).." 月 "..tonumber(d).." 日 "..hm end
+    return y.." 年 "..tonumber(m).." 月 "..tonumber(d).." 日"
+end
+-- Comments: newest first by default (parsed page order reversed), toggled in place; a quoted comment
+-- takes two grey lines; a tap shows the full text or replies. Unsupported glyphs are dropped, rare
+-- CJK characters kept.
 function Screens:showComments(title,path,page,opts)
     opts=opts or {}
     local Util=require("esjzone.domain.util")
-    local items=page.items or {}
     local newest_first=opts.newest_first~=false
     local view
     -- Row objects are built once: an order toggle reverses references, so measured comment
     -- heights (cached per row object) are reused.
-    local base={}
-    for _,current in ipairs(items) do
-        local body=Util.stripUnsupportedGlyphs((current.quote and current.quote~="" and ("「"..current.quote.."」\n") or "")
-            ..(current.text or ""))
-        base[#base+1]={text=comment_author(current),bold=true,
-            value=((current.floor or "")~="" and current.floor.."  " or "")..(current.time or ""),
-            body=body,callback=function() self:commentActions(title,path,current,body,view) end}
+    local base,shown
+    local function signature(items)
+        local parts={}
+        for i,c in ipairs(items) do parts[i]=(c.id or "").."\1"..(c.text or "").."\1"..(c.reply_key or "") end
+        return table.concat(parts,"\2")
     end
+    local function take(items)
+        base,shown={},signature(items)
+        for _,current in ipairs(items) do
+            local body=Util.stripUnsupportedGlyphs(current.text or "")
+            local quote=current.quote and Util.stripUnsupportedGlyphs(current.quote):match("^%s*(.-)%s*$") or ""
+            base[#base+1]={text=comment_author(current),bold=true,value=comment_time(current.time),
+                body=body,body_lines=6,quote=quote~="" and quote or nil,callback=function()
+                    self:commentActions(title,path,current,(quote~="" and "「"..quote.."」\n" or "")..body,view) end}
+        end
+    end
+    take(page.items or {})
     local function build()
         local rows={}
         if not newest_first then for n=1,#base do rows[n]=base[n] end; return rows end
@@ -1965,16 +2155,31 @@ function Screens:showComments(title,path,page,opts)
         return rows
     end
     local function order_text() return newest_first and "最新在前" or "最早在前" end
-    view=require("esjzone.ui.rows"):new{title=title,caption=#items.." 条评论",back=true,rows=build(),
+    local function caption(updating) return title.." · "..#base.." 条"..(updating and " · 正在更新" or "") end
+    view=require("esjzone.ui.rows"):new{title="评论",caption=caption(opts.updating),back=true,rows=build(),
         empty_text="还没有评论",
         actions={{key="order",text=order_text(),alt_text="最早在前",callback=function()
                 newest_first=not newest_first
                 view.rows=build(); view.page=1; view:invalidateRows(); view:refreshBody()
                 view:setActionText("order",order_text())
             end},
-            {key="refresh",text="刷新",icon="refresh",callback=function() view:close(); self:comments(title,path) end}},
-        footer={text="写评论",callback=function() self:writeComment(title,path,nil,view) end}}
+            {key="refresh",text="刷新",icon="refresh",callback=function()
+                if view.reload then return view:reload() end
+                view:close(); self:comments(title,path)
+            end},
+            {key="write",text="写评论",callback=function() self:writeComment(title,path,nil,view) end}}}
+    -- nil: nothing new arrived (`updating` says whether a request is running).
+    function view:updateComments(fresh,updating)
+        if self.closed then return end
+        if fresh and signature(fresh.items or {})~=shown then
+            take(fresh.items or {})
+            self.rows=build(); self:invalidateRows(); self:refreshBody()
+        end
+        self:setCaption(caption(updating))
+    end
     self:showWindow(view)
+    if opts.stale then view:setNotice{text="网络不可用，显示的是之前的评论",callback=function()
+        view:close(); self:comments(title,path) end} end
     return view
 end
 function Screens:commentActions(title,path,comment,body,view)
@@ -2014,6 +2219,8 @@ function Screens:writeComment(title,path,reply_to,view)
                 return self:error(e)
             end
             self.comment_drafts[key]=nil
+            -- The next opening starts from the list that holds this comment.
+            self.app:writeCache("comments",path,{items=page.items})
             if view then view:close() end
             self:showComments(title,path,page)
             self:notify("评论已发送")

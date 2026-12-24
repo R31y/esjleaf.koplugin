@@ -56,6 +56,7 @@ function app:account() return {account_key = "acct-ui54", auth_state = "AUTHENTI
 function app:accountStore() return account end
 function app:run(_, fn) return fn(client) end
 function app:cacheKey(kind, id) return "cache/" .. kind .. "/" .. tostring(id) end
+app.readCache, app.writeCache = App.readCache, App.writeCache
 local screens = Screens.new{app = app}
 screens.loadCovers = function() end
 function screens:task(fn, done) local ok, e = pcall(fn); if done then done(ok) end; assert(ok, e) end
@@ -138,6 +139,80 @@ do
     assert(top_view():getInputText() == "", "a draft leaked to another account")
     UIManager:close(top_view()); paint()
     app.account = own_account
+    -- Quotes take two grey lines above the text; the full text keeps them. Site times are shortened.
+    do
+        local quoted = assert(screens:showComments("书名", "/detail/1.html", {items = {{author = "丙", id = "9",
+            time = os.date("%Y") .. "-03-05 21:03:11", quote = string.rep("被引用的长评论", 60), text = "同意"},
+            {author = "丁", id = "10", time = "2019-12-01 08:00:00", text = "旧评论"}}})); paint()
+        local row = quoted.rows[2]
+        assert(row.body == "同意" and row.value == "3 月 5 日 21:03" and quoted.rows[1].value == "2019 年 12 月 1 日", "comment head: " .. row.value)
+        local function find_text(w, want)
+            if w.text == want then return w end
+            for _, c in ipairs(w) do local f = type(c) == "table" and find_text(c, want); if f then return f end end
+        end
+        local cell
+        for _, entry in ipairs(quoted.pages[1]) do if entry.item == row then cell = entry.widget end end
+        assert(find_text(cell, row.quote):getVisLineCount() == 2, "a quote takes more than two lines")
+        row.callback(); paint()
+        assert(top_view().text:find("被引用的长评论", 1, true) and top_view().text:find("同意", 1, true), "full text lost the quote")
+        UIManager:close(top_view()); quoted:close(); paint()
+    end
+    -- The saved list opens at once; the site's answer updates it in place. A cancelled update is
+    -- tried again, a failed one says so and keeps the list.
+    do
+        local pending, schedule = {}, UIManager.scheduleIn
+        UIManager.scheduleIn = function(_, _, fn) pending[#pending+1] = fn end
+        local unschedule = UIManager.unschedule
+        UIManager.unschedule = function(_, fn)
+            for i = #pending, 1, -1 do if pending[i] == fn then table.remove(pending, i) end end
+            return unschedule(UIManager, fn)
+        end
+        local function next_timer() local list = pending; pending = {}; for _, fn in ipairs(list) do fn() end; paint() end
+        local calls, answer = 0, nil
+        app.cached = function(_, kind, path, _, opts) calls = calls + 1; assert(kind == "comments" and path == "/forum/1/2.html"); return answer(opts) end
+        local first = {items = {{id = "1", author = "甲", text = "第一条"}}}
+        answer = function(opts) assert(not opts.quiet, "nothing on screen: the wait must be visible"); app:writeCache("comments", "/forum/1/2.html", first); return first end
+        screens:comments("第 2 章", "/forum/1/2.html"); paint()
+        local list = top_view()
+        assert(calls == 1 and #list.rows == 1 and list.caption == "第 2 章 · 1 条", "first load: " .. tostring(list.caption))
+        list:close(); paint()
+        answer = function(opts) assert(opts.quiet); return nil, {code = "CANCELLED", message = "x"} end
+        screens:comments("第 2 章", "/forum/1/2.html"); paint()
+        list = top_view()
+        assert(calls == 1 and #list.rows == 1 and list.caption:find("正在更新", 1, true), "the saved list did not open first")
+        -- The editor above the list postpones the update.
+        screens:writeComment("第 2 章", "/forum/1/2.html", nil, list); paint()
+        for _ = 1, 70 do next_timer() end
+        assert(calls == 1, "comments were requested under the editor")
+        UIManager:close(top_view()); paint()
+        next_timer(); assert(calls == 2 and #pending == 1, "a cancelled update was not tried again")
+        answer = function() return {items = {{id = "1", author = "甲", text = "第一条"}, {id = "2", author = "乙", text = "第二条"}}} end
+        local chrome_gen = list.render_generation
+        next_timer()
+        assert(not list.closed and #list.rows == 2 and list.rows[1].text == "乙" and list.caption == "第 2 章 · 2 条"
+            and list.render_generation == chrome_gen, "the open list was not updated in place")
+        answer = function() return nil, {code = "TIMEOUT", message = "x"} end
+        list.action_buttons.refresh.callback(); next_timer()
+        assert(#list.rows == 2 and list.notice and list.notice.text:find("更新失败", 1, true), "failed update")
+        -- A refresh by hand replaces the pending retry: one request, and the failure note goes.
+        answer = function() return nil, {code = "CANCELLED", message = "x"} end
+        list.action_buttons.refresh.callback()
+        assert(#pending == 1, "no retry pending")
+        calls = 0
+        answer = function() return {items = {{id = "2", author = "乙", text = "第二条"}}} end
+        list.action_buttons.refresh.callback(); paint()
+        for _ = 1, 3 do next_timer() end
+        assert(calls == 1 and list.notice == nil and #list.rows == 1, "refresh: " .. calls .. " requests")
+        answer = function() return nil, {code = "CANCELLED", message = "x"} end
+        list.action_buttons.refresh.callback()
+        assert(#pending == 1, "no retry pending before closing")
+        list:close(); paint()
+        calls = 0
+        for _ = 1, 3 do next_timer() end
+        assert(calls == 0 and #pending == 0, "a closed list was updated")
+        UIManager.scheduleIn, UIManager.unschedule = schedule, unschedule
+        assert(account:clearBrowseCache())
+    end
     print("PASS comments: newest first, CJK Ext-B kept, emoji dropped, order in place, full text/reply, drafts")
 end
 

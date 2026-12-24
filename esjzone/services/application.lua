@@ -127,6 +127,9 @@ function App:readCache(kind,args)
     cached.value.cache_state="cached"; cached.value.fetched_at=tonumber(cached.fetched_at)
     return cached.value
 end
+function App:writeCache(kind,args,value)
+    return (self:accountStore() or self.store):putCacheEntry(self:cacheKey(kind,args),kind,value,os.time())
+end
 function App:cached(kind,args,operation,options)
     options=options or {}
     local store=self:accountStore()

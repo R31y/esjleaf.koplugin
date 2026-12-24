@@ -1563,7 +1563,11 @@ function AccountDB:getCacheEntry(cache_key)
     return {value = entry.value, fetched_at = entry.fetched_at}
 end
 function AccountDB:putCacheEntry(cache_key, kind, value, fetched_at)
-    return self:putCache(cache_key, kind, value, nil, fetched_at)
+    local ok, err = self:putCache(cache_key, kind, value, nil, fetched_at)
+    if not ok or kind ~= "comments" then return ok, err end
+    -- One entry per chapter whose comments were opened: only the latest ones are kept.
+    return self.db:run([[DELETE FROM page_cache WHERE kind = 'comments' AND cache_key NOT IN (
+        SELECT cache_key FROM page_cache WHERE kind = 'comments' ORDER BY cached_at DESC, rowid DESC LIMIT 40);]])
 end
 
 function AccountDB:setSearchHistory(list)

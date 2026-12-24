@@ -128,12 +128,22 @@ function Rows:_expandableRow(item,inner)
 end
 -- Long-text row (comments): title and trailing value share the first line.
 function Rows:_bodyRow(item, inner, lines)
-    local head_h = K.px(30)
+    local head_h = K.px(28)
+    local value = K.text(item.value or "", {size=12, color=K.MUTED, width=math.floor(inner * 0.5)})
     local head = OverlapGroup:new{dimen=Geom:new{w=inner, h=head_h}, allow_mirroring=false,
-        LeftContainer:new{dimen=Geom:new{w=inner, h=head_h}, K.text(item.text, {size=16, bold=true, width=math.floor(inner * 0.5)})},
-        RightContainer:new{dimen=Geom:new{w=inner, h=head_h}, K.text(item.value or "", {size=12, color=K.MUTED, width=math.floor(inner * 0.5)})}}
-    local cell = VerticalGroup:new{align="left", K.vspace(K.px(6)), head,
-        K.box(item.body, {width=inner, size=15, lines=lines or item.body_lines or 8}), K.vspace(K.px(8)), K.rule(inner)}
+        LeftContainer:new{dimen=Geom:new{w=inner, h=head_h}, K.text(item.text, {size=14, bold=true,
+            width=inner - value:getSize().w - K.px(12)})},
+        RightContainer:new{dimen=Geom:new{w=inner, h=head_h}, value}}
+    local cell = VerticalGroup:new{align="left", K.vspace(K.px(6)), head}
+    if item.quote then
+        local bar, gap = K.px(2), K.px(10)
+        local quote = K.box(item.quote, {width=inner - bar - gap, size=12, color=K.MUTED, lines=2})
+        cell[#cell+1] = HorizontalGroup:new{align="top", K.rule(bar, {h=quote:getSize().h}), K.hspace(gap), quote}
+        cell[#cell+1] = K.vspace(K.px(4))
+    end
+    cell[#cell+1] = K.box(item.body, {width=inner, size=15, lines=lines or item.body_lines or 8})
+    cell[#cell+1] = K.vspace(K.px(10))
+    cell[#cell+1] = K.rule(inner)
     if not item.callback then return cell end
     return K.tap(cell, function() if not self.closed then item.callback() end end)
 end
@@ -258,6 +268,11 @@ function Rows:renderBody(width, height)
         self._group = nil
         return CenterContainer:new{dimen=Geom:new{w=width, h=height},
             K.text(self.empty_text or "暂无内容", {size=17, color=K.MUTED})}
+    end
+    -- A list can open at a row other than its first (the chapter being read).
+    if self.start_index then
+        self.page = self._page_of[self.start_index] or self.page
+        self.start_index = nil
     end
     self.page = math.max(1, math.min(self.page, #self.pages))
     -- Widgets of the previously rendered page belong to the old body, which the Shell frees.

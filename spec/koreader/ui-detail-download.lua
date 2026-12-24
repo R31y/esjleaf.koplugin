@@ -250,6 +250,55 @@ do
     assert(cat.toolbar_buttons and cat.toolbar_buttons.sort and cat.toolbar_buttons.locate
         and cat.toolbar_buttons.volumes and cat.toolbar_buttons.search and cat.toolbar_buttons.download,
         "catalog lacks 5-button toolbar")
+    -- Opens on the page of the chapter being read.
+    local function shows_current(v)
+        for _, entry in ipairs(v.pages[v.page]) do if entry.item.mark then return true end end
+    end
+    assert(shows_current(cat), "the catalog did not open at the current chapter")
+    -- Page track: one page per position, a drag previews without building, lifting builds once.
+    if cat:pageCount() >= 4 then
+        local bar = assert(cat.scrubber, "no page track in a long catalog")
+        local function gesture(ges, x, y, from)
+            UIManager:sendEvent(Event:new("Gesture", {ges = ges, pos = Geom:new{x = x, y = y, w = 0, h = 0},
+                start_pos = from and Geom:new{x = from[1], y = from[2], w = 0, h = 0} or nil,
+                direction = ges == "swipe" and "east" or nil, end_pos = ges == "swipe" and Geom:new{x = from[1], y = from[2], w = 0, h = 0} or nil,
+                time = require("ui/time").now()}))
+            paint()
+        end
+        local d, pages = bar.dimen, cat:pageCount()
+        local mid = d.y + math.floor(d.h / 2)
+        local function x_of(page) return d.x + bar:_offset(page) end
+        for page = 1, pages do assert(bar:pageAt(x_of(page)) == page, "page track position " .. page) end
+        assert(#bar.marks >= 2 and bar[1].text:find(" / 58 章", 1, true) or bar[1].text:find(" / 60 章", 1, true),
+            "page track label: " .. bar[1].text)
+        gesture("tap", x_of(pages), mid)
+        assert(cat.page == pages, "a tap on the track did not change the page")
+        local built = cat.body_generation
+        -- The finger leaves the strip while dragging and is lifted over the list.
+        gesture("pan", x_of(2), d.y - 200, {x_of(pages), mid})
+        assert(bar.shown == 2 and cat.page == pages and cat.body_generation == built, "dragging built pages")
+        gesture("pan_release", x_of(2), d.y - 200)
+        assert(cat.page == 2 and cat.body_generation == built + 1, "lifting the finger did not open the page")
+        -- A quick drag arrives as a swipe: it must follow the track, not turn one page.
+        gesture("swipe", x_of(2), mid, {x_of(pages), mid})
+        assert(cat.page == pages, "a quick drag turned a page instead of following the track")
+        -- A drag that began in the list belongs to the list.
+        gesture("pan", x_of(1), mid, {x_of(1), 300})
+        assert(bar.dragging == nil and cat.page == pages, "a drag from the list moved the track")
+        -- A drag whose end was lost does not take over later gestures.
+        for _, ending in ipairs({"touch", "Suspend", "pan"}) do
+            gesture("pan", x_of(2), mid, {x_of(pages), mid})
+            assert(bar.dragging and bar.shown == 2)
+            if ending == "touch" then gesture("touch", x_of(1), 300)
+            elseif ending == "pan" then gesture("pan", x_of(1), 320, {x_of(1), 300}) else UIManager:broadcastEvent(Event:new("Suspend")) end
+            assert(not bar.dragging and bar.shown == pages and cat.page == pages, "an unfinished drag survived " .. ending)
+            gesture("pan_release", x_of(1), 300)
+            assert(cat.page == pages, "a lost drag changed the page after " .. ending)
+        end
+        gesture("hold", x_of(1), mid); gesture("hold_release", x_of(1), mid)
+        assert(cat.page == 1, "press, wait and lift did not select the page")
+    end
+    cat:goToPage(1); paint()
     local y0 = cat.toolbar_buttons.sort.dimen.y
     for _, k in ipairs({"sort", "locate", "volumes", "search", "download"}) do
         local b = cat.toolbar_buttons[k]
@@ -389,6 +438,47 @@ do
     local still_ready = svcs.download:list()[1]
     assert(still_ready and still_ready.state == "READY" and still_ready.publication,
         "stale jobDetail overwrote completed READY job: state=" .. tostring(still_ready and still_ready.state))
+    -- Continuing at the website's position: it is asked again, and a position that is no longer
+    -- ahead of this device changes nothing here.
+    do
+        local entries = {}
+        for i = 1, 5 do entries[i] = {kind = "chapter", chapter_key = "/forum/78/" .. i .. ".html", title = "第 " .. i .. " 话"} end
+        local shelf_book = {book_id = "78", title = "续读书", entries = entries}
+        assert(svcs.store:saveProgress({book_id = "78", chapter_key = entries[3].chapter_key, local_seq = 1, updated_at = os.time()}))
+        local site, accepted, opened = nil, 0, nil
+        local real_sync, real_run, real_task, real_read = host.syncService, host.app.run, host.screens.task, host.screens.read
+        host.syncService = function() return {remoteHistory = function() return {book_id = "78", chapter_key = site} end,
+            acceptRemote = function() accepted = accepted + 1; return true end} end
+        host.app.run = function(_, _, fn) return fn() end
+        host.screens.task = function(_, fn) fn() end
+        host.screens.read = function(_, _, list) opened = list[1].chapter_key end
+        for _, at in ipairs({2, 3}) do
+            site = entries[at].chapter_key
+            host.screens:continueRemote(shelf_book, true); paint()
+            local message
+            for _, w in ipairs(UIManager._window_stack) do
+                if not w.widget.toast and (w.widget.text or ""):find("已保留本机进度", 1, true) then message = w.widget end
+            end
+            assert(accepted == 0 and opened == nil and message, "went back to chapter " .. at)
+            UIManager:close(message); paint()
+        end
+        site = entries[5].chapter_key
+        -- The position here cannot be read: nothing is replaced either.
+        local real_store = host.app.accountStore
+        host.app.accountStore = function()
+            return setmetatable({getProgress = function() return nil, {code = "STORAGE_BUSY"} end}, {__index = svcs.store})
+        end
+        host.screens:continueRemote(shelf_book, true); paint()
+        host.app.accountStore = real_store
+        assert(accepted == 0 and opened == nil, "an unreadable local position was replaced")
+        host.screens:continueRemote(shelf_book, true)
+        assert(accepted == 1 and opened == site, "a later website position did not open")
+        -- Chosen explicitly in the sync menu, an earlier position is accepted.
+        site = entries[2].chapter_key
+        host.screens:continueRemote(shelf_book)
+        assert(accepted == 2 and opened == site, "the explicit choice was refused")
+        host.syncService, host.app.run, host.screens.task, host.screens.read = real_sync, real_run, real_task, real_read
+    end
     host.screens:exit(); paint()
     print("PASS jobDetail: real Press activates focused footer (not row 1), stale view never overwrites READY")
 end

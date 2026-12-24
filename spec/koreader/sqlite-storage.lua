@@ -297,6 +297,12 @@ end)()
     assert(urls["7"] == "https://example.invalid/7.png" and urls["8"] == false and urls["9"] == nil)
     assert(global:putCacheEntry("cache/home/x", "home", {items = {1}}, 100))
     assert(store:putCacheEntry("cache/home/x", "home", {items = {2}}, 200))
+    -- Comments are cached per opened chapter: the 40 latest stay, other pages are not touched.
+    for _, db in ipairs({store, global}) do
+        for i = 1, 45 do assert(db:putCacheEntry("cache/comments/" .. i, "comments", {items = {i}}, 1000 + i)) end
+        assert(db:getCacheEntry("cache/comments/5") == nil and db:getCacheEntry("cache/comments/6").value.items[1] == 6
+            and db:getCacheEntry("cache/comments/45") and db:getCacheEntry("cache/home/x"), "comment cache limit")
+    end
     assert(global:getCacheEntry("cache/home/x").value.items[1] == 1 and store:getCacheEntry("cache/home/x").fetched_at == 200)
     assert(global:setSearchHistory({"a", "b", "a"}) and table.concat(global:getSearchHistory(), ",") == "a,b")
     assert(global:setSeenUpdate("7", "ch-3") and global:getSeenUpdates()["7"] == "ch-3")

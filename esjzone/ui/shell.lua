@@ -344,7 +344,29 @@ function Shell:_pagerLabel()
     local total = self.total_books and math.max(pages, math.ceil(self.total_books / (self.page_size or 1)))
     return self.page .. " / " .. (total or (pages .. (self.on_next and "+" or "")))
 end
+-- Long lists that describe their pages (self.scrub: label(view, page), marks(view)) get a page track
+-- instead of the page number, where fingers can drag it and it is wide enough to aim at.
+function Shell:_wantsScrubber(width)
+    return self.scrub ~= nil and self.on_next == nil and self:pageCount() >= 4 and Device:isTouchDevice()
+        and width - 2 * K.px(T.MARGIN) - 2 * K.px(T.HIT) >= K.px(200)
+end
+function Shell:_scrubPager(width)
+    local h, margin = K.px(T.HIT), K.px(T.MARGIN)
+    local pages = self:pageCount()
+    self.pager_label, self.pager_jump = nil, nil
+    self.prev_button = self:_button("‹", h, h, function() self:onPrevPage() end,
+        {size=22, enabled=self.page > 1, align="left"})
+    self.next_button = self:_button("›", h, h, function() self:onNextPage() end,
+        {size=22, enabled=self.page < pages, align="right"})
+    self.scrubber = require("esjzone.ui.scrubber"):new{width=width - 2 * margin - 2 * h, height=h, page=self.page,
+        pages=pages, marks=self.scrub.marks(self), label=function(page) return self.scrub.label(self, page) end,
+        show_parent=self, on_select=function(page) return self:goToPage(page) end}
+    return HorizontalGroup:new{align="center", K.hspace(margin), self.prev_button, self.scrubber, self.next_button,
+        K.hspace(margin)}
+end
 function Shell:_pager(width)
+    if self:_wantsScrubber(width) then return self:_scrubPager(width) end
+    self.scrubber = nil
     local pages = self:pageCount()
     local h, side = K.px(T.HIT), math.min(K.px(96), math.floor((width - 2 * K.px(T.MARGIN)) / 3))
     self.prev_button = self:_button("‹ 上一页", side, h, function() self:onPrevPage() end,
@@ -360,7 +382,10 @@ function Shell:_pager(width)
     return HorizontalGroup:new{align="center", K.hspace(margin), self.prev_button, self.pager_jump, self.next_button,
         K.hspace(margin)}
 end
-function Shell:_pagerFocus() return {self.prev_button, self.pager_jump, self.next_button} end
+function Shell:_pagerFocus()
+    if self.scrubber then return {self.prev_button, self.next_button} end
+    return {self.prev_button, self.pager_jump, self.next_button}
+end
 function Shell:_open(widget)
     if self.open_window then return self.open_window(widget) end
     UIManager:show(widget)
@@ -409,8 +434,10 @@ function Shell:_updatePager(width)
     local slot = self._pager_slot
     if not slot then return false end
     local wanted = self:_hasPager()
-    if wanted and self.pager_label and slot[1] and slot[1] ~= self._pager_blank then
-        self.pager_label:setText(self:_pagerLabel())
+    if wanted and slot[1] and slot[1] ~= self._pager_blank
+        and (self.scrubber ~= nil) == self:_wantsScrubber(width) then
+        if self.scrubber then self.scrubber:update(self.page, self:pageCount(), self.scrub.marks(self))
+        else self.pager_label:setText(self:_pagerLabel()) end
         self.prev_button:enableDisable(self.page > 1)
         self.next_button:enableDisable(self.page < self:pageCount() or self.on_next ~= nil)
         return true
@@ -419,7 +446,7 @@ function Shell:_updatePager(width)
     if wanted then
         slot[1] = self:_pager(width)
     else
-        self.prev_button, self.next_button, self.pager_label, self.pager_jump = nil, nil, nil, nil
+        self.prev_button, self.next_button, self.pager_label, self.pager_jump, self.scrubber = nil, nil, nil, nil, nil
         slot[1] = self._pager_blank
     end
     if previous and previous ~= slot[1] and previous ~= self._pager_blank then previous:free() end
@@ -517,7 +544,7 @@ function Shell:rebuild()
         self._pager_slot[1] = self:_pager(width)
         self.layout[#self.layout+1] = self:_pagerFocus()
     else
-        self.prev_button, self.next_button, self.pager_label, self.pager_jump = nil, nil, nil, nil
+        self.prev_button, self.next_button, self.pager_label, self.pager_jump, self.scrubber = nil, nil, nil, nil, nil
     end
     local page = VerticalGroup:new{align="left", top, self._viewport}
     if strip then page[#page+1] = strip end

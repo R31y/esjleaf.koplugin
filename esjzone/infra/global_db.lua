@@ -432,7 +432,11 @@ function GlobalDB:getCacheEntry(cache_key)
     return {value = entry.value, fetched_at = entry.cached_at}
 end
 function GlobalDB:putCacheEntry(cache_key, kind, value, fetched_at)
-    return self:putAnonCache(cache_key, kind, value, fetched_at)
+    local ok, err = self:putAnonCache(cache_key, kind, value, fetched_at)
+    if not ok or kind ~= "comments" then return ok, err end
+    -- Same limit as in the account store: one entry per opened chapter, the 40 latest are kept.
+    return self.db:run([[DELETE FROM anon_page_cache WHERE kind = 'comments' AND cache_key NOT IN (
+        SELECT cache_key FROM anon_page_cache WHERE kind = 'comments' ORDER BY cached_at DESC, rowid DESC LIMIT 40);]])
 end
 
 -- Anonymous page cache

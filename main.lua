@@ -964,7 +964,8 @@ function ESJ:bindScreens()
         screens:showWindow(view)
         return view
     end
-    screens.continueRemote=function(_,book)
+    -- only_ahead: offered because the website seemed further; it may have moved back since.
+    screens.continueRemote=function(_,book,only_ahead)
         screens:task(function()
             local sync,e=self:syncService(); if not sync then return screens:error(e) end
             local remote,re=self.app:run("加载中…",function() return sync:remoteHistory(book.book_id) end)
@@ -973,6 +974,9 @@ function ESJ:bindScreens()
             if not target then return screens:error{code="REMOTE_UNKNOWN",message="网站没有这本书的阅读记录"} end
             for _,entry in ipairs(book.entries or {}) do
                 if entry.chapter_key==target or entry.source_url==target then
+                    if only_ahead and not screens:isAheadOfLocal(book,entry) then
+                        return screens:info("网站进度现在是「"..(entry.title or "未命名章节").."」，无法确认比本机更靠后。已保留本机进度。")
+                    end
                     local ok,ae=sync:acceptRemote(tostring(book.book_id),remote)
                     if not ok then return screens:error(ae) end
                     return screens:read(book,{entry},false)

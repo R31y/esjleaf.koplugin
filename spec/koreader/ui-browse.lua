@@ -237,8 +237,8 @@ do
         {book_id = "5", title = "记录", chapter_title = "第 3 话", precision = "chapter"},
         {book_id = "6", title = "收藏", chapter_title = "第 9 话"},
     }
-    local want = {{"看到 第 80 话", "有更新 · 第 86 话"}, {"看到 第 26 话", "最新 第 26 话"}, {"第 56 话"}, {"已下载 24 章"},
-        {"看到 第 3 话"}, {"第 9 话"}}
+    local want = {{"有更新 · 第 86 话", "读到 第 80 话"}, {"读到最新 · 第 26 话"}, {"第 56 话"}, {"已下载 24 章"},
+        {"读到 第 3 话"}, {"第 9 话"}}
     for i, book in ipairs(list) do
         local lib = Library:new{title = "书架", books = {book}}
         UIManager:show(lib); paint()
@@ -248,6 +248,15 @@ do
         end
         local cover, texts = cell.child[1], cell.child[3]
         assert(texts[1]:getSize().h + texts[2]:getSize().h <= cover:getSize().h, "card text runs into its bottom lines")
+        lib:close(); paint()
+    end
+    -- Favorites: "not started" needs both the website and this device to have no position.
+    for id, unread in pairs({["1"] = false, ["2"] = true}) do
+        local lib = Library:new{title = "书架", tab = "favorites", read_here = {["1"] = true},
+            books = {{book_id = id, title = "书", latest_title = "第 9 话"}}}
+        UIManager:show(lib); paint()
+        local function shows(text) return find(lib.cells[1], function(w) return w.text == text end) ~= nil end
+        assert(shows("最新 第 9 话") and shows("还没开始") == unread, "unread label of book " .. id)
         lib:close(); paint()
     end
     print("PASS cards: position, newest chapter, stored chapters; long titles stay inside")
@@ -426,6 +435,42 @@ do
     catalog = {entries = {{kind = "volume", title = "卷"}, {chapter_key = "/forum/7/1.html"}, {chapter_key = "/forum/7/2.html"},
         {chapter_key = "/forum/7/3.html"}, {chapter_key = "/forum/7/4.html"}}}
     assert(lead_screens:continueLead().ratio == 0.75, "position in the whole book")
+    -- The website read further, seen after the last reading here: offered, and only then.
+    do
+        local shelf_page = {fetched_at = t + 10, items = {{book_id = "7", precision = "chapter", chapter_key = "/forum/7/4.html"}}}
+        catalog.book_id = "7"; catalog.entries[5].title = "第 4 章"
+        local pages = {history = shelf_page}
+        local plain_read = lead_screens.app.readCache
+        lead_screens.app.readCache = function(_, kind) if kind == "detail" then return catalog end; return pages[kind] end
+        assert(lead_screens:continueLead().remote == nil, "offered without a way to continue there")
+        local continued
+        local only_ahead
+        lead_screens.continueRemote = function(_, b, o) continued, only_ahead = b, o end
+        local ahead = assert(lead_screens:continueLead().remote, "the website's position is not offered")
+        assert(ahead.title == "第 4 章"); ahead.callback(); assert(continued == catalog and only_ahead == true)
+        assert(lead_screens:isAheadOfLocal(catalog, catalog.entries[5]) and not lead_screens:isAheadOfLocal(catalog, catalog.entries[4])
+            and not lead_screens:isAheadOfLocal(catalog, catalog.entries[2]), "position against this device")
+        shelf_page.fetched_at = t - 10
+        assert(lead_screens:continueLead().remote == nil, "a listing older than the last reading was used")
+        shelf_page.fetched_at = t + 10; shelf_page.items[1].chapter_key = "/forum/7/2.html"
+        assert(lead_screens:continueLead().remote == nil, "an earlier website position was offered")
+        pages = {favorites = {fetched_at = t + 10, items = {{book_id = "7", last_viewed_title = "第 4　章 "}}}}
+        assert(lead_screens:continueLead().remote, "the favorites title was not matched")
+        catalog.entries[2].title = "第 4 章"
+        assert(lead_screens:continueLead().remote == nil, "an ambiguous title was matched")
+        lead_screens.app.readCache = plain_read
+        -- On the card: its own target above the gauge; the rest of the card still continues here.
+        local here, there = 0, 0
+        local card = Library:new{title = "书架", books = books_list(2), reserve_lead = true, lead = {title = "合成作品 7",
+            subtitle = "第 3 章", ratio = 0.5, callback = function() here = here + 1 end,
+            remote = {title = "第 4 章", callback = function() there = there + 1 end}}}
+        UIManager:show(card); paint()
+        if card.lead_hint then
+            tap(card.lead_hint); assert(there == 1 and here == 0, "the hint did not open the website position")
+        else assert(card._body_h < K.px(400), "no room for the hint in a normal window") end
+        card.lead.callback(); assert(here == 1)
+        card:close(); paint()
+    end
     catalog = nil
     -- Two local books saved in the same second: the later save is the most recent.
     local path12 = evidence .. "/lead-12.epub"
@@ -730,6 +775,43 @@ do
     local shelf = {}
     for i = 1, 30 do shelf[i] = {book_id = "r" .. i, title = "书 " .. i, latest_title = "第 2 话", has_update = i == 1} end
     results["cache:favorites"] = function(key) if key == "nil" then return {items = shelf, next_cursor = "/r2", fetched_at = os.time()} end end
+    -- Books with an update come first, per website page; the site's order is one choice away.
+    do
+        local function shelf_books(prefix, updated)
+            local list = {}
+            for i = 1, 4 do list[i] = {book_id = prefix .. i, title = prefix .. i, latest_title = "9", last_viewed_title = updated[i] and "8" or "9",
+                has_update = updated[i] or false} end
+            return list
+        end
+        local function ids(v) local o = {}; for i, b in ipairs(v.books) do o[i] = b.book_id end; return table.concat(o, " ") end
+        local restore_favorites, restore_states = results.favorites, screens.root_states
+        screens.root_states = nil
+        results.favorites = function() return {items = shelf_books("s", {[2] = true, [4] = true}), fetched_at = os.time()} end
+        local sorted = screens:bookList("favorites", nil, nil, nil, true); paint()
+        sorted = sorted or screens.library
+        assert(ids(sorted) == "s2 s4 s1 s3", "updates are not first: " .. ids(sorted))
+        local merged = screens:books("x", {items = shelf_books("u", {[3] = true}), fetched_at = os.time()}, nil,
+            {sort = "updates", previous_books = sorted.books, title = "x"}); paint()
+        assert(ids(merged) == "s2 s4 s1 s3 u3 u1 u2 u4", "a later website page moved earlier books: " .. ids(merged))
+        merged:close(); paint()
+        assert(global:setPreferences({shelf_sort = "site"}))
+        local site = screens:books("x", {items = shelf_books("s", {[2] = true, [4] = true}), fetched_at = os.time()}, nil,
+            {sort = screens:shelfSort(), title = "x"}); paint()
+        assert(ids(site) == "s1 s2 s3 s4", "site order: " .. ids(site))
+        -- Choosing an order drops the list saved when it was last used.
+        screens:rootState("favorites", {sort = "updates", books = {}, fetched_at = os.time()})
+        local list_books, asked = screens.bookList, nil
+        screens.bookList = function(_, kind) asked = kind end
+        local sheet = screens:chooseShelfSort(); paint()
+        assert(sheet.buttons[2][1].text:find("收藏顺序", 1, true) and sheet.buttons[2][1].font_bold, "current order not marked")
+        sheet.buttons[1][1].callback(); paint()
+        screens.bookList = list_books
+        assert(asked == "favorites" and screens:shelfSort() == "updates" and screens:rootState("favorites") == nil,
+            "an old list survived the change of order")
+        site:close(); paint()
+        assert(global:setPreferences({shelf_sort = "updates"}))
+        results.favorites, screens.root_states = restore_favorites, restore_states
+    end
     results.favorites = function() return {items = {{book_id = "r99", title = "末尾"}}, next_cursor = "/r3", fetched_at = os.time()} end
     screens.root_states = nil
     local recent = account_store.listRecentProgress
