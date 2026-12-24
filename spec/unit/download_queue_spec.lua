@@ -1,8 +1,8 @@
-local DownloadQueue = require("esjzone.services.download_queue")
-local Download = require("esjzone.services.download")
-local Reading = require("esjzone.services.reading")
-local Epub = require("esjzone.infra.epub")
-local Hash = require("esjzone.infra.hash")
+local DownloadQueue = require("esjleaf.services.download_queue")
+local Download = require("esjleaf.services.download")
+local Reading = require("esjleaf.services.reading")
+local Epub = require("esjleaf.infra.epub")
+local Hash = require("esjleaf.infra.hash")
 local MemoryStore = require("spec.helpers.memory_store")
 
 local function tmpdir()
@@ -431,7 +431,7 @@ return function(t)
     end)
 
     t.test("Bus:ensureSession resets on a new account or generation, pushes new cookies, else does nothing", function()
-        local Bus = require("esjzone.worker.bus")
+        local Bus = require("esjleaf.worker.bus")
         local b = Bus.new{staging_dir = tmpdir(), config = {origin = "http://127.0.0.1:9", test_mode = true}}
         local resets, pushes = 0, 0
         local on_changed, update = b.onSessionChanged, b.updateCookies
@@ -468,7 +468,7 @@ return function(t)
     end)
 
     t.test("Bus:updateCookies updates _config.cookies without resetting Retry-After", function()
-        local Bus = require("esjzone.worker.bus")
+        local Bus = require("esjleaf.worker.bus")
         local b = Bus.new{staging_dir = tmpdir(), config = {origin = "http://127.0.0.1:9", test_mode = true}}
         b._retry_until = 99999
         b._retry_until_gen = 0

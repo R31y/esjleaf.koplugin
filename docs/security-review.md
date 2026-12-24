@@ -15,7 +15,7 @@
 
 ## 技能扫描及人工判读
 
-verify-module：0 error；1 warning 是扫描器不识别 esjzone/ 下 Lua 布局。verify-quality 不支持 Lua，files_scanned=0，不能把输出 passed 当作代码质量证明；另运行真实 luacheck 与单元/集成测试。verify-change在尚无HEAD的初始仓库报告0变更，未作为差异审查证明；实际使用git staged diff/check和人工文件所有权审查。
+verify-module：0 error；1 warning 是扫描器不识别 esjleaf/ 下 Lua 布局。verify-quality 不支持 Lua，files_scanned=0，不能把输出 passed 当作代码质量证明；另运行真实 luacheck 与单元/集成测试。verify-change在尚无HEAD的初始仓库报告0变更，未作为差异审查证明；实际使用git staged diff/check和人工文件所有权审查。
 
 verify-security 扫描可识别的 Python/脚本，报告 live_probe.py 四项路径风险，逐项判读为误报：
 

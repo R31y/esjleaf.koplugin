@@ -1,4 +1,4 @@
-local Telemetry = require("esjzone.infra.telemetry")
+local Telemetry = require("esjleaf.infra.telemetry")
 
 return function(t)
     t.test("Telemetry is disabled cleanly and records counters/timings when enabled", function()

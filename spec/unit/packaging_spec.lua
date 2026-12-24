@@ -1,5 +1,5 @@
 return function(t)
-    local Packaging = require("esjzone.domain.packaging")
+    local Packaging = require("esjleaf.domain.packaging")
     local MIB = 1024 * 1024
 
     t.test("Packaging.limits selects Paperwhite vs Scribe budgets", function()

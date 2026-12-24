@@ -29,7 +29,7 @@ Commands executed in Ubuntu-24.04 via WSL:
 cd /mnt/e/aigent/esjzone.koplugin
 luajit .work/reading-run.lua
 python3 spec/unit/reading_epub_test.py
-luacheck esjzone/infra/epub.lua esjzone/services/reading.lua esjzone/services/download.lua esjzone/koreader/reader_port.lua esjzone/koreader/worker.lua --std luajit --no-max-line-length
+luacheck esjleaf/infra/epub.lua esjleaf/services/reading.lua esjleaf/services/download.lua esjleaf/koreader/reader_port.lua esjleaf/koreader/worker.lua --std luajit --no-max-line-length
 ```
 
 `.work/reading-run.lua` is an untracked convenience harness that invokes the same returned test suite with a minimal `t.test` function. The maintained `scripts/test-unit.sh` runs the suite using the shared runner. Tests use only invented text, localhost-independent fake services, and a synthetic image; no real accounts or novels.

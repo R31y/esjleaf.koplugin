@@ -15,12 +15,12 @@ local BB=require("ffi/blitbuffer")
 local ffi=require("ffi")
 local Jpeg=require("ffi/jpeg")
 local clock=require("socket").gettime
-local App=require("esjzone.services.application")
-local CoverCodec=require("esjzone.infra.cover_codec")
-local CoverJob=require("esjzone.worker.cover_job")
-local Covers=require("esjzone.services.covers")
-local Library=require("esjzone.ui.library")
-local Screens=require("esjzone.ui.screens")
+local App=require("esjleaf.services.application")
+local CoverCodec=require("esjleaf.infra.cover_codec")
+local CoverJob=require("esjleaf.worker.cover_job")
+local Covers=require("esjleaf.services.covers")
+local Library=require("esjleaf.ui.library")
+local Screens=require("esjleaf.ui.screens")
 
 local function read(path) local f=assert(io.open(path,"rb")); local s=f:read("*a"); f:close(); return s end
 
@@ -126,7 +126,7 @@ http.fetchAsset=function(self,url,opts)
 end
 local screens=Screens.new{app={store=cold.store,client={}}}
 screens.cover_service=cold
-require("esjzone.ui.kit").setCoverLoader(function(token) return cold:image(token) end)
+require("esjleaf.ui.kit").setCoverLoader(function(token) return cold:image(token) end)
 local t0=clock()
 local view=Library:new{title="封面回归",books=books,cover_path=function(book) return cold:token(book) end}
 UIManager:show(view); UIManager:forceRePaint()
@@ -184,17 +184,17 @@ fetched_release()
 
 -- 6. A slot whose stored cover failed to load shows the jacket and reloads the same token later.
 local fails=true
-require("esjzone.ui.kit").setCoverLoader(function(token) if fails then return nil end return cold:image(token) end)
-local slot=require("esjzone.ui.kit").cover{path=cold:token(books[1]),title="重试",width=100,height=150}
+require("esjleaf.ui.kit").setCoverLoader(function(token) if fails then return nil end return cold:image(token) end)
+local slot=require("esjleaf.ui.kit").cover{path=cold:token(books[1]),title="重试",width=100,height=150}
 fails=false
 assert(slot:setCoverPath(cold:token(books[1]))==true,"an unchanged token reloads while the jacket is shown")
 assert(slot:setCoverPath(cold:token(books[1]))==false,"a loaded cover is not reloaded")
 slot:free()
 print("PASS native cover job + commit + cold SQLite render + slot repaint + EPUB PNG export")
 -- 7. Real window stack: the topmost uncovered view owns the queue; a fullscreen window above
---    (another ESJReader view, ReaderUI) pauses it; closing any view wakes the one underneath;
+--    (another ESJLeaf view, ReaderUI) pauses it; closing any view wakes the one underneath;
 --    a resize registers the queue again.
-local Shell=require("esjzone.ui.shell")
+local Shell=require("esjleaf.ui.shell")
 local jobs,submitted={},0
 local fbus={isPaused=function() return false end,
     submit=function(_,_,payload,_,cb) submitted=submitted+1; jobs[#jobs+1]={id=payload.book_id,cb=cb}; return "j"..submitted end}
@@ -230,7 +230,7 @@ assert(lq._target==nil and submitted==before,"nothing runs behind a fullscreen r
 -- A non-ESJ fullscreen window closing sends no event; repainting the uncovered shelf wakes it.
 UIManager:close(reader); UIManager:forceRePaint()
 assert(lq._target and lq._target.owner==tostring(under),"the shelf continues once the reader closes")
--- Exiting another ESJReader host closes only its own views; this shelf keeps its queue.
+-- Exiting another ESJLeaf host closes only its own views; this shelf keeps its queue.
 local screens2=Screens.new{app=screens.app}
 screens2.cover_service=lq
 local other=Library:new{title="另一宿主",books={{book_id="700",title="x",cover_url="https://covers.invalid/q700.png"}},
@@ -261,7 +261,7 @@ lq:setEnabled(false); assert(next(lq._views)==nil)
 lq:setEnabled(true); screens:requeueOpenCovers()
 require("ffi/util").usleep(150000); UIManager:_checkTasks()
 assert(lq._views[tostring(under)] and lq._target and lq._target.owner==tostring(under),"re-enabled covers re-register open views")
--- A reconnect broadcast while only ESJReader views are open (no plugin host) reaches them.
+-- A reconnect broadcast while only ESJLeaf views are open (no plugin host) reaches them.
 local reconnects=0
 Shell.on_network_connected=function() reconnects=reconnects+1 end
 UIManager:broadcastEvent(require("ui/event"):new("NetworkConnected"))

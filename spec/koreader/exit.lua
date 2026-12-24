@@ -13,7 +13,7 @@ local Event=require("ui/event")
 local Geom=require("ui/geometry")
 local PluginLoader=require("pluginloader")
 local plugin
-for _,item in ipairs(PluginLoader:loadPlugins()) do if item.name=="esjzone" then plugin=item end end
+for _,item in ipairs(PluginLoader:loadPlugins()) do if item.name=="esjleaf" then plugin=item end end
 local shown,tab=0,nil
 local menu={activation_menu="swipe_tap",registerToMainMenu=function() end,
     _getTabIndexFromLocation=function() return 7 end,
@@ -41,17 +41,17 @@ local function closeButton(view)
 end
 local function menuItem()
     local items={}; host:addToMainMenu(items)
-    return assert(items.esjzone)
+    return assert(items.esjleaf)
 end
 local completed=false
 UIManager:scheduleIn(0.2,function()
     local success,err=xpcall(function()
         local item=menuItem()
-        assert(item.text_func()=="ESJReader")
+        assert(item.text_func()=="ESJLeaf")
         host:launch()
         local view=assert(screens.library)
         closeButton(view)
-        assert(item.text_func()=="退出 ESJReader")
+        assert(item.text_func()=="退出 ESJLeaf")
         local x=math.floor(Device.screen:getWidth()/2)
         gesture("tap",x,4)
         assert(shown==1 and tab==7,"top tap did not reach host menu")
@@ -72,7 +72,7 @@ UIManager:scheduleIn(0.2,function()
         local close=closeButton(view)
         tap(close)
         assert(shown==3,"header close tap opened host menu")
-        assert(not screens:hasOpenWindows() and item.text_func()=="ESJReader","root close left plugin windows")
+        assert(not screens:hasOpenWindows() and item.text_func()=="ESJLeaf","root close left plugin windows")
         local books={}
         for n=1,13 do books[n]={title="Synthetic book "..n} end
         local labels={}
@@ -91,7 +91,7 @@ UIManager:scheduleIn(0.2,function()
                 gesture("swipe",x,math.floor(Device.screen:getHeight()/2),"east")
                 assert(root_view.page==1,"east swipe did not return to the first page")
             end
-            -- Every root page closes ESJReader from its rightmost header action.
+            -- Every root page closes ESJLeaf from its rightmost header action.
             tap(closeButton(root_view))
             assert(not screens:hasOpenWindows(),"root close left a window")
         end
@@ -100,7 +100,7 @@ UIManager:scheduleIn(0.2,function()
         screens.loadDiscovery=function() end
         screens.exiting=false
         local feed=assert(screens:discovery())
-        assert(feed.nav.active=="discover" and feed.name=="esjzone_feed")
+        assert(feed.nav.active=="discover" and feed.name=="esjleaf_feed")
         tap(closeButton(feed))
         assert(not screens:hasOpenWindows(),"discovery close left a window")
         screens.loadDiscovery=load
@@ -118,12 +118,12 @@ UIManager:scheduleIn(0.2,function()
         item.callback()
         assert(not screens:hasOpenWindows(),"menu exit left child or dialog windows")
         assert(UIManager._window_stack[#UIManager._window_stack].widget==background,"exit did not restore host window")
-        assert(item.text_func()=="ESJReader")
+        assert(item.text_func()=="ESJLeaf")
         assert(screens:libraryView{title="迟到页面",nav_key="browse",books={}}==nil)
         screens:info("迟到通知")
         assert(not screens:hasOpenWindows() and screens.library==nil,"late callback reopened a plugin window")
         item.callback()
-        assert(screens:hasOpenWindows() and item.text_func()=="退出 ESJReader","menu entry did not relaunch")
+        assert(screens:hasOpenWindows() and item.text_func()=="退出 ESJLeaf","menu entry did not relaunch")
         screens:exit()
         completed=true
         print("PASS exit: close on all four roots (书架 发现 分类 我的), host menu gestures, activation modes, child/dialog stack, menu toggle")

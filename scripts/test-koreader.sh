@@ -8,7 +8,7 @@ profile=${ESJ_TEST_PROFILE:-"$repo/.work/koreader-integration-$(date +%Y%m%d-%H%
 if [[ -e "$profile" || -L "$profile" ]]; then echo 'Integration profile must be a new path; refusing reuse' >&2; exit 1; fi
 mkdir -p "$profile/plugins"
 profile=$(realpath "$profile")
-ln -s "$repo" "$profile/plugins/esjzone.koplugin"
+ln -s "$repo" "$profile/plugins/esjleaf.koplugin"
 if [[ -n ${WEREAD_DIR:-} ]]; then
     test -f "$WEREAD_DIR/main.lua" && test -f "$WEREAD_DIR/_meta.lua"
     ln -s "$WEREAD_DIR" "$profile/plugins/weread.koplugin"

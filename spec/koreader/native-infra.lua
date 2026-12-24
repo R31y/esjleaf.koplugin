@@ -11,12 +11,12 @@ G_reader_settings = require("luasettings"):open(evidence .. "/settings.reader.lu
 local Device = require("device")
 require("document/canvascontext"):init(Device)
 local Blitbuffer = require("ffi/blitbuffer")
-local Hash = require("esjzone.infra.hash")
-local Zlib = require("esjzone.infra.zlib_stream")
-local JsonFast = require("esjzone.infra.json_fast")
-local ZstdBB = require("esjzone.infra.zstd_bb")
-local LpegExtract = require("esjzone.adapters.esj.parsers.lpeg_extract")
-local Pages = require("esjzone.adapters.esj.parsers.pages")
+local Hash = require("esjleaf.infra.hash")
+local Zlib = require("esjleaf.infra.zlib_stream")
+local JsonFast = require("esjleaf.infra.json_fast")
+local ZstdBB = require("esjleaf.infra.zstd_bb")
+local LpegExtract = require("esjleaf.adapters.esj.parsers.lpeg_extract")
+local Pages = require("esjleaf.adapters.esj.parsers.pages")
 
 -- 1. Verify native C backends are active under KOReader runtime.
 local backends = Hash.backend()
@@ -256,7 +256,7 @@ local function collide_html(second)
     return '<html><body><div class="book-detail"><h2>T</h2></div><div id="chapterList">'
         .. '<a href="/forum/96/50123.html">C1</a><a href="/forum/96/50' .. second .. '.html">C2</a></div></body></html>'
 end
-local H = require("esjzone.adapters.esj.parsers.html")
+local H = require("esjleaf.adapters.esj.parsers.html")
 assert(H.digest(collide_html("204")) == H.digest(collide_html("123")), "fixture must collide under Adler-32")
 for _, parse in ipairs({LpegExtract.detail, Pages.detailDom}) do
     local good = assert(parse(collide_html("204"), "96"))

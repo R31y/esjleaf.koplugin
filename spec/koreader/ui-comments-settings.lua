@@ -18,9 +18,9 @@ require("document/canvascontext"):init(Device)
 require("ui/bidi").setup("zh_CN")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
-local Screens = require("esjzone.ui.screens")
-local App = require("esjzone.services.application")
-local Epub = require("esjzone.infra.epub")
+local Screens = require("esjleaf.ui.screens")
+local App = require("esjleaf.services.application")
+local Epub = require("esjleaf.infra.epub")
 
 local function paint() UIManager:forceRePaint() end
 -- Topmost window that is not a toast (toasts never take input).
@@ -230,7 +230,7 @@ do
     end
     for _, entry in ipairs(view.pages[view.page]) do
         assert(entry.widget:getSize().h == entry.h, "我的 row height: " .. tostring(entry.item and entry.item.text))
-        assert(entry.head or entry.item.section or entry.h == require("esjzone.ui.kit").px(44), "a line under every settings row")
+        assert(entry.head or entry.item.section or entry.h == require("esjleaf.ui.kit").px(44), "a line under every settings row")
     end
     view:setProgressStrip(had_strip); paint()
     -- The download row follows the queue while the page stays open.
@@ -285,7 +285,7 @@ do
     assert(kept, "a density change lost the shelf position")
     shelf:close(); paint()
     -- An anchor on the trailing short screen of a list with more website pages stays visible.
-    local Library = require("esjzone.ui.library")
+    local Library = require("esjleaf.ui.library")
     local probe = Library:new{title = "书架", books = {}}
     local per = probe.page_size; probe:free()
     local long = {}
@@ -321,7 +321,7 @@ do
     assert(global:getPreferences().grid_density == "comfortable", "grid density not saved")
     -- 封面 is one choice of four: 无封面 / 书名页 / 竖排 / 左下对齐. A style turns website covers on and
     -- sets the text cover; 无封面 turns website covers off and keeps the last style.
-    local Kit = require("esjzone.ui.kit")
+    local Kit = require("esjleaf.ui.kit")
     assert(my_row(screens.library, "封面").value == "书名页", "default cover choice")
     my_row(screens.library, "封面").callback(); paint()
     local labels = {}
@@ -424,7 +424,7 @@ do
     -- Dead-PID temp files go; our own PID, unknown PID 0, other names and symlinks stay.
     local dir = data_root .. "/accounts/acct-ui54/content/books/9/c1"
     assert(Epub.mkdir(dir))
-    local pid = require("esjzone.worker.posix_ipc").getpid()
+    local pid = require("esjleaf.worker.posix_ipc").getpid()
     local function put(name) local f = assert(io.open(dir .. "/" .. name, "wb")); f:write("x"); f:close() end
     put("a.xhtml.tmp.999999.1"); put("b.xhtml.tmp." .. pid .. ".1"); put("c.xhtml.tmp.0.1"); put("d.xhtml")
     os.execute(string.format("ln -s %q %q", dir .. "/d.xhtml", dir .. "/e.xhtml.tmp.999998.1"))
@@ -488,7 +488,7 @@ do
     Dispatcher.registerAction = function(d, name, value) registered[name] = value; return orig_register(d, name, value) end
     local PluginLoader = require("pluginloader")
     local plugin
-    for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjzone" then plugin = item end end
+    for _, item in ipairs(PluginLoader:loadPlugins()) do if item.name == "esjleaf" then plugin = item end end
     local fm_callback = function() end
     local closed_docs = 0
     local ui = {menu = {registerToMainMenu = function() end, menu_items = {filemanager = {callback = fm_callback}}},
@@ -498,8 +498,8 @@ do
     Dispatcher.registerAction = orig_register
     assert(host.worker_bus and host.worker_bus._config.keep_alive == true and host.worker_bus._config.allow_gzip == true,
         "the background worker must use Keep-Alive and gzip")
-    for _, name in ipairs({"esjzone_open", "esjzone_prev_chapter", "esjzone_next_chapter", "esjzone_catalog",
-        "esjzone_back_to_detail", "esjzone_chapter_comments", "esjzone_download", "esjzone_back_to_shelf"}) do
+    for _, name in ipairs({"esjleaf_open", "esjleaf_prev_chapter", "esjleaf_next_chapter", "esjleaf_catalog",
+        "esjleaf_back_to_detail", "esjleaf_chapter_comments", "esjleaf_download", "esjleaf_back_to_shelf"}) do
         assert(registered[name] and host["on" .. registered[name].event], "action or handler missing: " .. name)
     end
     host:hookReader()
@@ -514,8 +514,8 @@ do
     -- host keeps its own (closing its document handles those).
     local ok_fm, fm_host = PluginLoader:createPluginInstance(plugin, {ui = {menu = {registerToMainMenu = function() end}}})
     assert(ok_fm, fm_host)
-    fm_host.screens:showWindow(require("esjzone.ui.rows"):new{title = "书架", rows = {{text = "a"}}}); paint()
-    host.screens:showWindow(require("esjzone.ui.rows"):new{title = "目录", rows = {{text = "b"}}}); paint()
+    fm_host.screens:showWindow(require("esjleaf.ui.rows"):new{title = "书架", rows = {{text = "a"}}}); paint()
+    host.screens:showWindow(require("esjleaf.ui.rows"):new{title = "目录", rows = {{text = "b"}}}); paint()
     fm_host:onShowingReader(); host:onShowingReader(); paint()
     assert(not fm_host.screens:hasOpenWindows(), "the FileManager host's windows stayed under the reader")
     assert(host.screens:hasOpenWindows(), "a reader reload closed the reader host's windows")

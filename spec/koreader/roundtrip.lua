@@ -14,7 +14,7 @@ local UIManager = require("ui/uimanager")
 local PluginLoader = require("pluginloader")
 local plugins = PluginLoader:loadPlugins()
 local plugin
-for _, p in ipairs(plugins) do if p.name == "esjzone" then plugin=p end end
+for _, p in ipairs(plugins) do if p.name == "esjleaf" then plugin=p end end
 assert(plugin, "PluginLoader did not discover plugin")
 local ok, instance = PluginLoader:createPluginInstance(plugin, {ui={menu={registerToMainMenu=function() end}}})
 assert(ok, instance)
@@ -50,7 +50,7 @@ later(0.1, function()
         check(instance:readerPort():open(publication, {user_initiated=true}))
         later(1, function()
             local reader = assert(ReaderUI.instance)
-            local active = assert(PluginLoader:getPluginInstance("esjzone"))
+            local active = assert(PluginLoader:getPluginInstance("esjleaf"))
             active.suspended = true -- Preserve outbox for independent inspection before explicit sync.
             assert(active.port and active.port.publication, "main ReaderReady did not associate publication")
             reader.toc:fillToc()
@@ -76,7 +76,7 @@ later(0.1, function()
                         local reopened = assert(ReaderUI.instance)
                         assert(reopened.rolling:getLastProgress() == xpointer, "plugin EPUB exact logical position did not restore")
                         assert(reopened.document:isXPointerInDocument(xpointer), "saved logical position is absent from DOM")
-                        local reopened_plugin = assert(PluginLoader:getPluginInstance("esjzone"))
+                        local reopened_plugin = assert(PluginLoader:getPluginInstance("esjleaf"))
                         reopened_plugin.suspended = true
                         local reopened_store = check(reopened_plugin.app:accountStore())
                         assert(reopened_store:getOutbox("1") == nil, "automatic reopen generated false reading intent")
@@ -100,7 +100,7 @@ later(0.1, function()
                             local started = os.time()
                             local function verify_remote_in_place()
                                 local remote_reader = ReaderUI.instance
-                                local remote_plugin = PluginLoader:getPluginInstance("esjzone")
+                                local remote_plugin = PluginLoader:getPluginInstance("esjleaf")
                                 local xp = remote_reader and remote_plugin and remote_plugin.port and remote_plugin.port:_xpointer(remote_reader)
                                 local pos = xp and remote_plugin.port:_position(remote_reader, xp)
                                 if not pos or pos.chapter_key ~= "/forum/1/3.html" then

@@ -1,7 +1,7 @@
 return function(t)
     t.test("main rejects stale reading callbacks before starting a new account request",function()
-        local names={"ui/widget/container/widgetcontainer","ui/uimanager","datastorage","esjzone.services.application",
-            "esjzone.adapters.esj.client","esjzone.infra.http","esjzone.koreader.worker","esjzone.ui.screens","ui/network/manager"}
+        local names={"ui/widget/container/widgetcontainer","ui/uimanager","datastorage","esjleaf.services.application",
+            "esjleaf.adapters.esj.client","esjleaf.infra.http","esjleaf.koreader.worker","esjleaf.ui.screens","ui/network/manager"}
         local previous={}
         for _,name in ipairs(names) do previous[name]=package.loaded[name] end
         local timers={}
@@ -43,8 +43,8 @@ return function(t)
         assert(success,message)
     end)
     t.test("main reconnect flush sends durable pending chapters without inventing reading",function()
-        local names={"ui/widget/container/widgetcontainer","ui/uimanager","datastorage","esjzone.services.application",
-            "esjzone.adapters.esj.client","esjzone.infra.http","esjzone.koreader.worker","esjzone.ui.screens","ui/network/manager"}
+        local names={"ui/widget/container/widgetcontainer","ui/uimanager","datastorage","esjleaf.services.application",
+            "esjleaf.adapters.esj.client","esjleaf.infra.http","esjleaf.koreader.worker","esjleaf.ui.screens","ui/network/manager"}
         local previous={}
         for _,name in ipairs(names) do previous[name]=package.loaded[name] end
         local timers,connected={},true

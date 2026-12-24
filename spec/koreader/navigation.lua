@@ -15,10 +15,10 @@ require("ui/network/manager").isConnected=function() return false end
 local UIManager=require("ui/uimanager")
 local PluginLoader=require("pluginloader")
 local ReaderUI=require("apps/reader/readerui")
-local Epub=require("esjzone.infra.epub")
+local Epub=require("esjleaf.infra.epub")
 local clock=require("socket").gettime
 local plugin
-for _,p in ipairs(PluginLoader:loadPlugins()) do if p.name=="esjzone" then plugin=p end end
+for _,p in ipairs(PluginLoader:loadPlugins()) do if p.name=="esjleaf" then plugin=p end end
 local ok,host=PluginLoader:createPluginInstance(assert(plugin),{ui={menu={registerToMainMenu=function() end}}})
 assert(ok,host)
 host.app.client.account={account_key="synthetic-navigation",auth_state="AUTHENTICATED"}
@@ -38,7 +38,7 @@ assert(store:putCacheEntry(host.app:cacheKey("detail",book.book_id),"detail",boo
 local services=assert(host:services())
 local middle=assert(services.reading:prepare(book,{book.entries[2]}))
 local notices=0
-require("esjzone.koreader.reader_port")._notice=function() notices=notices+1 end
+require("esjleaf.koreader.reader_port")._notice=function() notices=notices+1 end
 local complete=false
 local function guarded(fn)
     return function()
@@ -65,7 +65,7 @@ local real_run,runs=host.app.run,0
 host.app.run=function(...) runs=runs+1; return real_run(...) end
 host.app.client.account.auth_state="EXPIRED"
 later(0.1,function() assert(host:readerPort():open(middle)) end)
-local function active() return assert(ReaderUI.instance).esjzone or assert(PluginLoader:getPluginInstance("esjzone")) end
+local function active() return assert(ReaderUI.instance).esjleaf or assert(PluginLoader:getPluginInstance("esjleaf")) end
 local expired_checks=0
 local function wait_preloaded()
     local current=active()
@@ -184,7 +184,7 @@ local function wait_preloaded()
                             -- is visibly topmost, 0 document reloads, XPointer advances to chapter 2.
                             local before_doc=vr.document
                             local xp_before=vr.rolling:getLastProgress()
-                            local Rows=require("esjzone.ui.rows")
+                            local Rows=require("esjleaf.ui.rows")
                             local overlay=Rows:new{title="目录",rows={{text="Vol 1 Ch 2",callback=function() end}}}
                             vp.screens:showWindow(overlay)
                             assert(UIManager:getTopmostVisibleWidget()==overlay,"overlay should cover ReaderUI before selection")

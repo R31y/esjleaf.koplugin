@@ -2,10 +2,10 @@
 return function(t)
 t.test("EPUB/cache/download/reader lifecycle regressions", function()
 package.path = "./?.lua;./?/init.lua;" .. package.path
-local Epub = require("esjzone.infra.epub")
-local Reading = require("esjzone.services.reading")
-local Download = require("esjzone.services.download")
-local Reader = require("esjzone.koreader.reader_port")
+local Epub = require("esjleaf.infra.epub")
+local Reading = require("esjleaf.services.reading")
+local Download = require("esjleaf.services.download")
+local Reader = require("esjleaf.koreader.reader_port")
 local function check(ok, label) assert(ok, label) end
 local MemoryStore=require("spec.helpers.memory_store")
 local function memoryStore() return MemoryStore.new() end

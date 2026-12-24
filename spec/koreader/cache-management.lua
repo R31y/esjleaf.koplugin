@@ -10,7 +10,7 @@ local Device=require("device")
 require("document/canvascontext"):init(Device)
 require("ui/bidi").setup("zh_CN")
 local UIManager=require("ui/uimanager")
-local Util=require("esjzone.domain.util")
+local Util=require("esjleaf.domain.util")
 local clock=require("socket").gettime
 local account={account_key="synthetic-cache",auth_state="AUTHENTICATED"}
 local requests,quiet={},{}
@@ -25,15 +25,15 @@ local fixtures={favorites={items=books},list={items=books},home={sections={{titl
 for kind,value in pairs(fixtures) do
     client[kind]=function() requests[kind]=(requests[kind] or 0)+1; return Util.copy(value) end
 end
-local App=require("esjzone.services.application")
-local app=App.new{root=evidence.."/esjzone",client=client,worker={run=function(_,fn,options)
+local App=require("esjleaf.services.application")
+local app=App.new{root=evidence.."/esjleaf",client=client,worker={run=function(_,fn,options)
     quiet[#quiet+1]=options and options.quiet==true; return fn()
 end}}
 assert(app.store:setPreferences({covers=false,preload=3}))
 local store=assert(app:accountStore())
 local keys={favorites="nil",list="11nil",home="home",detail="1"}
 for kind,args in pairs(keys) do assert(store:putCacheEntry(app:cacheKey(kind,args),kind,fixtures[kind],os.time()-3600)) end
-local screens=require("esjzone.ui.screens").new{app=app}
+local screens=require("esjleaf.ui.screens").new{app=app}
 screens.task=function(_,fn,done) fn(); if done then done(true) end end
 local complete=false
 local function later(delay,fn)

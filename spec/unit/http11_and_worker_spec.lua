@@ -1,8 +1,8 @@
-local Protocol = require("esjzone.worker.protocol")
-local Http = require("esjzone.infra.http")
-local Http11 = require("esjzone.infra.http11")
-local Zlib = require("esjzone.infra.zlib_stream")
-local ReaderPort = require("esjzone.koreader.reader_port")
+local Protocol = require("esjleaf.worker.protocol")
+local Http = require("esjleaf.infra.http")
+local Http11 = require("esjleaf.infra.http11")
+local Zlib = require("esjleaf.infra.zlib_stream")
+local ReaderPort = require("esjleaf.koreader.reader_port")
 local lfs = require("lfs")
 
 local function make_mock_env(responses, opts)
@@ -527,8 +527,8 @@ return function(t)
     end)
 
     t.test("Bus drains EINTR + terminal result on EPIPE write failure and fences deferred batch callbacks", function()
-        local Bus = require("esjzone.worker.bus")
-        local PosixIpc = require("esjzone.worker.posix_ipc")
+        local Bus = require("esjleaf.worker.bus")
+        local PosixIpc = require("esjleaf.worker.posix_ipc")
         local saved = {
             available = PosixIpc.available,
             ignoreSigpipe = PosixIpc.ignoreSigpipe,
@@ -624,7 +624,7 @@ return function(t)
         if not ok_test then error(test_err) end
     end)
     t.test("The bus keeps a cover rate limit from a discarded result and hands it to a new worker", function()
-        local Bus = require("esjzone.worker.bus")
+        local Bus = require("esjleaf.worker.bus")
         local bus = Bus.new{staging_dir = ".work", schedule = function() end, unschedule = function() end}
         t.eq(bus:coverRetryUntil(), 0)
         local deadline = os.time() + 600
@@ -638,8 +638,8 @@ return function(t)
         t.eq(bus:_buildConfigPayload().cover_retry_until, nil, "an expired limit is not passed on")
     end)
     t.test("A forced suspend teardown still reads a finished cover rate limit", function()
-        local Bus = require("esjzone.worker.bus")
-        local PosixIpc = require("esjzone.worker.posix_ipc")
+        local Bus = require("esjleaf.worker.bus")
+        local PosixIpc = require("esjleaf.worker.posix_ipc")
         local saved = {}
         for _, k in ipairs({"readNonBlocking", "writeNonBlocking", "close", "killProcessGroup", "waitpidNoHang"}) do saved[k] = PosixIpc[k] end
         local ok_test, test_err = pcall(function()
@@ -664,7 +664,7 @@ return function(t)
         if not ok_test then error(test_err) end
     end)
     t.test("A new host clears a stale offline bus only when KOReader reports a connection", function()
-        local Bus = require("esjzone.worker.bus")
+        local Bus = require("esjleaf.worker.bus")
         local bus = Bus.new{staging_dir = ".work", schedule = function() end, unschedule = function() end}
         t.eq(bus:reconcileNetwork(function() return true end), false, "nothing to do while online")
         bus._network_down = true
