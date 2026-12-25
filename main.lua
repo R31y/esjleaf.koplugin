@@ -207,6 +207,7 @@ function ESJ:onDispatcherRegisterActions()
     local ok,Dispatcher=pcall(require,"dispatcher")
     if not ok or not Dispatcher then return end
     Dispatcher:registerAction("esjleaf_open",{category="none",event="ESJOpen",title="ESJLeaf：打开",general=true})
+    Dispatcher:registerAction("esjleaf_panel",{category="none",event="ESJPanel",title="ESJLeaf：阅读面板",reader=true})
     Dispatcher:registerAction("esjleaf_prev_chapter",{category="none",event="ESJPrevChapter",title="ESJLeaf：上一章",reader=true})
     Dispatcher:registerAction("esjleaf_next_chapter",{category="none",event="ESJNextChapter",title="ESJLeaf：下一章",reader=true})
     Dispatcher:registerAction("esjleaf_catalog",{category="none",event="ESJCatalog",title="ESJLeaf：目录",reader=true})
@@ -234,6 +235,7 @@ function ESJ:onESJOpen()
     if not self.screens:hasOpenWindows() then self:launch() end
     return true
 end
+function ESJ:onESJPanel() return self:_withReading(function(context) self:readingPanel(context) end) end
 function ESJ:onESJPrevChapter() return self:_withReading(function() self:openNeighbor(-1) end) end
 function ESJ:onESJNextChapter() return self:_withReading(function() self:openNeighbor(1) end) end
 function ESJ:onESJCatalog()
@@ -261,6 +263,37 @@ function ESJ:onESJBackToShelf()
 end
 function ESJ:onESJBackToDetail() return self:_withReading(function() self:backToDetail() end) end
 function ESJ:onESJChapterComments() return self:_withReading(function(context) self:chapterComments(context) end) end
+-- The chapter being read, its neighbours, and the ways out of it.
+function ESJ:readingPanel(context)
+    local entries=context.book.entries
+    local current=self:liveEntry(context)
+    local index,ordinal,total=nil,nil,0
+    for i,entry in ipairs(entries) do
+        if entry.kind=="chapter" then
+            total=total+1
+            if entry==current then index,ordinal=i,total end
+        end
+    end
+    -- An unverified position keeps both buttons: they then explain themselves.
+    local function step(n)
+        if index and not neighbor(entries,index,n) then return nil end
+        return function() self:openNeighbor(n) end
+    end
+    local caption={context.book.title}
+    if ordinal then table.insert(caption,1,"第 "..ordinal.." / "..total.." 章") end
+    return self.screens:showWindow(require("esjleaf.ui.sheet"):new{
+        title=current and current.title or context.publication.title or context.book.title,
+        caption=table.concat(caption," · "),
+        buttons={{text="上一章",callback=step(-1)},{text="目录",callback=function() self:onESJCatalog() end},
+            {text="下一章",primary=true,callback=step(1)}},
+        items={
+            {text="作品详情",callback=function() self:onESJBackToDetail() end},
+            {text="本章评论",callback=function() self:onESJChapterComments() end},
+            {text="下载章节",callback=function() self:onESJDownload() end},
+            {text="排版设置",value="字号、行距、边距",callback=function() self.ui.config:onShowConfigMenu() end},
+            {text="回书架",value="位置会自动保存",callback=function() self:onESJBackToShelf() end},
+        }})
+end
 function ESJ:chapterComments(context)
     local entry=self:liveEntry(context)
     if not (entry and entry.chapter_key) then
@@ -472,6 +505,19 @@ function ESJ:hookReader()
             table.insert(ui,2,listener)
             ui._esj_listener=listener
         end)
+    end
+    -- The tap that shows the host's bottom menu shows the chapter panel; the layout menu is one line in it,
+    -- and still one swipe away. Overriding the method keeps the host's zones and their priorities.
+    local config=ui.config
+    if config and config.onTapShowConfigMenu then
+        local original=config.onTapShowConfigMenu
+        config.onTapShowConfigMenu=function(menu,...)
+            local context=menu.activation_menu~="swipe" and not self.switching and self:readingContext()
+            if not context then return original(menu,...) end
+            self.screens:reactivate()
+            self:readingPanel(context)
+            return true
+        end
     end
     -- CREngine has no BeginningOfBook event. Both taps and swipes reach this
     -- instance method after core has resolved the configured reading direction.

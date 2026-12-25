@@ -1,6 +1,9 @@
--- Bottom panel for one book: cover, title and position on top, then one action per line. A tap
--- above the panel, Back or a downward swipe closes it. Items: {text, value, bold, callback}.
+-- Bottom panel: a head, then one action per line. The head is a book (cover, title and position), or for
+-- the chapter being read a title with a caption and a line of buttons. A tap above the panel, Back or a
+-- downward swipe closes it. Items: {text, value, bold, callback}; buttons: {text, primary, callback},
+-- without a callback the button is greyed out.
 local BottomContainer = require("ui/widget/container/bottomcontainer")
+local Button = require("ui/widget/button")
 local Device = require("device")
 local FocusManager = require("ui/widget/focusmanager")
 local FrameContainer = require("ui/widget/container/framecontainer")
@@ -14,6 +17,7 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local util = require("util")
 local K = require("esjleaf.ui.kit")
+local Scale = require("esjleaf.ui.scale")
 local T = require("esjleaf.ui.tokens")
 local Screen = Device.screen
 
@@ -24,7 +28,7 @@ function Sheet:init()
     local inner = width - 2 * margin
     self.dimen = Geom:new{x=0, y=0, w=width, h=height}
     self.layout = {}
-    local head = self:_head(inner)
+    local head = self.book and self:_head(inner) or self:_titleHead(inner)
     -- Small windows: the lines get lower before the panel grows past the screen.
     local room = math.floor((height * 0.94 - head:getSize().h - 2 * K.px(T.SPACE.m)) / math.max(1, #self.items))
     local row_h = math.max(K.px(28), math.min(K.px(48), room))
@@ -56,6 +60,40 @@ function Sheet:_run(callback)
     if self.closed then return end
     self:close()
     if callback then callback() end
+end
+function Sheet:_titleHead(inner)
+    local border = K.FOCUS_BORDER()
+    local column = VerticalGroup:new{align="left", K.box(self.title, {width=inner, size=17, bold=true, lines=2})}
+    if self.caption and self.caption ~= "" then
+        column[2] = K.vspace(K.px(T.SPACE.xs))
+        column[3] = K.text(self.caption, {size=13, color=K.MUTED, width=inner})
+    end
+    if not self.buttons then return column end
+    local gap, focus, line = K.px(T.SPACE.s), {}, HorizontalGroup:new{align="center"}
+    local width = math.floor((inner - (#self.buttons - 1) * gap) / #self.buttons)
+    self.button_widgets = {}
+    for i, item in ipairs(self.buttons) do
+        local enabled = item.callback ~= nil
+        local function run() self:_run(item.callback) end
+        local button
+        if item.primary then
+            button = K.primaryButton{text=item.text, width=width, height=K.px(T.HIT_PRIMARY), size=16, enabled=enabled,
+                show_parent=self, callback=run}
+        else
+            button = Button:new{text=item.text, width=width, height=K.px(T.HIT_PRIMARY), radius=0, bordersize=K.px(2),
+                margin=0, padding=0, text_font_size=Scale.font(16), text_font_bold=true, enabled=enabled,
+                show_parent=self, callback=run}
+        end
+        if i > 1 then line[#line+1] = K.hspace(gap) end
+        line[#line+1] = button
+        self.button_widgets[i] = button
+        if enabled then focus[#focus+1] = button end
+    end
+    if #focus > 0 then self.layout[1] = focus end
+    column[#column+1] = K.vspace(K.px(T.SPACE.m))
+    column[#column+1] = line
+    column[#column+1] = K.vspace(2 * border)
+    return column
 end
 function Sheet:_head(inner)
     local border = K.FOCUS_BORDER()
