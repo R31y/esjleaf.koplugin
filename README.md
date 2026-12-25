@@ -6,7 +6,7 @@
 
 在线阅读 · 后台下载 · 离线阅读 · 进度同步
 
-[![Release](https://img.shields.io/badge/Release-v1.1.0-blue)](https://github.com/R31y/esjleaf.koplugin/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-blue)](https://github.com/R31y/esjleaf.koplugin/releases/latest)
 [![KOReader](https://img.shields.io/badge/KOReader-v2026.07.1-black)](https://github.com/koreader/koreader/releases/tag/v2026.07.1)
 [![Kindle](https://img.shields.io/badge/Kindle-Paperwhite%20%7C%20Scribe-555)](#快速开始)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-blue)](LICENSE)
@@ -49,6 +49,7 @@
 ### 阅读
 
 - 正文交给 KOReader 排版，字典、标注、字体与翻页设置照常使用。
+- 阅读时点屏幕下方打开阅读面板，可换章、看目录、看详情与评论、下载、打开排版设置或回书架。
 - 提前准备好前后章节，翻到章末直接进入下一章（可关闭，或设为前后 1 章、2 章）。
 - 在网站上读过的书，可以从网站记录的章节接着读；本机读得更靠后时不会倒退。
 - 目录打开就停在当前章，支持正序 / 倒序、按卷折叠与目录内搜索；长目录可以拖动底部进度条。
@@ -83,7 +84,7 @@
 
 需要已安装 KOReader 的 Kindle（开发与测试版本为 KOReader v2026.07.1）。
 
-1. 从 [Releases](https://github.com/R31y/esjleaf.koplugin/releases/latest) 下载 `ESJLeaf-1.1.0.zip`。
+1. 从 [Releases](https://github.com/R31y/esjleaf.koplugin/releases/latest) 下载 `ESJLeaf-1.2.0.zip`。
 2. 退出 KOReader，用 USB 连接 Kindle。
 3. 解压后把 `esjleaf.koplugin` 文件夹复制到 `koreader/plugins/`，确认存在 `koreader/plugins/esjleaf.koplugin/main.lua`。
 4. 弹出设备，启动 KOReader，在工具菜单打开 **ESJLeaf** 并登录。
@@ -91,7 +92,7 @@
 Windows 上也可以用脚本安装，它会校验 SHA256 并把旧插件保留为备份：
 
 ```powershell
-.\scripts\deploy-kindle.ps1 -DriveRoot E:\ -Package .\ESJLeaf-1.1.0.zip
+.\scripts\deploy-kindle.ps1 -DriveRoot E:\ -Package .\ESJLeaf-1.2.0.zip
 ```
 
 升级、回滚与卸载见 [docs/install.md](docs/install.md)。
@@ -125,7 +126,7 @@ luacheck main.lua _meta.lua esjleaf spec
 bash scripts/test-unit.sh                  # 单元测试
 bash scripts/test-koreader.sh ui-browse    # 在 KOReader 中运行的界面与集成测试
 bash scripts/test-contract.sh              # 协议契约测试
-python3 scripts/package.py --version 1.1.0 # 打包
+python3 scripts/package.py --version 1.2.0 # 打包
 ```
 
 代码结构：`adapters/esj`（网站协议与解析）、`infra`（HTTP/1.1、SQLite、EPUB、压缩与哈希）、`domain`、`services`（阅读、下载队列、同步、封面）、`worker`（常驻后台进程）、`koreader`（阅读器适配）、`ui`（界面）。

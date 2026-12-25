@@ -20,7 +20,7 @@ jobs:
       - run: bash scripts/test-unit.sh
       - run: bash scripts/test-contract.sh
       - run: python3 spec/unit/reading_epub_test.py
-      - run: python3 scripts/package.py --version 1.1.0 --source-archive
+      - run: python3 scripts/package.py --version 1.2.0 --source-archive
       - uses: actions/upload-artifact@v4
         with:
           name: esjleaf-package

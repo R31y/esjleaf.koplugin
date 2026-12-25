@@ -14,11 +14,11 @@
 | 新 EPUB 与旧标注保留 | NOT_RUN | 文件/sidecar及新版本定位 |
 | 长书/图片/内存/30分钟响应 | NOT_RUN | 真机采样数据 |
 
-## 1.1.0 验收步骤
+## 1.2.0 验收步骤
 
 目标设备：Kindle Paperwhite 7（1264×1680，300 dpi）与 Kindle Scribe 2025（1986×2648，300 dpi），KOReader v2026.07.1。每台设备逐项记录 PASS/FAIL 与证据。
 
-1. **构建与安装**：在 WSL 中运行 `python3 scripts/package.py --version 1.1.0 --output .work/dist`，再用 `python3 scripts/test-installed-package.py .work/dist/ESJLeaf-1.1.0.zip` 验证安装包。设备经 USB 连接、退出 KOReader 后，在 Windows 上运行 `scripts/deploy-kindle.ps1 -DriveRoot <盘符>:\ -Package <zip>`；脚本校验 SHA256、ZIP 路径与 Kindle 目录结构，旧插件移入 `esjleaf.backup-<时间>` 以便回滚。
+1. **构建与安装**：在 WSL 中运行 `python3 scripts/package.py --version 1.2.0 --output .work/dist`，再用 `python3 scripts/test-installed-package.py .work/dist/ESJLeaf-1.2.0.zip` 验证安装包。设备经 USB 连接、退出 KOReader 后，在 Windows 上运行 `scripts/deploy-kindle.ps1 -DriveRoot <盘符>:\ -Package <zip>`；脚本校验 SHA256、ZIP 路径与 Kindle 目录结构，旧插件移入 `esjleaf.backup-<时间>` 以便回滚。
 2. **首次启动**：数据目录下生成 `esjleaf/esjleaf.sqlite3`；登录后生成 `accounts/<账号键>/account.sqlite3`。
 3. **网络**：登录、书架、发现、分类、搜索、详情、目录；确认 TLS 校验通过，后台进程只有一个常驻 worker。
 4. **封面**：书架翻页不重解 PNG、无整页闪烁；「存储与缓存」显示封面张数与体积，清除后重新浏览会重新下载。

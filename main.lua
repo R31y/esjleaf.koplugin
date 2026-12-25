@@ -19,7 +19,7 @@ local function neighbor(entries,from,step)
         i=i+step
     end
 end
-local ESJ=WidgetContainer:extend{name="esjleaf",is_doc_only=false,version="1.1.0"}
+local ESJ=WidgetContainer:extend{name="esjleaf",is_doc_only=false,version="1.2.0"}
 local shared_covers
 local shared_downloads
 local shared_flush_missed

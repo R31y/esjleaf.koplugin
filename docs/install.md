@@ -4,7 +4,7 @@
 
 ## 手动安装
 
-1. 从 [最新 Release](https://github.com/R31y/esjleaf.koplugin/releases/latest) 下载 `ESJLeaf-1.1.0.zip` 与 `ESJLeaf-1.1.0.zip.sha256`。
+1. 从 [最新 Release](https://github.com/R31y/esjleaf.koplugin/releases/latest) 下载 `ESJLeaf-1.2.0.zip` 与 `ESJLeaf-1.2.0.zip.sha256`。
 2. 退出 KOReader，通过 USB 连接设备。
 3. 解压安装包，将 `esjleaf.koplugin` 文件夹复制到 `koreader/plugins/`。
 4. 确认存在 `koreader/plugins/esjleaf.koplugin/main.lua`，避免多套一层目录。
@@ -17,7 +17,7 @@
 退出 KOReader、连接 USB 后在 PowerShell 中运行：
 
 ```powershell
-.\scripts\deploy-kindle.ps1 -DriveRoot E:\ -Package .\ESJLeaf-1.1.0.zip
+.\scripts\deploy-kindle.ps1 -DriveRoot E:\ -Package .\ESJLeaf-1.2.0.zip
 ```
 
 `-DriveRoot` 为 Kindle 盘符根目录。脚本校验 SHA256、ZIP 内路径与 Kindle 目录结构；已有插件先移到 `koreader/plugins/esjleaf.backup-<时间>`。回滚时退出 KOReader，移走新插件目录，再把备份目录改回 `esjleaf.koplugin`。
