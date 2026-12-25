@@ -9,6 +9,7 @@ local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local Button = require("ui/widget/button")
 local K = require("esjleaf.ui.kit")
+local Scale = require("esjleaf.ui.scale")
 local T = require("esjleaf.ui.tokens")
 local Shell = require("esjleaf.ui.shell")
 local Screen = require("device").screen
@@ -117,7 +118,7 @@ function Library:_empty(width, height)
     }
     if self.empty_action then
         local action = Button:new{text=self.empty_action.text, width=K.px(210), height=K.px(46), radius=K.px(23),
-            bordersize=K.px(2), text_font_size=17, show_parent=self,
+            bordersize=K.px(2), padding=K.px(2), text_font_size=Scale.font(17), show_parent=self,
             callback=function() if not self.closed then self.empty_action.callback() end end}
         group[#group+1] = action; self.layout[#self.layout+1] = {action}
     end

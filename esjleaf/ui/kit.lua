@@ -1,8 +1,6 @@
 -- Shared e-ink primitives: monochrome hierarchy by weight, size and whitespace.
 local Blitbuffer = require("ffi/blitbuffer")
 local CenterContainer = require("ui/widget/container/centercontainer")
-local Device = require("device")
-local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
@@ -15,19 +13,19 @@ local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
+local Scale = require("esjleaf.ui.scale")
 local T = require("esjleaf.ui.tokens")
-local Screen = Device.screen
 
 local K = {
     BLACK=Blitbuffer.COLOR_BLACK, WHITE=Blitbuffer.COLOR_WHITE, MUTED=Blitbuffer.COLOR_GRAY_6,
     RULE=Blitbuffer.COLOR_GRAY_B, PAPER=Blitbuffer.COLOR_GRAY_E, EDGE=Blitbuffer.COLOR_GRAY_5,
 }
-function K.px(n) return Screen:scaleBySize(n) end
-function K.face(size, title) return Font:getFace(title and "tfont" or "cfont", size) end
+function K.px(n) return Scale.px(n) end
+function K.face(size, title) return Scale.face(title and "tfont" or "cfont", size) end
 
 function K.text(value, o)
     o = o or {}
-    return TextWidget:new{text=value or "", face=K.face(o.size or 16, o.title), bold=o.bold,
+    return TextWidget:new{text=value or "", face=K.face(o.size or 16, o.title), bold=o.bold, padding=K.px(2),
         max_width=o.width, fgcolor=o.color or K.BLACK}
 end
 -- Wrapped text bounded to a number of lines; truncation ends with an ellipsis.
@@ -125,7 +123,7 @@ end
 function K.primaryButton(o)
     Button = Button or require("ui/widget/button")
     local button = Button:new{text=o.text, width=o.width, height=o.height or K.px(52), radius=o.radius or 0,
-        bordersize=K.px(2), margin=0, padding=0, background=K.BLACK, text_font_size=o.size or 18,
+        bordersize=K.px(2), margin=0, padding=0, background=K.BLACK, text_font_size=Scale.font(o.size or 18),
         -- One line with an ellipsis: Button's own fallback for long labels is a text box that is
         -- already drawn in black, which the colours set below cannot reach.
         avoid_text_truncation=false, text_font_bold=true, enabled=o.enabled ~= false, show_parent=o.show_parent, callback=o.callback}

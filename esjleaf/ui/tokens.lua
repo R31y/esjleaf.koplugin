@@ -1,5 +1,5 @@
 -- Design tokens for the e-ink UI: one place for type sizes, spacing, touch targets and the
--- responsive grid. Sizes are logical (KOReader scales them per screen with scaleBySize).
+-- responsive grid. Sizes are logical (ui/scale.lua scales them per screen).
 local T = {}
 
 -- Type scale (UX_SPEC §1.2).
@@ -23,11 +23,17 @@ T.HIT = 48
 T.ICON = 24
 T.HIT_PRIMARY = 52
 
+-- The density of the screen itself, whatever KOReader's DPI setting says.
+function T.dpi(screen)
+    local dpi
+    if screen.dpi_override then dpi = screen.device and screen.device.display_dpi
+    else dpi = screen.getDPI and screen:getDPI() end
+    return dpi and dpi > 0 and dpi or 160
+end
+
 -- Physical screen width in inches (portrait or landscape as currently shown).
 function T.widthInches(screen)
-    local dpi = screen.getDPI and screen:getDPI() or 160
-    if not dpi or dpi <= 0 then dpi = 160 end
-    return screen:getWidth() / dpi
+    return screen:getWidth() / T.dpi(screen)
 end
 
 -- Grid columns by physical width: 6" small and 7" Paperwhite portrait get 3, Paperwhite
@@ -40,11 +46,11 @@ function T.gridColumns(screen)
     return 6
 end
 
--- Book cards (cover left, text right) per row: 2 on a portrait 6"-7" screen, 3 on Paperwhite
--- landscape and Scribe portrait, 4 on Scribe landscape.
+-- Book cards (cover left, text right) per row: 2 on every portrait screen, 3 on Paperwhite
+-- landscape, 4 on Scribe landscape.
 function T.cardColumns(screen)
     local inches = T.widthInches(screen)
-    if inches < 5.0 then return 2 end
+    if inches < 5.0 or screen:getWidth() < screen:getHeight() then return 2 end
     if inches < 7.0 then return 3 end
     return 4
 end

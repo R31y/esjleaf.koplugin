@@ -24,6 +24,17 @@ local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local TrapWidget = require("ui/widget/trapwidget")
 local socket = require("socket")
 local K = require("esjleaf.ui.kit")
+-- Lays the pages out as on a screen of another density.
+local Scale = require("esjleaf.ui.scale")
+local Tokens = require("esjleaf.ui.tokens")
+local native_px, native_dpi = Scale.px, Tokens.dpi
+local function simulateDensity(dpi)
+    Scale.px, Tokens.dpi = native_px, native_dpi
+    if not dpi then return end
+    local factor = (math.min(Device.screen:getWidth(), Device.screen:getHeight()) / 600 + dpi / 160) / 2
+    Scale.px = function(n) return math.ceil(n * factor) end
+    Tokens.dpi = function() return dpi end
+end
 local Library = require("esjleaf.ui.library")
 local Screens = require("esjleaf.ui.screens")
 local App = require("esjleaf.services.application")
@@ -435,7 +446,7 @@ do
     do
         local screen = Device.screen
         local short = math.min(screen:getWidth(), screen:getHeight())
-        screen:setDPI(math.floor((2 * screen:getWidth() / 150 - short / 600) * 160))
+        simulateDensity(math.floor((2 * screen:getWidth() / 150 - short / 600) * 160))
         local narrow = screens:catalog(book); paint()
         local edge = K.px(18)
         for key, b in pairs(narrow.toolbar_buttons) do
@@ -447,7 +458,7 @@ do
         end
         narrow:goToPage(narrow:pageCount()); paint()
         assert(narrow.pager_label:getSize().w <= narrow.pager_jump.dimen.w, "page number runs under the pager buttons")
-        narrow:close(); screen:setDPI(nil); cat:refresh(); paint()
+        narrow:close(); simulateDensity(nil); cat:refresh(); paint()
     end
     local total_before = #cat.rows
     -- Collapse volume 2 (where current chapter 28 lives).

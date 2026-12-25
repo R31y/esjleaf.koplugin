@@ -4,7 +4,6 @@
 -- luacheck: globals G_reader_settings
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
-local Font = require("ui/font")
 local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
@@ -48,7 +47,7 @@ function SearchPage:_chips(width)
     if self.input then self.text = self:_finishInput() end
     local ready = false
     local border, padding = K.px(1), K.px(8)
-    self.input = InputText:new{text=self.text, hint="书名、作者或标签", parent=self, face=Font:getFace("cfont", 18),
+    self.input = InputText:new{text=self.text, hint="书名、作者或标签", parent=self, face=K.face(18),
         width=inner - 2 * (border + padding), bordersize=border, padding=padding, margin=0,
         -- A rebuild leaves the key focus where it was.
         focused=not self.input or self.input.focused == true,

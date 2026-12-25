@@ -5,14 +5,12 @@
 -- Type sizes follow the cover width (not the screen DPI), so shelf, discovery and detail covers keep
 -- the same proportions. Every pixel stays inside [x, x + w) x [y, y + h); nothing is dithered.
 local Blitbuffer = require("ffi/blitbuffer")
-local Device = require("device")
-local Font = require("ui/font")
 local Geom = require("ui/geometry")
+local Scale = require("esjleaf.ui.scale")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
 local Widget = require("ui/widget/widget")
 
-local Screen = Device.screen
 
 local TitleJacket = Widget:extend{
     width = 120,
@@ -54,8 +52,8 @@ end
 -- Font:getFace scales its size by the screen (and rounds); passing px / scale makes `px` the size in
 -- cover pixels on every device, so a 60 px cover never gets 20 px type on a high-scale Scribe.
 local function face(px)
-    local scale = Screen:scaleBySize(1000) / 1000
-    return Font:getFace("cfont", math.max(1, px / scale))
+    local scale = Scale.px(1000) / 1000
+    return Scale.face("cfont", math.max(1, px / scale))
 end
 
 local function textbox(text, size_px, width, max_h, align, bold, bg)
@@ -69,7 +67,7 @@ end
 
 local function single(text, size_px, max_w, color)
     if max_w < size_px then return nil end
-    return TextWidget:new{text = text, face = face(size_px), fgcolor = color, max_width = max_w}
+    return TextWidget:new{text = text, face = face(size_px), padding = Scale.px(2), fgcolor = color, max_width = max_w}
 end
 
 local function clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
@@ -136,7 +134,7 @@ function TitleJacket:_build_vertical(w, h)
     local top = pad
     local size = clamp(math.floor(w * 0.109), 9, 44)
     -- Measured in the weight it is drawn in: bold CJK from a fallback font is wider.
-    local probe = TextWidget:new{text = "国", face = face(size), bold = true}
+    local probe = TextWidget:new{text = "国", face = face(size), padding = Scale.px(2), bold = true}
     local cell_w, cell_h = probe:getSize().w, math.floor(probe:getSize().h * 1.02)
     probe:free()
     local col_gap = math.floor(cell_w * 0.3)
@@ -148,7 +146,7 @@ function TitleJacket:_build_vertical(w, h)
     local right = w - pad
     for i, c in ipairs(list) do
         local col, row = math.floor((i - 1) / per), (i - 1) % per
-        local g = TextWidget:new{text = c, face = face(size), bold = true, fgcolor = INK}
+        local g = TextWidget:new{text = c, face = face(size), padding = Scale.px(2), bold = true, fgcolor = INK}
         -- A glyph wider than the column (Latin, punctuation) stays centred on it and is clamped to the cover.
         local gw = math.min(g:getSize().w, w)
         local cx = right - col * (cell_w + col_gap) - math.floor(cell_w / 2)
@@ -157,7 +155,7 @@ function TitleJacket:_build_vertical(w, h)
     local left_edge = right - cols * cell_w - (cols - 1) * col_gap
     if self.author_text then
         local apx = clamp(math.floor(w * 0.059), 8, 22)
-        local aprobe = TextWidget:new{text = "国", face = face(apx)}
+        local aprobe = TextWidget:new{text = "国", face = face(apx), padding = Scale.px(2)}
         local acell_w, acell_h = aprobe:getSize().w, aprobe:getSize().h
         aprobe:free()
         local ax = left_edge - col_gap - math.floor(cell_w * 0.35) - acell_w
@@ -166,7 +164,7 @@ function TitleJacket:_build_vertical(w, h)
         local fits = math.min(#achars, math.floor((h - top - pad - cell_h) / acell_h))
         if ax >= pad and fits >= 1 then
             for i = 1, fits do
-                local g = TextWidget:new{text = achars[i], face = face(apx), fgcolor = MUTED}
+                local g = TextWidget:new{text = achars[i], face = face(apx), padding = Scale.px(2), fgcolor = MUTED}
                 local gw = math.min(g:getSize().w, w)
                 self:_add(g, clamp(ax + math.floor((acell_w - gw) / 2), 0, w - gw), top + math.floor(cell_h * 0.3) + (i - 1) * acell_h)
             end

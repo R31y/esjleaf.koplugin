@@ -14,6 +14,7 @@ local TextBoxWidget = require("ui/widget/textboxwidget")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local K = require("esjleaf.ui.kit")
+local Scale = require("esjleaf.ui.scale")
 local T = require("esjleaf.ui.tokens")
 local Shell = require("esjleaf.ui.shell")
 
@@ -42,7 +43,7 @@ end
 function Detail:_action(label, width, height, callback)
     return Button:new{text=label, width=width, height=height, radius=0,
         margin=0, padding=0, bordersize=0,
-        text_font_size=15, text_font_bold=false, show_parent=self,
+        text_font_size=Scale.font(15), text_font_bold=false, show_parent=self,
         enabled=type(callback) == "function", callback=callback or function() end}
 end
 -- Text actions in one row with short dividers between them: {key, label, callback}.

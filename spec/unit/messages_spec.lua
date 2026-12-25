@@ -30,14 +30,16 @@ return function(t)
     end)
 
     t.test("Grid columns follow physical width: PW 3/4, Scribe 5/6, small 3", function()
-        local function screen(w, dpi) return {getWidth = function() return w end, getDPI = function() return dpi end} end
+        local function screen(w, dpi, h)
+            return {getWidth = function() return w end, getHeight = function() return h end, getDPI = function() return dpi end}
+        end
         t.eq(Tokens.gridColumns(screen(600, 167)), 3)
         t.eq(Tokens.gridColumns(screen(1264, 300)), 3)
         t.eq(Tokens.gridColumns(screen(1680, 300)), 4)
         t.eq(Tokens.gridColumns(screen(1986, 300)), 5)
         t.eq(Tokens.gridColumns(screen(2648, 300)), 6)
-        for _, c in ipairs({{600, 167, 2}, {1264, 300, 2}, {1680, 300, 3}, {1986, 300, 3}, {2648, 300, 4}}) do
-            t.eq(Tokens.cardColumns(screen(c[1], c[2])), c[3])
+        for _, c in ipairs({{600, 167, 2, 800}, {1264, 300, 2, 1680}, {1680, 300, 3, 1264}, {1986, 300, 2, 2648}, {2648, 300, 4, 1986}}) do
+            t.eq(Tokens.cardColumns(screen(c[1], c[2], c[4])), c[3])
         end
     end)
 end

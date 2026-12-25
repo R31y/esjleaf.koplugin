@@ -17,6 +17,17 @@ local UIManager = require("ui/uimanager")
 local Event = require("ui/event")
 local Geom = require("ui/geometry")
 local K = require("esjleaf.ui.kit")
+-- Lays the pages out as on a screen of another density.
+local Scale = require("esjleaf.ui.scale")
+local Tokens = require("esjleaf.ui.tokens")
+local native_px, native_dpi = Scale.px, Tokens.dpi
+local function simulateDensity(dpi)
+    Scale.px, Tokens.dpi = native_px, native_dpi
+    if not dpi then return end
+    local factor = (math.min(Device.screen:getWidth(), Device.screen:getHeight()) / 600 + dpi / 160) / 2
+    Scale.px = function(n) return math.ceil(n * factor) end
+    Tokens.dpi = function() return dpi end
+end
 local Library = require("esjleaf.ui.library")
 local Screens = require("esjleaf.ui.screens")
 local App = require("esjleaf.services.application")
@@ -1009,7 +1020,7 @@ do
         local w, h = screen:getWidth(), screen:getHeight()
         local clamped = 0
         for logical = 160, 280, 4 do
-            screen:setDPI(math.floor((2 * h / logical - math.min(w, h) / 600) * 160))
+            simulateDensity(math.floor((2 * h / logical - math.min(w, h) / 600) * 160))
             local asked = {}
             local short = Feed:new{title = "发现", sections = {{title = "热门推荐", items = items},
                 {title = "最新更新", kind = "list", items = items}, {title = "上周最热门", kind = "rank", items = items}},
@@ -1021,7 +1032,7 @@ do
             if short._body_h + short._pager_h ~= short._full_body_h then clamped = clamped + 1 end
             short:free()
         end
-        screen:setDPI(nil)
+        simulateDensity(nil)
         assert(clamped > 0, "fixture never reached the minimum body height")
     end
     -- The three production sections share one screen on a portrait Kindle, also while the download

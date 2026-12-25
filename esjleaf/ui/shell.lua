@@ -22,6 +22,7 @@ local TopContainer = require("ui/widget/container/topcontainer")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local K = require("esjleaf.ui.kit")
+local Scale = require("esjleaf.ui.scale")
 local T = require("esjleaf.ui.tokens")
 
 -- The body viewport only receives gestures that start inside its painted rectangle (bottom edge
@@ -65,7 +66,7 @@ function Shell:_button(label, width, height, callback, o)
     local button = Button:new{text=not o.icon and label or nil, icon=o.icon and (plugin_icon and "check" or o.icon),
         icon_width=icon_size, icon_height=icon_size,
         width=width, height=height, bordersize=0, radius=0, margin=0, padding=0,
-        text_font_size=o.size or 16, text_font_bold=o.bold or false, enabled=o.enabled ~= false,
+        text_font_size=Scale.font(o.size or 16), text_font_bold=o.bold or false, enabled=o.enabled ~= false,
         align=o.align == "left" and "left" or nil,
         show_parent=self, callback=function() if not self.closed and callback then callback() end end}
     if plugin_icon then

@@ -12,6 +12,7 @@ local RightContainer = require("ui/widget/container/rightcontainer")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local K = require("esjleaf.ui.kit")
+local Scale = require("esjleaf.ui.scale")
 local Shell = require("esjleaf.ui.shell")
 
 local Rows = Shell:extend{name="esjleaf_rows"}
@@ -44,7 +45,7 @@ function Rows:_row(item, inner, body_lines, first)
     end
     if item.button then
         return Button:new{text=item.text,width=inner,height=K.px(46),bordersize=K.px(1),radius=0,
-            margin=0,padding=0,text_font_size=16,text_font_bold=true,show_parent=self,callback=function()
+            margin=0,padding=0,text_font_size=Scale.font(16),text_font_bold=true,show_parent=self,callback=function()
             if not self.closed and item.callback then item.callback() end
         end}
     end

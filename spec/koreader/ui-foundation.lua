@@ -17,6 +17,7 @@ local UIManager = require("ui/uimanager")
 local TextWidget = require("ui/widget/textwidget")
 local BB = require("ffi/blitbuffer")
 local K = require("esjleaf.ui.kit")
+local Tokens = require("esjleaf.ui.tokens")
 local Rows = require("esjleaf.ui.rows")
 local Library = require("esjleaf.ui.library")
 local Screens = require("esjleaf.ui.screens")
@@ -277,6 +278,33 @@ assert(picked == 1, "an unpainted body took a gesture")
 paint()
 tfeed:close(); paint()
 print("PASS gestures outside the viewport go to the pager, not to oversized content")
+
+-- KOReader's DPI setting resizes its menus, not these pages.
+do
+    local display, display_dpi = Device.screen, Device.display_dpi
+    Device.display_dpi = display:getDPI()
+    local function sizes()
+        local out = {}
+        for n = 1, 60 do out[#out + 1] = K.px(n) end
+        for n = 12, 30 do out[#out + 1] = K.face(n).size end
+        out[#out + 1] = K.text("国", {size = 16}):getSize().h
+        local button = K.primaryButton and K.primaryButton{text = "继续阅读", width = K.px(200)}
+        if button then out[#out + 1] = (button.label_widget or button[1].label_widget).face.size end
+        out[#out + 1] = Tokens.cardColumns(display) .. Tokens.gridColumns(display)
+        return table.concat(out, " ")
+    end
+    local before = sizes()
+    for _, dpi in ipairs({120, 240, 400}) do
+        display:setDPI(dpi)
+        assert(sizes() == before, "the DPI setting changed the plugin's pages: " .. dpi)
+    end
+    Device.display_dpi = nil
+    display:setDPI(240)
+    assert(Tokens.dpi(display) == 160, "an unknown density took the DPI setting")
+    display:setDPI(nil)
+    Device.display_dpi = display_dpi
+    print("PASS sizes do not follow the DPI setting")
+end
 
 TextWidget.new = orig_text
 UIManager.setDirty = orig_dirty
